@@ -19,6 +19,7 @@ import { withSignatureFilter } from "./selector-signature.js";
 import { checkedness, inputType, isInput } from "./input-state.js";
 import { hasCustomState } from "./custom-state.js";
 import { elementLocalName, xmlSpecial } from "./xml.js";
+import { positionOf } from "./child-position.js";
 import type { Options } from "css-select";
 import type { CssNode } from "css-tree";
 
@@ -1090,13 +1091,20 @@ function compileDirect(
     // css-select rejects an argument-free call of a predicate declaring a second parameter.
     return typeof predicate === "function" && predicate.length <= 1 ? predicate : undefined;
   }
-  function position(node: Raw.Element, last: boolean, typed: boolean): number {
+  // Counts matching element siblings before (or after, when `last`) node, stopping at `limit`.
+  // Walking outward from the node lets first/last/only and bounded An+B (A <= 0) stop early.
+  // shortcut: An+B with A > 0 still walks to the list end; an O(1) index needs a child-list
+  // revision from window.ts, because no bounded probe of the array can prove its prefix unchanged.
+  function before(node: Raw.Element, last: boolean, typed: boolean, limit: number): number {
     const siblings = node.parentNode ? node.parentNode.childNodes : [node];
-    const local = elementLocalName(node);
+    const at = positionOf(siblings, node);
+    const step = last ? 1 : -1;
+    const local = typed ? elementLocalName(node) : "";
     let count = 0;
-    for (let index = 0; index < siblings.length; index++) {
-      const sibling = siblings[last ? siblings.length - 1 - index : index];
-      if (sibling === node) return count + 1;
+    // A missing node counts every sibling, as the former full scan did.
+    let index = at < 0 ? (last ? -1 : siblings.length) : at;
+    for (index += step; count < limit && index >= 0 && index < siblings.length; index += step) {
+      const sibling = siblings[index];
       if (
         sibling &&
         tree.isElementNode(sibling) &&
@@ -1105,11 +1113,13 @@ function compileDirect(
       )
         count++;
     }
-    return count + 1;
+    return count;
   }
   function nth(a: number, b: number, last: boolean, typed: boolean): Predicate {
+    // With A <= 0 only positions up to B can match, so B earlier siblings already decide.
+    const limit = a > 0 ? Infinity : Math.max(b, 0);
     return (node) => {
-      const offset = position(node, last, typed) - b;
+      const offset = before(node, last, typed, limit) + 1 - b;
       return a === 0 ? offset === 0 : offset / a >= 0 && offset % a === 0;
     };
   }
@@ -1142,7 +1152,8 @@ function compileDirect(
           const typed = name.endsWith("of-type");
           if (name.startsWith("first")) return nth(0, 1, false, typed);
           if (name.startsWith("last")) return nth(0, 1, true, typed);
-          return (node) => position(node, false, typed) === 1 && position(node, true, typed) === 1;
+          return (node) =>
+            before(node, false, typed, 1) === 0 && before(node, true, typed, 1) === 0;
         }
         const predicate = own(name) ?? (name === "checked" ? defaultChecked : undefined);
         if (predicate && (liveStatePseudos.has(name) || !Object.hasOwn(cssSelectAliases, name)))
@@ -1172,7 +1183,7 @@ function compileDirect(
         return false;
       }
       const siblings = node.parentNode?.childNodes ?? [];
-      for (let index = siblings.indexOf(node) - 1; index >= 0; index--) {
+      for (let index = positionOf(siblings, node) - 1; index >= 0; index--) {
         const sibling = siblings[index];
         if (!sibling || !tree.isElementNode(sibling)) continue;
         if (match(sibling, at - 1)) return true;

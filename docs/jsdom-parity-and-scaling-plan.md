@@ -260,6 +260,10 @@ Stand-in workloads on a shared macOS host; the real Material UI replay was not a
 - **Side finding:** in a synchronous loop that never yields to the event loop, RunDOM keeps about 2.3 MiB per render cycle alive (removed elements and rules), because V8 holds `WeakRef` targets until the current job ends; jsdom keeps 0.03 MiB. One yield releases it, and Vitest yields between tests. A single test that renders many times without awaiting would grow.
 - **Not determined:** whether a residual 0.07 MiB per cycle in a long-lived Window levels off (measured to 70 cycles).
 
+### Follow-up for A3: positional selectors with A > 0
+
+`:nth-child(2n+1)`, `:nth-last-child(2n+1)` and `:nth-of-type(2n+1)` are still linear per call (about 20,000 ns at 4,096 siblings against jsdom's 450; `querySelectorAll("li:nth-child(odd)")` 54 ms against 1.4 ms). The other positional selectors were made constant-time without a cache. An O(1) element index needs a trustworthy child-list version in `selectors.ts`. Once A3.2 has wired the change counters, either pass the Window's `structure` stamp into `compileSelector` (unsound for nodes moved between realms unless the source realm also bumps) or add a per-parent version bumped by every `window.ts` primitive that edits a raw `childNodes` array. Four ready scaling cases are in the investigation scratch notes and belong in `selector-position-contracts.test.ts` when this lands.
+
 ## Integration order
 
 1. A0.1 lands first. B1 (all lanes) and A0.2 to A0.4 start at the same time.
