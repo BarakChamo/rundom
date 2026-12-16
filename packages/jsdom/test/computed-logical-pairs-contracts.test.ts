@@ -116,18 +116,8 @@ function cases(declarations: readonly string[]) {
         for (const important of ["", "first", "second"]) {
           const a = first + (important === "first" ? " !important" : "");
           const b = second + (important === "second" ? " !important" : "");
-          // Known difference that predates pairing: in one stylesheet rule, a later shorthand
-          // replaces an earlier !important longhand it covers; jsdom keeps the important one.
-          if (
-            !(
-              important === "first" &&
-              k === 0 &&
-              !first.includes("-block") &&
-              !first.includes("-inline")
-            )
-          )
-            result.push({ sheet: `#t { ${mode} ${a}; ${b} }`, inline: "" });
           result.push(
+            { sheet: `#t { ${mode} ${a}; ${b} }`, inline: "" },
             { sheet: "", inline: `${mode} ${a}; ${b}` },
             { sheet: `#t { ${mode} ${a} }`, inline: b },
           );

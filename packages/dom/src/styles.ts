@@ -74,10 +74,12 @@ import { compileSelector, compileSimpleSubject, compileTreeSelector } from "./se
 import { queryDependsOnTreeOrFocus, queryDependsOnlyOnTree } from "./query-index.js";
 import { elementLocalName, xmlSpecial } from "./xml.js";
 import { createSlotTable } from "./slot-table.js";
+import { missingAliases } from "./css-aliases.js";
 
 const require = createRequire(import.meta.url);
 const arrayValues = Array.prototype.values;
 const setParsedOutline = Symbol();
+const setParsedDeclaration = Symbol();
 const storedPropertyValue = Symbol();
 const referenceShorthandValue = Symbol();
 type Declaration = DeclarationFields &
@@ -85,6 +87,7 @@ type Declaration = DeclarationFields &
     readonly _length: number;
     [index: number]: string;
     [setParsedOutline](value: string, priority: string, preserveImportant: boolean): void;
+    [setParsedDeclaration](name: string, value: string, important: boolean): void;
   };
 type DeclarationFields = {
   readonly parentRule: object | null;
@@ -562,6 +565,23 @@ const logicalBorderColors = [
   "border-inline-end-color",
 ] as const;
 const logicalBorderColorNames = new Set<string>(logicalBorderColors);
+// Colours whose resolved value jsdom 31.0.1 takes from the used value, resolving `currentcolor`
+// against the element's own colour (computeResolvedValue in lib/jsdom/living/css/resolve.js).
+// Borders and color have their own read rules.
+const usedColorProperties = new Set([
+  "outline-color",
+  "-webkit-text-fill-color",
+  "-webkit-text-stroke-color",
+  "background-color",
+  "caret-color",
+  "column-rule-color",
+  "row-rule-color",
+  "text-decoration-color",
+  "text-emphasis-color",
+  "flood-color",
+  "lighting-color",
+  "stop-color",
+]);
 const logicalBorderColorShorthands = new Map<string, readonly [string, string]>([
   ["border-block-color", ["border-block-start-color", "border-block-end-color"]],
   ["border-inline-color", ["border-inline-start-color", "border-inline-end-color"]],
@@ -1365,7 +1385,7 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
   }
 
   function canonicalProperty(name: string): string {
-    return propertyDefinitions.get(name)?.legacyAliasOf ?? name;
+    return propertyDefinitions.get(name)?.legacyAliasOf ?? missingAliases.get(name) ?? name;
   }
   // Every longhand a stored shorthand or alias can write while a declaration materializes.
   const writtenLonghands = new Map<string, ReadonlySet<string>>();
@@ -1926,23 +1946,55 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
             this._setProperty(name, " ", node.important ? "important" : "");
           return;
         }
-        if (!value || (!node.important && this._priorities.get(name) === "important")) return;
-        let preserved: Map<string, string> | undefined;
-        if (!node.important) {
-          for (const child of shorthandLonghands(name, propertyDefinitions)) {
-            const previous = this._values.get(child);
-            if (previous !== undefined && this._priorities.get(child) === "important")
-              (preserved ??= new Map()).set(child, previous);
-          }
-        }
-        const revision = this.#writeRevision;
-        mutationOperations.setProperty.call(this, name, value, node.important ? "important" : "");
-        if (preserved && this.#writeRevision !== revision) {
-          for (const [child, previous] of preserved)
-            this._setProperty(child, previous, "important");
-          super.removeProperty(name);
-        }
+        this[setParsedDeclaration](name, value, Boolean(node.important));
       });
+    }
+    // One parsed declaration of a block, as jsdom's specified order: a later normal declaration
+    // never replaces an earlier important one, including the longhands a later shorthand covers.
+    [setParsedDeclaration](name: string, value: string, important: boolean): void {
+      if (!name.startsWith("--")) name = canonicalProperty(name);
+      if (unstoredLonghand.test(name)) this.#releaseStoredShorthands(name, true);
+      if (!value || (!important && this._priorities.get(name) === "important")) return;
+      const covered = grammarLonghands(name) ?? shorthandLonghands(name, propertyDefinitions);
+      const held = important
+        ? []
+        : covered.filter(
+            (child) => this._values.has(child) && this._priorities.get(child) === "important",
+          );
+      // A redeclared name moves to the end; a rejected value leaves the block as it was. Longhands
+      // of a stored background stay, since its serialization reads that entry.
+      const background = this._values.has("background");
+      const moved = [name, ...covered].flatMap((child) => {
+        const previous = this._values.get(child);
+        return previous === undefined ||
+          held.includes(child) ||
+          (background && child.startsWith("background-"))
+          ? []
+          : [[child, previous, this._priorities.get(child) ?? ""] as const];
+      });
+      for (const [child] of moved)
+        if (child === name && covered.length) super.removeProperty(child);
+        else this.#removeProperty(child);
+      const entries =
+        held.length && !variableSyntax.test(value) && expandedDeclaration(name, value);
+      if (entries) {
+        // The held longhands keep their place; the shorthand's other longhands follow in order.
+        for (const [child, component] of entries.entries)
+          if (component && !held.includes(child))
+            mutationOperations.setProperty.call(this, child, component, "");
+        return;
+      }
+      const kept = held.map((child) => [child, this._values.get(child) ?? ""] as const);
+      const revision = this.#writeRevision;
+      mutationOperations.setProperty.call(this, name, value, important ? "important" : "");
+      if (this.#writeRevision === revision) {
+        for (const [child, previous, priority] of moved)
+          this._setProperty(child, previous, priority);
+        return;
+      }
+      if (!kept.length) return;
+      for (const [child, previous] of kept) this._setProperty(child, previous, "important");
+      super.removeProperty(name);
     }
     declare [Symbol.iterator]: () => ArrayIterator<string>;
     [setParsedOutline](value: string, priority: string, preserveImportant: boolean): void {
@@ -2041,7 +2093,7 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
     }
     // cssstyle serializes a stored shorthand entry over its longhands. CSSOM stores only
     // longhands, so removing one drops that entry and keeps the shorthand's other longhands.
-    #releaseStoredShorthands(longhand: string): void {
+    #releaseStoredShorthands(longhand: string, keep = false): void {
       let stored = false;
       for (let i = 0; i < this._length && !stored; i++)
         stored = mayBeReferenceShorthand(this[i] ?? "");
@@ -2054,7 +2106,7 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
         const priority = super.getPropertyPriority(shorthand);
         let expanded: Map<string, string> | undefined;
         for (const member of members) {
-          if (member === longhand || this._values.has(member)) continue;
+          if ((member === longhand && !keep) || this._values.has(member)) continue;
           const value =
             this.getPropertyValue(member) ||
             (expanded ??= new Map(
@@ -2067,7 +2119,10 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
     }
     override getPropertyPriority(property: string): string {
       property = canonicalProperty(property);
-      const children = grammarLonghands(property);
+      const children =
+        property === "overflow" && !this._values.has(property)
+          ? ["overflow-x", "overflow-y"]
+          : grammarLonghands(property);
       if (children)
         return children.every((child) => super.getPropertyPriority(child) === "important")
           ? "important"
@@ -2362,6 +2417,11 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
           true,
         );
       }
+      if (property === "overflow" && this._computed) {
+        const x = this.getPropertyValue("overflow-x");
+        const y = this.getPropertyValue("overflow-y");
+        return x === y ? x : `${x} ${y}`;
+      }
       if (property === "flex" && this._computed)
         return `${this.getPropertyValue("flex-grow")} ${this.getPropertyValue("flex-shrink")} ${this.getPropertyValue("flex-basis")}`;
       if (property === "border" && this._computed) {
@@ -2428,9 +2488,8 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
       }
       if (property === "outline-color") {
         if (value === "auto" && super.getPropertyValue("outline-style") === "auto") return value;
-        return !value || value === "auto"
-          ? (completedForegrounds.get(this) ?? super.getPropertyValue("color"))
-          : value;
+        if (!value || value === "auto")
+          return completedForegrounds.get(this) ?? super.getPropertyValue("color");
       }
       if (borderSideStyles.has(property)) return value || "none";
       if (borderSideColors.has(property) || logicalBorderColorNames.has(property)) {
@@ -2442,6 +2501,11 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
             })
           : currentColor;
       }
+      if (value && usedColorProperties.has(property) && /currentcolor/i.test(value))
+        return resolveColor(value, {
+          currentColor: completedForegrounds.get(this) ?? super.getPropertyValue("color"),
+          colorScheme: super.getPropertyValue("color-scheme") || "normal",
+        });
       if (value) return value;
       const unset = unsetComputedValue(property);
       if (unset !== undefined) return unset;
@@ -2528,6 +2592,15 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
       if (!property.startsWith("--")) value = canonicalWideKeyword(value);
       if (property.toLowerCase() === "page" && value.toLowerCase() === "auto") value = "auto";
       const name = property.toLowerCase();
+      // jsdom stores overflow as its two axes, so a later axis write updates the shorthand.
+      if (name === "overflow" && value && !variableSyntax.test(value)) {
+        const parsed = expandedDeclaration(name, value);
+        if (!parsed) return;
+        super.removeProperty(name);
+        for (const [child, component] of parsed.entries)
+          this._setProperty(child, component, priority);
+        return;
+      }
       if (
         value &&
         (/^-webkit-box-(?:flex|ordinal-group)$/.test(name) ||
@@ -5242,7 +5315,12 @@ function readStylesheetDeclaration(
   if (!priority && style.getPropertyPriority(entry.property) === "important") return;
   const value = generate(entry.value);
   if (entry.property.toLowerCase() === "outline") style[setParsedOutline](value, priority, true);
-  else style.setProperty(entry.property, value, priority);
+  else
+    style[setParsedDeclaration](
+      entry.property.startsWith("--") ? entry.property : entry.property.toLowerCase(),
+      value,
+      Boolean(entry.important),
+    );
 }
 
 // Lean blocks: the entries cssstyle would store for declarations whose result is known without it.
@@ -5327,7 +5405,13 @@ function leanEntries(
   if (value.length > 256 || value !== value.trim() || /[\\\0\r\f]|\/\*|url\(|var\(/i.test(value))
     return undefined;
   if (name.startsWith("--")) return value && !/["'([{]/.test(value) ? [[name, value]] : undefined;
-  if (leanKeywords.get(name)?.has(value)) return [[name, value]];
+  if (leanKeywords.get(name)?.has(value))
+    return name === "overflow"
+      ? [
+          ["overflow-x", value],
+          ["overflow-y", value],
+        ]
+      : [[name, value]];
   const dimension = leanDimension(name, value);
   if (dimension !== undefined) return [[name, dimension]];
   if (
@@ -8294,6 +8378,7 @@ export function createStyles(input: {
     const previous = userAgentSnapshots?.get(node);
     if (previous) return previous();
     let foreground: string | undefined;
+    let marker: string | undefined;
     const target = userAgentStyle(node);
     for (let element: Raw.Element | undefined = node; element;) {
       if (
@@ -8303,8 +8388,9 @@ export function createStyles(input: {
       )
         return;
       const defaults = element === node ? target : userAgentStyle(element);
-      // Lists set an inherited marker, so neither they nor their content use the snapshot.
-      if (defaults.needsDirection || defaults.userAgentListStyle) return;
+      if (defaults.needsDirection) return;
+      // The nearest list's marker is inherited, as list-style-type is.
+      marker ??= defaults.userAgentListStyle;
       // The nearest UA foreground wins in the absence of authored inheritance.
       if (foreground === undefined) {
         if (defaults.isHTML && defaults.tag === "mark") foreground = initialColor;
@@ -8323,7 +8409,9 @@ export function createStyles(input: {
             ? "visible"
             : name === "content-visibility"
               ? (userAgentContentVisibility ?? "visible")
-              : declarationInterface().unsetValue(name, userAgentWrites),
+              : name === "list-style-type" && marker
+                ? marker
+                : declarationInterface().unsetValue(name, userAgentWrites),
       () => {
         const style = declaration();
         if (isHTML && uaIsolates.has(tag)) style._setProperty("unicode-bidi", "isolate", "");
@@ -8347,6 +8435,7 @@ export function createStyles(input: {
           style._setProperty("content-visibility", userAgentContentVisibility, "");
         if (border) for (const name of logicalBorderColors) style._setProperty(name, border, "");
         style._setProperty("color", foreground ?? initialColor, "");
+        if (marker) style._setProperty("list-style-type", marker, "");
         style._global = declarationGlobals;
         style._computed = true;
         style._readonly = true;
@@ -8843,7 +8932,8 @@ export function createStyles(input: {
           name,
           !isCustomProperty &&
             name.endsWith("-color") &&
-            !(name === "outline-color" && specified === "auto")
+            !(name === "outline-color" && specified === "auto") &&
+            !(usedColorProperties.has(name) && /currentcolor/i.test(specified))
             ? resolveColor(specified, { currentColor: color, colorScheme })
             : em
               ? `${Number((Number(em[1]) * fontSize).toPrecision(12))}px`
@@ -9025,14 +9115,25 @@ export function createStyles(input: {
         result._setProperty(name, "auto", "");
         continue;
       }
-      const computed = name.endsWith("-color")
-        ? resolveColor(value, { currentColor: color, colorScheme })
-        : /url\(/i.test(value)
-          ? resolveCSSURLs(value, base ?? readBaseURL())
-          : value;
-      // System colors compute in their declaring element's scheme; currentColor
-      // paint references retain the target's foreground dependency.
-      const paint = target && (name === "fill" || name === "stroke");
+      // A colour computes with `currentcolor` kept as the keyword, so it inherits as one, as in
+      // jsdom; the colours in usedColorProperties resolve it when read.
+      const keepsCurrentColor =
+        (name.endsWith("-color") || name === "fill" || name === "stroke") &&
+        /currentcolor/i.test(value);
+      const kept = keepsCurrentColor ? replaceSystemColors(value, colorScheme) : value;
+      const computed = keepsCurrentColor
+        ? usedColorProperties.has(name)
+          ? kept
+          : kept.trim().toLowerCase() === "currentcolor"
+            ? "currentcolor"
+            : (functionalColorValue(kept) ?? kept)
+        : name.endsWith("-color")
+          ? resolveColor(value, { currentColor: color, colorScheme })
+          : /url\(/i.test(value)
+            ? resolveCSSURLs(value, base ?? readBaseURL())
+            : value;
+      // System colors compute in their declaring element's scheme.
+      const paint = target && !keepsCurrentColor && (name === "fill" || name === "stroke");
       setComputedProperty(
         result,
         name,

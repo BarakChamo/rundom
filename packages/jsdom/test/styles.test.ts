@@ -545,7 +545,8 @@ describe("Window stylesheets", () => {
       expect(foreground.item(foreground.length - 1)).toBe("-webkit-text-stroke-width");
       expect(foreground.getPropertyValue("outline-color")).toBe("rgb(8, 10, 12)");
       expect(foreground.getPropertyValue("border-left-color")).toBe("rgb(8, 10, 12)");
-      expect(paint.getPropertyValue("fill")).toBe("rgb(8, 10, 12)");
+      // jsdom 31.0.1 keeps paint's `currentcolor` keyword in the computed value.
+      expect(paint.getPropertyValue("fill")).toBe("currentcolor");
     } finally {
       window.close();
     }

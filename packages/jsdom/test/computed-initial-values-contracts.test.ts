@@ -152,11 +152,8 @@ const fixtures: Record<string, Fixture> = {
 
 // Materialized RunDOM values that already differed from jsdom 31.0.1 before reads were deferred,
 // keyed by fixture with and without the unrelated stylesheet. RunDOM's user-agent rules are a
-// subset of jsdom's default stylesheet, `word-wrap` does not reach `overflow-wrap`, and
-// `text-decoration` leaves its color as `currentcolor`. Remove a name once it matches jsdom.
+// subset of jsdom's default stylesheet. Remove a name once it matches jsdom.
 const knownDivergences: Record<string, string> = {
-  "an element with inline shorthand winners": "overflow-wrap text-decoration-color",
-  "an element with shorthand winners in a rule": "overflow-wrap text-decoration-color",
   "user-agent element <a id=t href=x>a</a>":
     "-webkit-text-fill-color -webkit-text-stroke-color border-block-end-color border-block-start-color border-bottom-color border-inline-end-color border-inline-start-color border-left-color border-right-color border-top-color caret-color color column-rule-color cursor outline-color row-rule-color text-decoration-color text-decoration-line text-emphasis-color",
   "user-agent element <button id=t>b</button>":

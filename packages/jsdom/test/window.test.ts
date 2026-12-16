@@ -382,9 +382,10 @@ it("computes inherited SVG paint and user-agent link color", () => {
 
     // When CSS values are computed, then link color and inherited paint follow the cascade
     expect(read("span").color).toBe("rgb(0, 0, 238)");
-    expect(read("span").getPropertyValue("stroke")).toBe("rgb(0, 0, 238)");
+    // jsdom 31.0.1 inherits paint's `currentcolor` keyword unresolved.
+    expect(read("span").getPropertyValue("stroke")).toBe("currentcolor");
     expect(read("circle").getPropertyValue("fill")).toBe("rgb(255, 0, 0)");
-    expect(read("circle").getPropertyValue("stroke")).toBe("rgb(0, 128, 0)");
+    expect(read("circle").getPropertyValue("stroke")).toBe("currentcolor");
     expect(read("#plain").getPropertyValue("fill")).toBe("rgb(0, 0, 0)");
     expect(read("#plain").getPropertyValue("stroke")).toBe("none");
     document.querySelector("a")?.setAttribute("style", "color: purple");
