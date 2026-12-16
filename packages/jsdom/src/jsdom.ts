@@ -5,7 +5,6 @@ import { pathToFileURL } from "node:url";
 import { inspect } from "node:util";
 import type { Context } from "node:vm";
 import type { CookieJar as BaseCookieJar } from "tough-cookie";
-import { CookieJar } from "./cookies.js";
 import { requestSynchronousHTTP } from "./synchronous-http.js";
 import { fetchResource, type TransportOptions } from "./main-resource.js";
 import { normalizeMarkup, normalizeFrameMarkup } from "./markup-input.js";
@@ -14,9 +13,15 @@ import { createWebSocketClass } from "./websocket.js";
 import { VirtualConsole } from "./virtual-console.js";
 
 export { requestInterceptor } from "./request-interceptor.js";
-export { CookieJar } from "./cookies.js";
-export * as toughCookie from "tough-cookie";
 export { VirtualConsole } from "./virtual-console.js";
+
+/** Loads tough-cookie and the jsdom-default CookieJar; `entry.cjs` publishes both through lazy getters.
+ * @internal
+ */
+export function loadCookies(): typeof import("./cookies.js") {
+  // A static import would load tough-cookie for every Window, though most never touch a cookie.
+  return require("./cookies.js");
+}
 
 const sourceLastModified = Symbol("source last modified");
 
@@ -87,7 +92,7 @@ export class JSDOM {
       throw new TypeError("Cannot supply a url option when using fromURL");
     if (options.contentType !== undefined)
       throw new TypeError("Cannot supply a contentType option when using fromURL");
-    const cookieJar = options.cookieJar ?? new CookieJar();
+    const cookieJar = options.cookieJar ?? new (loadCookies().CookieJar)();
     const transport = options.resources;
     const response = await fetchResource({
       ...(typeof transport === "object" && transport !== null ? { transport } : {}),
@@ -275,7 +280,7 @@ export class JSDOM {
 
   /** Returns the cookie store used by this document and its initial request. */
   get cookieJar(): BaseCookieJar {
-    return (this.#cookieJar ??= new CookieJar());
+    return (this.#cookieJar ??= new (loadCookies().CookieJar)());
   }
 
   /** Receives browser diagnostics. The default forwards to the host console. */
