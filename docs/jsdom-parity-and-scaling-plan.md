@@ -209,6 +209,20 @@ These start in parallel with A0 and depend on nothing in A1 to A3.
 
 If B5.1 shows compile memory from the 19k-line `buildWindow` function, plan its split into per-family installer functions then, with that number behind it.
 
+## Findings since the plan was written
+
+Measured on Node 24.22.3 through the new lab scenarios and a direct probe, single runs on a loaded machine.
+
+- **`deep-computed-chain` is level with jsdom at depth 4, 20 and 64** (ratios 0.88 to 0.97, no stylesheet in the fixture). The 30× figure in the evidence table came from a 400-deep chain. Slice A2.4 is therefore low priority: do it only if a styled fixture at depth 20 shows a loss.
+- **The repeated-template cache is off in script-enabled Windows.** `new JSDOM(html)` with the same 1,024-row markup costs 735 µs by default and 3,541 µs with Vitest's options; unique markup costs 2,892 µs and 3,610 µs. `innerHTML` and `DOMParser` are unaffected. This is new slice B3.6.
+- **Ordinary DOM work is slower in script-enabled Windows.** Creating and appending 100 elements costs 33 µs by default and 46 µs with Vitest's options. The cause is not known. This is new slice B4.6.
+- The new lab scenarios confirm the remaining rows of the evidence table at 4,096 items: `children-index` 276× slower than jsdom, `live-collection-repeat` 178×, `label-control` 120×, `id-write-lookup` 40×, sibling walks 11 to 12×.
+
+| Slice | Lane | Files                         | Change                                                                                                                                                                                                                                                                                                                                                                                        |
+| ----- | ---- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| B3.6  | W    | `window.ts` L743 to 751       | `needsLiveParser` includes `scriptingEnabled`, so script-enabled Windows bypass the inactive parser and its template cache. Take the inactive path when the markup contains none of `<script`, `<noscript`, `<iframe`, `<frame`, `<object`, `<embed`, `<svg`, an inline `on*=` handler or `shadowrootmode`, and there is no `beforeParse`. Verify `readyState` and event order against jsdom. |
+| B4.6  | W    | none until the cause is known | Profile element creation and append in a Vitest-shaped Window against a default one (`node --cpu-prof`), name the extra work, and propose a fix with its expected gain. No code change in this slice.                                                                                                                                                                                         |
+
 ## Integration order
 
 1. A0.1 lands first. B1 (all lanes) and A0.2 to A0.4 start at the same time.
