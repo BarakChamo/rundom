@@ -247,6 +247,18 @@ Instruction counts per iteration on Node 24.22.3, shared machine; verify before 
 - **Not determined:** whether Vitest's `vmThreads`/`vmForks` pools put many Windows in one process, which decides whether the second-Window cost reaches real users.
 - **Existing differences from jsdom found on both parser paths, not changed:** at constructor return RunDOM's `readyState` is `"loading"` and jsdom's is `"interactive"`; RunDOM fires `load` before the first timer and jsdom after it.
 
+### Memory outside the heap, investigated (B5.1)
+
+Stand-in workloads on a shared macOS host; the real Material UI replay was not available locally. Verify before quoting.
+
+- **The published 71 MiB against 20 MiB gap is mostly a measurement artifact.** A bare Node process already has about 41 MiB of RSS outside its heap, so 20 MiB cannot be an instantaneous figure; the two numbers are maxima of separate series. After a GC, V8 keeps freed pages resident, and "peak RSS minus peak heap" varied from 77 to 468 MiB across identical runs for both providers.
+- **The real difference is about 10 to 16 MiB of malloc** that the allocator keeps after a TurboFan compile of `computeStyle` (`styles.ts`, about 1,500 lines, 23 KB of bytecode). Stopping TurboFan on that one function brings RunDOM's peak malloc from 23 to 25 MiB down to 12, the same as jsdom.
+- **Ruled out:** compile memory from `buildWindow` (it is never optimized), loader buffers (collected after compile), a rejected code cache (no difference), leaked contexts (none).
+- **Decision:** do not split `buildWindow` for memory. Splitting `computeStyle` is the only lever, and it risks the hottest style path; do it only if 10 to 12 MiB per worker matters, with CPU measurement.
+- **Better measurement needed:** take RSS and heap at the same instant, and report `vmmap` or `footprint` regions.
+- **Side finding:** in a synchronous loop that never yields to the event loop, RunDOM keeps about 2.3 MiB per render cycle alive (removed elements and rules), because V8 holds `WeakRef` targets until the current job ends; jsdom keeps 0.03 MiB. One yield releases it, and Vitest yields between tests. A single test that renders many times without awaiting would grow.
+- **Not determined:** whether a residual 0.07 MiB per cycle in a long-lived Window levels off (measured to 70 cycles).
+
 ## Integration order
 
 1. A0.1 lands first. B1 (all lanes) and A0.2 to A0.4 start at the same time.
