@@ -43,8 +43,6 @@ const styledOf = (size: number): StyledFixture => {
 
 const closeStyled = ({ window }: StyledFixture): void => window.close();
 
-// Runs first: adopting a stylesheet anywhere in a process turns off frame reuse in every Window
-// (styles.ts `didAdoptStylesheets`), which the last block does.
 describe("scoped style invalidation scaling", () => {
   // Each case: given n rules, when an edit no rule can see precedes each of n style reads, then
   // time grows linearly, which holds only while the completed frame survives the edit.
@@ -629,7 +627,6 @@ describe("user-agent stylesheet attribute reads", () => {
   });
 });
 
-// Last in the file, since adoption turns off frame reuse for the rest of the process.
 describe("scoped invalidation of completed computed styles with adopted stylesheets", () => {
   it.each(Object.keys(sheets))("should match jsdom with the %s sheet", (name) => {
     // Given: a sheet. When: a sheet is adopted, edited, and the attributes it reads change. Then: reads match.
@@ -638,4 +635,26 @@ describe("scoped invalidation of completed computed styles with adopted styleshe
       firstDifference(trace(JSDOM, css, adoptThenEdit), trace(reference.JSDOM, css, adoptThenEdit)),
     ).toEqual(null);
   });
+});
+
+describe("computed-style frame reuse after another Window adopts a stylesheet", () => {
+  // Given: another open Window that adopted a stylesheet. When: an edit no rule can see precedes
+  // each of n reads in a fresh Window. Then: time stays linear, so reuse is still on there.
+  const other = new JSDOM("<!doctype html><p>adopter</p>").window;
+  const sheet = new other.CSSStyleSheet();
+  sheet.replaceSync("p { color: rgb(1, 2, 3) }");
+  other.document.adoptedStyleSheets = [sheet];
+  expectLinear(
+    "edits text, then reads one element's display, n times",
+    styledOf,
+    ({ window, target, text, size }) => {
+      let total = 0;
+      for (let index = 0; index < size; index++) {
+        text.data = index % 2 ? "a" : "b";
+        total += window.getComputedStyle(target).display.length;
+      }
+      return total;
+    },
+    closeStyled,
+  );
 });

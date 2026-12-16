@@ -564,11 +564,12 @@ type Sheet = {
 };
 const adopted = new WeakMap<Raw.ParentNode, { values: Sheet[]; view: Sheet[] }>();
 const constructedSheetDocuments = new WeakMap<Sheet, Raw.Document>();
-let didAdoptStylesheets = false;
+// Set once any Window adopts a stylesheet; node adoption between documents checks it.
+let anyAdoptedStylesheets = false;
 
 /** Indicates whether node adoption needs to look for adopted stylesheets. */
 export function hasAdoptedStylesheets(): boolean {
-  return didAdoptStylesheets;
+  return anyAdoptedStylesheets;
 }
 
 /** Clears a shadow root's existing observable list without replacing it. */
@@ -1696,6 +1697,9 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
       // Only a published write fills this, after the mutation and with change reporting
       // restored; every mutation path (`_setProperty`, `removeProperty`, the setters)
       // clears it first, so cssstyle's own before/after comparison never sees it.
+      // Computed declarations serialize empty, as in jsdom; their contexts inherit from a
+      // declaration and carry no private fields of their own.
+      if (this._computed) return "";
       if (this.#serialized !== undefined) return this.#serialized;
       const ordered = orderedStyles.get(this);
       if (ordered) return ordered.cssText;
@@ -3056,9 +3060,9 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
     source: CSSStyleProperties,
     inherited?: CustomSnapshot,
     foreground?: string,
+    context: CSSStyleProperties = Object.create(source) as CSSStyleProperties,
   ) {
     // Completed frames are immutable; bind context ownership once, never cache a public view.
-    const context = Object.create(source) as CSSStyleProperties;
     const gapRules = computedGapRules.get(source);
     if (gapRules) computedGapRules.set(context, gapRules);
     const lineHeight = unitlessLineHeights.get(source);
@@ -6798,7 +6802,8 @@ export function createStyles(input: {
   isConnected: (node: Raw.Element) => boolean;
   styleScope: (node: Raw.Element) => Raw.ParentNode | undefined;
   viewport: () => Viewport;
-  elements: (root?: Raw.ParentNode) => Iterable<Raw.ChildNode>;
+  /** Tree-order descendants of root (the document by default), including every style and link element. */
+  sheetOwnerCandidates: (root?: Raw.ParentNode) => Iterable<Raw.ChildNode>;
   treeRevision: (root: Raw.ParentNode) => number | undefined;
   styleRevision: (root: Raw.ParentNode) => number | undefined;
   focusRevision: () => number;
@@ -6830,6 +6835,8 @@ export function createStyles(input: {
   structure: NonNullable<Parameters<typeof compileSelector>[0]["structure"]>;
 }) {
   windowStructures.set(input.statePseudos, input.structure);
+  // Adopted sheets change without a DOM mutation, so computed-style frame reuse stops in this Window.
+  let didAdoptStylesheets = false;
   function supportsSelector(selector: string): boolean {
     if (selector.includes(":") && !selector.includes("::details-content"))
       return selectorFeatureSupported(selector);
@@ -6863,29 +6870,32 @@ export function createStyles(input: {
       input.exposeInterface,
     ));
   }
-  const ruleInterfaces = createRuleInterfaces(
-    parseRules,
-    input.DOMException,
-    (text) => new MediaList(mediaListKey, text),
-    (media) => mediaListState(media).matches(input.viewport()),
-    (text, namespaces, nesting) =>
-      parseRuleSelection({
-        text,
-        isXML: input.isXML,
-        statePseudos: input.statePseudos,
-        requireMatchable: true,
-        namespaces,
-        nesting,
-      }),
-    namespacesForSheet,
-    (style) => views().expose(style),
-    (binding, text) => descriptorRules().descriptor(binding, text),
-    (text) => descriptorRules().fontFace(text),
-    (text) => descriptorRules().functionRule<RuleList>(text),
-    (text) => descriptorRules().property(text),
-    (text) => descriptorRules().position(text),
-    (style, parent) => views().positionDescriptors(style, parent),
-  );
+  // Built on first use: a Window that never parses a sheet or reads a rule interface skips its classes.
+  let ruleClasses: ReturnType<typeof createRuleInterfaces> | undefined;
+  const ruleInterfaces = (): ReturnType<typeof createRuleInterfaces> =>
+    (ruleClasses ??= createRuleInterfaces(
+      parseRules,
+      input.DOMException,
+      (text) => new MediaList(mediaListKey, text),
+      (media) => mediaListState(media).matches(input.viewport()),
+      (text, namespaces, nesting) =>
+        parseRuleSelection({
+          text,
+          isXML: input.isXML,
+          statePseudos: input.statePseudos,
+          requireMatchable: true,
+          namespaces,
+          nesting,
+        }),
+      namespacesForSheet,
+      (style) => views().expose(style),
+      (binding, text) => descriptorRules().descriptor(binding, text),
+      (text) => descriptorRules().fontFace(text),
+      (text) => descriptorRules().functionRule<RuleList>(text),
+      (text) => descriptorRules().property(text),
+      (text) => descriptorRules().position(text),
+      (style, parent) => views().positionDescriptors(style, parent),
+    ));
   const declarationKey = Symbol();
   let declarationViews: ReturnType<typeof createDeclarationViews> | undefined;
   function views(): ReturnType<typeof createDeclarationViews> {
@@ -6926,7 +6936,7 @@ export function createStyles(input: {
       text,
       input.isXML,
       input.statePseudos,
-      ruleInterfaces,
+      ruleInterfaces(),
       declaration,
       (condition) => readSupportsCondition(condition, supportsSelector),
       flatPlans,
@@ -6975,6 +6985,7 @@ export function createStyles(input: {
         "NotAllowedError",
       );
     didAdoptStylesheets = true;
+    anyAdoptedStylesheets = true;
   }
 
   function adoption(root: Raw.ParentNode) {
@@ -7159,7 +7170,10 @@ export function createStyles(input: {
     }
     get cssRules(): RuleList {
       const state = sheetState(this);
-      return (state.ruleList ??= new ruleInterfaces.CSSRuleList(ruleInterfaces.key, state.rules));
+      return (state.ruleList ??= new (ruleInterfaces().CSSRuleList)(
+        ruleInterfaces().key,
+        state.rules,
+      ));
     }
     get rules(): RuleList {
       return this.cssRules;
@@ -7192,7 +7206,10 @@ export function createStyles(input: {
               ? [
                   {
                     kind: "font-feature-values" as const,
-                    view: new ruleInterfaces.CSSFontFeatureValuesRule(ruleInterfaces.key, features),
+                    view: new (ruleInterfaces().CSSFontFeatureValuesRule)(
+                      ruleInterfaces().key,
+                      features,
+                    ),
                   },
                 ]
               : [],
@@ -7250,7 +7267,7 @@ export function createStyles(input: {
         );
       }
       if (entry.kind === "namespace") state.mayHaveNamespace = true;
-      ruleInterfaces.attach(entry, this);
+      ruleInterfaces().attach(entry, this);
       state.rules.splice(position, 0, entry);
       const sourceOwner = state.owner ?? state.sourceOwner;
       if (entry.kind === "import" && sourceOwner) {
@@ -7285,7 +7302,7 @@ export function createStyles(input: {
           "InvalidStateError",
         );
       const [removed] = state.rules.splice(position, 1);
-      if (removed) ruleInterfaces.detach(removed);
+      if (removed) ruleInterfaces().detach(removed);
     }
     replaceSync(text: string): void {
       const state = sheetState(this);
@@ -7318,12 +7335,12 @@ export function createStyles(input: {
   function replaceSheetContents(sheet: Sheet, text: string): void {
     const state = sheetState(sheet);
     const parsed = parseRules(text);
-    for (const rule of state.rules) ruleInterfaces.detach(rule);
+    for (const rule of state.rules) ruleInterfaces().detach(rule);
     state.rules.length = 0;
     for (const rule of parsed.rules) {
       if (rule.kind === "import") continue;
       if (rule.kind === "namespace") state.mayHaveNamespace = true;
-      ruleInterfaces.attach(rule, sheet);
+      ruleInterfaces().attach(rule, sheet);
       state.rules.push(rule);
     }
   }
@@ -7347,7 +7364,7 @@ export function createStyles(input: {
     const { errors, rules } = parseRules(text, undefined, undefined, syntax);
     for (const rule of rules) {
       if (rule.kind === "namespace") state.mayHaveNamespace = true;
-      ruleInterfaces.attach(rule, sheet);
+      ruleInterfaces().attach(rule, sheet);
       state.rules.push(rule);
     }
     return { text, errors, rules: state.rules, sheet, sourceVersion };
@@ -7424,7 +7441,7 @@ export function createStyles(input: {
       media: rule.view.media,
       ...(url ? { href: url.href } : {}),
     });
-    ruleInterfaces.setImportSheet(rule.view, importedSheet);
+    ruleInterfaces().setImportSheet(rule.view, importedSheet);
     if (!url) {
       input.reportInvalidImport(rule.view.href, base);
       return;
@@ -7638,7 +7655,7 @@ export function createStyles(input: {
     )
       return snapshot.entries;
     const result: SheetRecord[] = [];
-    for (const node of input.elements(root)) {
+    for (const node of input.sheetOwnerCandidates(root)) {
       if (!tree.isElementNode(node) || node.namespaceURI !== html.NS.HTML) continue;
       if (elementLocalName(node) === "style" && !applyInline(node)) continue;
       const record = sheets.get(node);
@@ -8007,7 +8024,7 @@ export function createStyles(input: {
   };
   type DeferredComputed = {
     publish: () => PublicDeclaration;
-    retained?: WeakRef<ComputedFrame>;
+    retained?: FrameOwner;
   };
   type FrameValues =
     | { style: ComputedDeclaration; deferred?: never }
@@ -8018,7 +8035,10 @@ export function createStyles(input: {
     inputs: readonly CascadeInput[] | undefined;
     formattingContainer?: true;
     userAgentFocus?: true;
-    parent: WeakRef<ComputedFrame> | undefined;
+    // Identity shared by a frame and its copies (one family), so a descendant built under one copy fits under all.
+    id: number;
+    // The parent frame's id, held without retaining the parent or creating a WeakRef per frame.
+    parent: number | undefined;
     documentChild: boolean;
     fontSize: number;
     rootFontSize: number;
@@ -8045,7 +8065,9 @@ export function createStyles(input: {
     Raw.Element,
     { target?: ComputedFrame; ancestor?: ComputedFrame }
   >();
-  const frameOrder = new Map<ComputedFrame, { node: WeakRef<Raw.Element>; role: FrameRole }>();
+  type FrameOwner = { node: WeakRef<Raw.Element>; role: FrameRole };
+  const frameOrder = new Map<ComputedFrame, FrameOwner>();
+  let frameIds = 0;
   let frameBlocks: Map<CustomBlock, number> | undefined;
   let frameUnits = 0;
   let frameCharacters = 0;
@@ -8076,10 +8098,6 @@ export function createStyles(input: {
   // Recent frames per parent frame and element shape (namespace, tag, role), newest first.
   // Sibling lists alternate between a few shapes, such as odd and even rows.
   const siblingFrames = new WeakMap<ComputedFrame, Map<string, ComputedFrame[]>>();
-  // Copies of one frame hold the same values, so a descendant built under one fits under all.
-  function sameFamily(a: ComputedFrame | undefined, b: ComputedFrame): boolean {
-    return !!a && (a.family ?? a) === (b.family ?? b);
-  }
   function sameCascadeInputs(a: readonly CascadeInput[], b: readonly CascadeInput[]): boolean {
     if (a.length !== b.length) return false;
     for (let index = 0; index < a.length; index++) {
@@ -8315,7 +8333,8 @@ export function createStyles(input: {
       ),
       inputs,
       winners,
-      parent: parentFrame && new WeakRef(parentFrame),
+      id: ++frameIds,
+      parent: parentFrame?.id,
       units,
       characters,
     };
@@ -8323,7 +8342,8 @@ export function createStyles(input: {
 
   function publishRestyledFrame(element: Raw.Element, frame: ComputedFrame): PublicDeclaration {
     rememberComputedFrame(element, "target", frame);
-    if (frame.deferred && frameOrder.has(frame)) frame.deferred.retained = new WeakRef(frame);
+    const owner = frameOrder.get(frame);
+    if (frame.deferred && owner) frame.deferred.retained = owner;
     return computedFrameView(frame);
   }
 
@@ -9308,6 +9328,10 @@ export function createStyles(input: {
     "box-sizing",
     "content-visibility",
     "display",
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
     "opacity",
     "position",
     "visibility",
@@ -9480,9 +9504,16 @@ export function createStyles(input: {
         () => {
           const style = resolveDeclaration(winners, values, resolver, readViewport, readBaseURL);
           style._global = declarationGlobals;
-          const frame = deferred.retained?.deref();
-          if (frame) forgetComputedFrame(frame);
-          return declarationInterface().computedContext(style, inheritedCustomBlocks?.get(style));
+          const owner = deferred.retained;
+          const node = owner?.node.deref();
+          const frame = owner && node && computedFrames.get(node)?.[owner.role];
+          if (frame && frameOrder.get(frame) === owner) forgetComputedFrame(frame);
+          return declarationInterface().computedContext(
+            style,
+            inheritedCustomBlocks?.get(style),
+            undefined,
+            style,
+          );
         },
       ),
     };
@@ -9778,9 +9809,7 @@ export function createStyles(input: {
       }
       function sameContextAs(previous: ComputedFrame): boolean {
         return (
-          (parentFrame
-            ? sameFamily(previous.parent?.deref(), parentFrame)
-            : previous.parent === undefined) &&
+          (parentFrame ? previous.parent === parentFrame.id : previous.parent === undefined) &&
           previous.documentChild === documentChild &&
           !!previous.userAgentFocus === userAgentFocus
         );
@@ -10109,7 +10138,7 @@ export function createStyles(input: {
           if (score >= 0) {
             const immutable = privateSheet(sheet);
             const style =
-              immutable && rule instanceof ruleInterfaces.PrivateStyleRule
+              immutable && rule instanceof ruleInterfaces().PrivateStyleRule
                 ? rule.cascadeDeclaration()
                 : ruleDeclaration(rule.view);
             take(style, score, hostContext, base ?? href, scoped?.proximity, layerIndex, immutable);
@@ -10946,7 +10975,8 @@ export function createStyles(input: {
           inputs: retainInputs ? inputs : undefined,
           ...(userAgentFocus ? { userAgentFocus: true as const } : {}),
           winners: computedWinners,
-          parent: parentFrame && new WeakRef(parentFrame),
+          id: ++frameIds,
+          parent: parentFrame?.id,
           documentChild,
           fontSize,
           rootFontSize,
@@ -10963,7 +10993,8 @@ export function createStyles(input: {
         if (!activePseudo) rememberComputedFrame(element, role, frame);
         if (shape && frame.inputs)
           rememberSiblingFrame(parentFrame!.family ?? parentFrame!, shape, frame);
-        if (frame.deferred && frameOrder.has(frame)) frame.deferred.retained = new WeakRef(frame);
+        const owner = frameOrder.get(frame);
+        if (frame.deferred && owner) frame.deferred.retained = owner;
         if (role === "target") return computedFrameView(frame);
         if (displays) displays.set(element, result?._values.get("display") === "none");
       }
@@ -10985,50 +11016,102 @@ export function createStyles(input: {
     StyleSheet,
     css,
     CSSStyleSheet,
-    CSSRule: ruleInterfaces.CSSRule,
-    CSSRuleList: ruleInterfaces.CSSRuleList,
-    CSSStyleRule: ruleInterfaces.CSSStyleRule,
-    CSSNestedDeclarations: ruleInterfaces.CSSNestedDeclarations,
-    CSSImportRule: ruleInterfaces.CSSImportRule,
-    CSSMediaRule: ruleInterfaces.CSSMediaRule,
-    CSSSupportsRule: ruleInterfaces.CSSSupportsRule,
-    CSSContainerRule: ruleInterfaces.CSSContainerRule,
-    CSSScopeRule: ruleInterfaces.CSSScopeRule,
-    CSSGroupingRule: ruleInterfaces.CSSGroupingRule,
-    CSSConditionRule: ruleInterfaces.CSSConditionRule,
-    CSSFontFaceRule: ruleInterfaces.CSSFontFaceRule,
-    CSSFontFeatureValuesRule: ruleInterfaces.CSSFontFeatureValuesRule,
+    get CSSRule() {
+      return ruleInterfaces().CSSRule;
+    },
+    get CSSRuleList() {
+      return ruleInterfaces().CSSRuleList;
+    },
+    get CSSStyleRule() {
+      return ruleInterfaces().CSSStyleRule;
+    },
+    get CSSNestedDeclarations() {
+      return ruleInterfaces().CSSNestedDeclarations;
+    },
+    get CSSImportRule() {
+      return ruleInterfaces().CSSImportRule;
+    },
+    get CSSMediaRule() {
+      return ruleInterfaces().CSSMediaRule;
+    },
+    get CSSSupportsRule() {
+      return ruleInterfaces().CSSSupportsRule;
+    },
+    get CSSContainerRule() {
+      return ruleInterfaces().CSSContainerRule;
+    },
+    get CSSScopeRule() {
+      return ruleInterfaces().CSSScopeRule;
+    },
+    get CSSGroupingRule() {
+      return ruleInterfaces().CSSGroupingRule;
+    },
+    get CSSConditionRule() {
+      return ruleInterfaces().CSSConditionRule;
+    },
+    get CSSFontFaceRule() {
+      return ruleInterfaces().CSSFontFaceRule;
+    },
+    get CSSFontFeatureValuesRule() {
+      return ruleInterfaces().CSSFontFeatureValuesRule;
+    },
     get CSSFontFaceDescriptors() {
       return descriptorRules().fontFaceDescriptors();
     },
-    CSSViewTransitionRule: ruleInterfaces.CSSViewTransitionRule,
-    CSSFunctionRule: ruleInterfaces.CSSFunctionRule,
+    get CSSViewTransitionRule() {
+      return ruleInterfaces().CSSViewTransitionRule;
+    },
+    get CSSFunctionRule() {
+      return ruleInterfaces().CSSFunctionRule;
+    },
     get CSSFunctionDeclarations() {
       return descriptorRules().functionInterfaces().CSSFunctionDeclarations;
     },
     get CSSFunctionDescriptors() {
       return descriptorRules().functionInterfaces().CSSFunctionDescriptors;
     },
-    CSSPositionTryRule: ruleInterfaces.CSSPositionTryRule,
+    get CSSPositionTryRule() {
+      return ruleInterfaces().CSSPositionTryRule;
+    },
     get CSSPositionTryDescriptors() {
       return views().CSSPositionTryDescriptors;
     },
-    CSSPropertyRule: ruleInterfaces.CSSPropertyRule,
-    CSSNamespaceRule: ruleInterfaces.CSSNamespaceRule,
-    CSSCounterStyleRule: ruleInterfaces.CSSCounterStyleRule,
-    CSSKeyframesRule: ruleInterfaces.CSSKeyframesRule,
-    CSSKeyframeRule: ruleInterfaces.CSSKeyframeRule,
+    get CSSPropertyRule() {
+      return ruleInterfaces().CSSPropertyRule;
+    },
+    get CSSNamespaceRule() {
+      return ruleInterfaces().CSSNamespaceRule;
+    },
+    get CSSCounterStyleRule() {
+      return ruleInterfaces().CSSCounterStyleRule;
+    },
+    get CSSKeyframesRule() {
+      return ruleInterfaces().CSSKeyframesRule;
+    },
+    get CSSKeyframeRule() {
+      return ruleInterfaces().CSSKeyframeRule;
+    },
     get CSSMarginDescriptors() {
       return descriptorRules().pageInterfaces().CSSMarginDescriptors;
     },
     get CSSPageDescriptors() {
       return descriptorRules().pageInterfaces().CSSPageDescriptors;
     },
-    CSSMarginRule: ruleInterfaces.CSSMarginRule,
-    CSSPageRule: ruleInterfaces.CSSPageRule,
-    CSSLayerStatementRule: ruleInterfaces.CSSLayerStatementRule,
-    CSSStartingStyleRule: ruleInterfaces.CSSStartingStyleRule,
-    CSSLayerBlockRule: ruleInterfaces.CSSLayerBlockRule,
+    get CSSMarginRule() {
+      return ruleInterfaces().CSSMarginRule;
+    },
+    get CSSPageRule() {
+      return ruleInterfaces().CSSPageRule;
+    },
+    get CSSLayerStatementRule() {
+      return ruleInterfaces().CSSLayerStatementRule;
+    },
+    get CSSStartingStyleRule() {
+      return ruleInterfaces().CSSStartingStyleRule;
+    },
+    get CSSLayerBlockRule() {
+      return ruleInterfaces().CSSLayerBlockRule;
+    },
     get CSSStyleDeclaration() {
       return views().CSSStyleDeclaration;
     },

@@ -1722,6 +1722,9 @@ function subtreeMayContain(root: Raw.Node, kinds: number): boolean {
   return false;
 }
 
+// Summaries recorded by stylesheet discovery certify no inline-style capture, so they carry an
+// identity no Window's insertion scan owns.
+const discoveryScanner = createSubtreeScanner();
 const manualShadowRoots = new WeakSet<Raw.Node>();
 type Slotable = Raw.Element | Raw.TextNode;
 const manualSlotFor = new WeakMap<Slotable, Raw.Element>();
@@ -2977,7 +2980,7 @@ function buildWindow(
       isConnected: (node) => isDocumentRecord(treeRoot(node, true)),
       styleScope,
       viewport: mediaViewport,
-      elements: (root = source) => descendants(root),
+      sheetOwnerCandidates: (root = source) => sheetOwnerCandidates(root),
       treeRevision: (root) =>
         root === source || owningRealm(root) === token ? stylesheetDiscoveryRevision : undefined,
       styleRevision: (root) =>
@@ -21540,6 +21543,56 @@ function buildWindow(
     return shadowRoots.has(node) || node.childNodes.some(tree.isElementNode)
       ? undefined
       : elementKinds(node);
+  }
+
+  // Tree-order descendants of root for stylesheet discovery. Skips subtrees whose summary has no
+  // style or link element, and records summaries for the unrecorded elements it walked (under a
+  // scanner no insertion scan owns) when the tree did not change meanwhile, so the next walk after
+  // a sheet insertion can skip them. The first walk in a Window records nothing, so a Window that
+  // discovers sheets once pays no recording cost.
+  let discoveryWalked = false;
+  function* sheetOwnerCandidates(root: Raw.ParentNode): Generator<Raw.ChildNode> {
+    const startRevision = revision;
+    const record = discoveryWalked;
+    discoveryWalked = true;
+    const unrecorded: Raw.Element[] = [];
+    const pending = root.childNodes.toReversed();
+    // Each acyclic tree edge is visited at most once.
+    while (pending.length) {
+      const node = pending.pop();
+      if (!node) break;
+      yield node;
+      if (!tree.isElementNode(node)) continue;
+      const summary = subtreeSummary(node);
+      if (summary === undefined) {
+        if (record) unrecorded.push(node);
+      } else if (!(summary & SubtreeKind.sheetOwner)) continue;
+      for (let index = node.childNodes.length - 1; index >= 0; index--) {
+        const child = node.childNodes[index];
+        if (child) pending.push(child);
+      }
+    }
+    if (revision !== startRevision) return;
+    // Reverse preorder reaches every element after its descendants. An element under a shadow
+    // root or with an unrecorded non-leaf child stays unrecorded, as do its ancestors.
+    for (let index = unrecorded.length - 1; index >= 0; index--) {
+      const node = unrecorded[index] as Raw.Element;
+      if (shadowRoots.has(node)) continue;
+      let kinds: number | undefined = elementKinds(node);
+      let hasElementChild = false;
+      for (const child of node.childNodes) {
+        if (!tree.isElementNode(child)) continue;
+        hasElementChild = true;
+        const summary = subtreeSummary(child) ?? leafKinds(child);
+        if (summary === undefined) {
+          kinds = undefined;
+          break;
+        }
+        kinds |= summary;
+      }
+      if (kinds !== undefined && hasElementChild)
+        recordSubtreeSummary(node, kinds, discoveryScanner);
+    }
   }
 
   // Reverse preorder reaches every visited element after its descendants, whose entries exist.
