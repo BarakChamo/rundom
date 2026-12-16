@@ -509,7 +509,7 @@ describe("MutationObserver delivery order", () => {
     if (!a || !b) throw new Error("Expected fixture nodes");
     try {
       window.addEventListener("error", (event) => {
-        log.push(`error:${event.message}`);
+        log.push(`error:${"message" in event ? String(event.message) : ""}`);
         event.preventDefault();
       });
       new window.MutationObserver(() => {
