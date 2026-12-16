@@ -46,8 +46,10 @@ import {
   type UserAgentMatches,
   isUserAgentLonghand,
   userAgentSnapshot,
+  type UserAgentSelector,
   type UserAgentSnapshot,
 } from "./css-user-agent.js";
+import { userAgentTable } from "./css-user-agent-rules.js";
 import { logicalCounterparts, logicalGroups, logicalPairs } from "./css-logical.js";
 import { acceptsAnchors, anchorComponents } from "./css-anchor.js";
 import { hasContextlessPercentage, serializeCSSMath } from "./css-numeric.js";
@@ -411,6 +413,16 @@ function addRuleSubjects(rule: Rule | null | undefined, keys: Set<string>): bool
   return true;
 }
 
+type IndexBuild<T> = {
+  values: T[];
+  buckets: Map<string, OrderedSubject<T>[]>;
+  fallback: OrderedSubject<T>[];
+  entries: number;
+};
+// Per cache, the last list indexed. A longer list starting with the same values (sheets appended one
+// at a time) takes over its buckets, so each append indexes only the new values.
+const lastIndexBuilds = new WeakMap<object, IndexBuild<unknown>>();
+
 function cascadeSubjectIndex<T>(
   values: T[],
   cache: WeakMap<T[], SubjectIndex<T> | null>,
@@ -419,10 +431,19 @@ function cascadeSubjectIndex<T>(
   if (values.length < 8 || values.length > 4096) return;
   const cached = cache.get(values);
   if (cached !== undefined) return cached ?? undefined;
-  const buckets = new Map<string, OrderedSubject<T>[]>();
-  const fallback: OrderedSubject<T>[] = [];
-  let entries = 0;
-  for (const [index, value] of values.entries()) {
+  const last = lastIndexBuilds.get(cache) as IndexBuild<T> | undefined;
+  const extending =
+    !!last &&
+    last.values.length < values.length &&
+    last.values.every((value, index) => values[index] === value);
+  // The prefix's own index no longer matches buckets that gain later entries.
+  if (extending) cache.delete(last.values);
+  const build: IndexBuild<T> = extending
+    ? { ...last, values }
+    : { values, buckets: new Map(), fallback: [], entries: 0 };
+  const { buckets, fallback } = build;
+  for (let index = extending ? last.values.length : 0; index < values.length; index++) {
+    const value = values[index] as T;
     const ordered = { index, value };
     const rules = ruleOf(value);
     const keys = new Set<string>();
@@ -434,8 +455,9 @@ function cascadeSubjectIndex<T>(
       fallback.push(ordered);
       continue;
     }
-    entries += keys.size;
-    if (entries > 8192) {
+    build.entries += keys.size;
+    if (build.entries > 8192) {
+      lastIndexBuilds.delete(cache);
       cache.set(values, null);
       return;
     }
@@ -445,6 +467,7 @@ function cascadeSubjectIndex<T>(
       else buckets.set(key, [ordered]);
     }
   }
+  lastIndexBuilds.set(cache, build);
   const index =
     fallback.length <= values.length / 2
       ? { buckets, fallback, fallbackValues: fallback.map(({ value }) => value) }
@@ -4324,10 +4347,79 @@ const syntaxDeclarationBlocks = new WeakMap<
   Extract<CssNode, { type: "Block" }>,
   DeclarationBlock
 >();
+/** The names `observes` is asked about: they affect style through selectors alone. */
+function isSelectorOnlyName(name: string): boolean {
+  return /^(?:role$|data-|aria-)/.test(name);
+}
+
+type SourceReads = { text: boolean; names?: readonly string[]; selectorOnly: boolean };
+// Each sheet record's source is scanned once, so appending sheets one at a time stays linear.
+const scannedSources = new WeakMap<SheetRecord, SourceReads>();
+
+/**
+ * What one sheet's source can read besides structure: text (`:empty`, `:has(` and other text
+ * readers) and attribute names, lowercased; no `names` when anything may be read (an escape,
+ * `@import`, `@scope`, `attr()`, or a bracket the scan cannot read). The scan over-collects
+ * (strings, declarations) and never under-collects an unescaped selector.
+ */
+function sourceReads(record: SheetRecord): SourceReads {
+  const known = scannedSources.get(record);
+  if (known) return known;
+  // Comments go, strings stay, so a comment cannot split a selector and a string cannot hide one.
+  const css = record.text.replace(
+    /"[^"\n]*(?:"|$)|'[^'\n]*(?:'|$)|\/\*[\s\S]*?(?:\*\/|$(?![\s\S]))/gm,
+    (token) => (token.startsWith("/") ? "" : token),
+  );
+  // Every `[`, after an optional namespace prefix; an empty name is a bracket the scan cannot read.
+  const names = Array.from(
+    css.matchAll(/\[\s*(?:(?:\*|[^\s|\]=~^$*]*)\|(?!=))?([^\s|\]=~^$*]*)/g),
+    ([, name]) => name?.toLowerCase() ?? "",
+  );
+  const reads =
+    /\\|@import|@scope|attr\(/i.test(css) || names.includes("")
+      ? { text: true, selectorOnly: true }
+      : {
+          text: /:(?:empty|has\(|dir\(|(?:in)?valid|user-|blank|placeholder-shown)|:first-l/i.test(
+            css,
+          ),
+          names,
+          selectorOnly: names.some(isSelectorOnlyName),
+        };
+  scannedSources.set(record, reads);
+  return reads;
+}
+
+let userAgentNames: readonly string[] | undefined;
+/**
+ * The attribute names jsdom's default stylesheet's selectors read, lowercased. Its `:link` and
+ * `:dir()` also read `href` and `dir`, which scoped style invalidation never skips anyway.
+ */
+function userAgentAttributeNames(): readonly string[] {
+  if (userAgentNames) return userAgentNames;
+  const names = new Set<string>();
+  // The table's :is()/:not() nesting is finite.
+  const visit = (selectors: readonly UserAgentSelector[]): void => {
+    for (const { compounds } of selectors)
+      for (const { attributes, pseudos } of compounds) {
+        for (const [name] of attributes ?? []) names.add(name.toLowerCase());
+        for (const pseudo of pseudos ?? [])
+          if (pseudo[0] === "is" || pseudo[0] === "not") visit(pseudo[1]);
+      }
+  };
+  for (const rule of userAgentTable().rules) visit(rule.selectors);
+  return (userAgentNames = [...names]);
+}
+
 const statelessSelections = new Map<string, ParsedRuleSelection>();
 const windowSelections = new WeakMap<
   Parameters<typeof compileSelector>[0]["statePseudos"],
   Map<string, ParsedRuleSelection>
+>();
+// Each Window's structure counter, keyed like its selection cache, so stepped `:nth-*(An+B)` in
+// stylesheet matching reads cached sibling positions.
+const windowStructures = new WeakMap<
+  Parameters<typeof compileSelector>[0]["statePseudos"],
+  NonNullable<Parameters<typeof compileSelector>[0]["structure"]>
 >();
 
 function rememberSyntax<T>(
@@ -4981,11 +5073,14 @@ function parseRuleSelection({
       }),
     });
   }
+  const structure =
+    selections === statelessSelections ? undefined : windowStructures.get(statePseudos);
   const compileOptions = {
     isXML,
     statePseudos: selections === statelessSelections ? {} : statePseudos,
     strictSyntax: featureQuery,
     namespaces,
+    ...(structure && { structure }),
   };
   const selectors: SelectorEntry[] = [];
   const serializedSelectors: string[] = [];
@@ -6732,7 +6827,9 @@ export function createStyles(input: {
   importCompleted: (owner: Raw.Element, type: "load" | "error") => void;
   writeInlineStyle: (node: Raw.Element, text: string) => void;
   exposeInterface: <T extends Function>(name: string, real: T) => T;
+  structure: NonNullable<Parameters<typeof compileSelector>[0]["structure"]>;
 }) {
+  windowStructures.set(input.statePseudos, input.structure);
   function supportsSelector(selector: string): boolean {
     if (selector.includes(":") && !selector.includes("::details-content"))
       return selectorFeatureSupported(selector);
@@ -7487,12 +7584,17 @@ export function createStyles(input: {
     entries: SheetRecord[];
   };
   let documentSheets: CollectionSnapshot | undefined;
+  // What the current document sheet set reads; see `readsOf`.
+  let sheetReads:
+    | { entries: SheetRecord[]; text: boolean; names?: Set<string>; selectorOnly: boolean }
+    | undefined;
   let scopedSheets: WeakMap<Raw.ParentNode, CollectionSnapshot> | undefined;
 
   function invalidateSheetMembership(): void {
     // Sheet owners can keep an entire detached tree alive until the next CSS read.
     documentSheets = undefined;
     scopedSheets = undefined;
+    sheetReads = undefined;
   }
 
   function linkedSheetChanged(): void {
@@ -8431,30 +8533,51 @@ export function createStyles(input: {
     inlineWriteRevisions.set(node, after);
   }
 
-  let styleAttributeScan: { entries: SheetRecord[]; ignored: boolean } | undefined;
+  /**
+   * What the document sheet set and the user-agent table can read besides structure: the union of
+   * `sourceReads`. Exposed or adopted sheets can change without new source, so `observes` checks
+   * those first.
+   */
+  function readsOf(entries: SheetRecord[]): NonNullable<typeof sheetReads> {
+    if (sheetReads?.entries === entries) return sheetReads;
+    let text = false;
+    let names: Set<string> | undefined = new Set(userAgentAttributeNames());
+    let selectorOnly = [...names].some(isSelectorOnlyName);
+    for (const record of entries) {
+      const source = sourceReads(record);
+      text ||= source.text;
+      selectorOnly ||= source.selectorOnly;
+      if (!source.names) {
+        names = undefined;
+        break;
+      }
+      for (const name of source.names) names.add(name);
+    }
+    const reads = { entries, text, selectorOnly, ...(names && { names }) };
+    // Only a stable document collection answers `observes`; invalidateSheetMembership clears it.
+    if (entries === documentSheets?.entries) sheetReads = reads;
+    return reads;
+  }
+
+  /**
+   * Whether a text edit (no `name`), or a write to attribute `name`, can change a completed computed
+   * style. Callers pass only names that affect style through selectors alone: `role`, `data-*` and
+   * `aria-*`, not namespaced. Without a collected document sheet set the answer is yes: this runs
+   * inside mutations, so it never collects sheets itself. Inline `attr()` is handled where frames
+   * certify.
+   */
+  function observes(name?: string): boolean {
+    // Pure over cached source scans, so it may run inside a mutation; a defined snapshot is current.
+    const reads = sheetReads ?? (documentSheets && readsOf(documentSheets.entries));
+    if (!reads || exposedStylesheets || didAdoptStylesheets) return true;
+    if (name === undefined) return reads.text;
+    // Names compare lowercased: XML keeps case, and folding only adds matches.
+    return reads.selectorOnly && (!reads.names || reads.names.has(name.toLowerCase()));
+  }
+
   /** True when no document rule's selector can read a `style` attribute (conservatively). */
   function selectorsIgnoreStyleAttribute(): boolean {
-    const entries = collect(input.document);
-    if (styleAttributeScan?.entries === entries) return styleAttributeScan.ignored;
-    let ignored = true;
-    const pending = entries.map((record) => record.rules);
-    // Rule nesting is finite and acyclic; imports are declined rather than followed.
-    scan: while (pending.length) {
-      for (const rule of pending.pop() ?? []) {
-        let text: string | undefined = "";
-        if (rule.kind === "style") text = rule.selection.current.text;
-        else if (rule.kind === "declaration")
-          text = rule.view.selectorText ?? (rule.selectors.length ? undefined : "");
-        else if (rule.kind === "import" || rule.kind === "scope") text = undefined;
-        if (text === undefined || /style|\\/i.test(text)) {
-          ignored = false;
-          break scan;
-        }
-        if ("rules" in rule && rule.kind !== "keyframes") pending.push(rule.rules);
-      }
-    }
-    styleAttributeScan = { entries, ignored };
-    return ignored;
+    return readsOf(collect(input.document)).names?.has("style") === false;
   }
 
   /** Whether every revision after `proven` up to `current` was an inline write that `node` cannot see. */
@@ -10068,15 +10191,13 @@ export function createStyles(input: {
         }
       }
       if (!activePseudo) {
+        const text = element.attrs.find((attr) => !attr.namespace && attr.name === "style")?.value;
+        // attr() reads attribute writes that `observes` lets pass without a revision.
+        if (text && /attr\(|\\/i.test(text)) reusableEligible = false;
         const inline = inlineStyles?.get(element)?.style;
         if (inline) take(inline, 2 ** 52);
-        else {
-          const text = element.attrs.find(
-            (attr) => !attr.namespace && attr.name === "style",
-          )?.value;
-          // A lean view leaves el.style unmaterialized; its values hold no URL needing a base.
-          if (text) take(leanInlineDeclaration(text) ?? inlineStyle(element), 2 ** 52);
-        }
+        // A lean view leaves el.style unmaterialized; its values hold no URL needing a base.
+        else if (text) take(leanInlineDeclaration(text) ?? inlineStyle(element), 2 ** 52);
       }
       if (shape && !sheetRegistrations) {
         for (const candidate of siblingFrames
@@ -10917,6 +11038,7 @@ export function createStyles(input: {
     MediaList,
     syncSheetMedia,
     invalidateSheetMembership,
+    observes,
     adopted: (root: Raw.ParentNode) => adoption(root).view,
     setAdopted,
     applySheet,

@@ -106,6 +106,71 @@ describe("Element.matches positional pseudo-classes", () => {
   );
 });
 
+/** `size * SPREAD` list items under a stylesheet whose only rule is a stepped `:nth-child`. */
+const styledList = (size: number): ListFixture => {
+  const items = "<li></li>".repeat(size * SPREAD);
+  const { window } = new JSDOM(
+    `<style>li:nth-child(odd) { margin-left: 1px }</style><ul>${items}</ul>`,
+  );
+  const parent = window.document.querySelector("ul");
+  if (!parent) throw new Error("Expected the list");
+  return { window, items: elementsOf(parent) };
+};
+
+describe("computed style under stepped :nth-child", () => {
+  // Stylesheet matching reads the same cached positions as Window queries.
+  expectLinear(
+    "getComputedStyle under li:nth-child(odd) for every item after a child-list edit",
+    styledList,
+    ({ window, items }) => {
+      // A child-list edit drops computed frames and cached positions, so each run matches anew.
+      window.document.body?.append("");
+      let total = 0;
+      for (const item of items)
+        total += window.getComputedStyle(item).getPropertyValue("margin-left").length;
+      return total;
+    },
+    close,
+  );
+
+  it("should match jsdom after child-list edits", () => {
+    // Given: 40 items under li:nth-child(odd), each item's style read once.
+    // When: items are inserted, removed, moved and replaced, with every item read after each edit.
+    // Then: every read equals jsdom's.
+    const observe = (Constructor: typeof JSDOM): string[] => {
+      const { window } = new Constructor(
+        `<style>li:nth-child(odd) { margin-left: 1px } li:nth-child(3n+1) { margin-right: 2px }</style><ul>${"<li></li>".repeat(40)}</ul>`,
+      );
+      try {
+        const { document } = window;
+        const parent = document.querySelector("ul");
+        if (!parent) throw new Error("Expected the list");
+        const read = (): string =>
+          elementsOf(parent)
+            .map((item) => {
+              const style = window.getComputedStyle(item);
+              return `${style.getPropertyValue("margin-left")} ${style.getPropertyValue("margin-right")}`;
+            })
+            .join(",");
+        const edits: (() => void)[] = [
+          () => parent.prepend(document.createElement("li")),
+          () => parent.firstElementChild?.remove(),
+          () => parent.insertBefore(document.createElement("p"), parent.children[7] ?? null),
+          () => parent.append(parent.children[3] ?? ""),
+          () => parent.children[10]?.replaceWith(document.createElement("li"), "text"),
+          () => parent.insertAdjacentHTML("afterbegin", "<li></li><li></li><!--c-->"),
+          () => parent.replaceChildren(...elementsOf(parent).reverse()),
+          () => (parent.innerHTML = "<li></li>".repeat(25)),
+        ];
+        return [read(), ...edits.map((edit) => (edit(), read()))];
+      } finally {
+        window.close();
+      }
+    };
+    expect(observe(JSDOM)).toEqual(observe(reference.JSDOM));
+  });
+});
+
 /** A deterministic 32-bit generator, so both implementations replay one edit script. */
 function random(seed: number): (bound: number) => number {
   let state = seed >>> 0;

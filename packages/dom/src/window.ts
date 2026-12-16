@@ -2959,8 +2959,11 @@ function buildWindow(
     return true;
   }
 
+  // Read on every text and attribute write, so it is kept apart from the binding's large object.
+  let styleObserves: ((name?: string) => boolean) | undefined;
   function styles() {
-    return (styleBinding ??= createStyles({
+    if (styleBinding) return styleBinding;
+    styleBinding = createStyles({
       exposeInterface: lazyInterfaces.expose,
       objectPrototype: Object.getPrototypeOf(EventTarget.prototype),
       functionPrototype: Object.getPrototypeOf(EventTarget),
@@ -2983,6 +2986,7 @@ function buildWindow(
       DOMException,
       isXML: options.isXML ?? false,
       statePseudos,
+      structure: selectorStructure,
       directionality,
       report: (text, error) => options.reportStyleError?.(text, error),
       reportInvalidImport: (url, base) =>
@@ -3036,7 +3040,9 @@ function buildWindow(
           return { status: "failed" };
         }
       },
-    }));
+    });
+    styleObserves = styleBinding.observes;
+    return styleBinding;
   }
   const timers = createWindowTimers((handler, args) => {
     try {
@@ -6009,7 +6015,8 @@ function buildWindow(
       return;
     }
     const oldValue = dataOf(node);
-    computedStyleRevision++;
+    // Only text-reading selectors see other text; `style` sheet text advances the revision below.
+    if (styleObserves?.() !== false) computedStyleRevision++;
     const removed = Math.min(count, oldValue.length - offset);
     const next = oldValue.slice(0, offset) + value + oldValue.slice(offset + removed);
     if (tree.isTextNode(node)) node.value = next;
@@ -6280,9 +6287,12 @@ function buildWindow(
     const selectorOnly =
       !namespace &&
       (name === "class" || name === "role" || name.startsWith("data-") || name.startsWith("aria-"));
+    // Beyond that, a write no collected selector names is unobservable (`observes` in styles.ts).
     const styleChanged =
       !selectorOnly ||
-      (record.parentNode !== null && (oldValue === null || attribute(record, name) !== oldValue));
+      (record.parentNode !== null &&
+        (oldValue === null || attribute(record, name) !== oldValue) &&
+        (name === "class" || styleObserves?.(name) !== false));
     if (styleChanged) computedStyleRevision++;
     noteAttributeChange(record, attr, oldValue);
     // A detached element cannot displace a document match. Insertion invalidates its key.
