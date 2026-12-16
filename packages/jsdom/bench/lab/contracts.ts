@@ -54,6 +54,14 @@ export const scenarioSchema = z.enum([
   "serialize",
   "windows-live",
   "windows-style-live",
+  "children-index",
+  "sibling-walk",
+  "element-sibling-walk",
+  "live-collection-repeat",
+  "deep-computed-chain",
+  "label-control",
+  "id-write-lookup",
+  "attr-write-then-query",
 ]);
 export const modeSchema = z.enum(["timing", "memory", "cpu", "allocation"]);
 export const dimensionsSchema = z.object({
@@ -65,7 +73,8 @@ export const dimensionsSchema = z.object({
   warmupBatches: z.number().int().min(0).max(101).default(8),
   warmupOperations: z.number().int().min(1).max(100000).default(32),
   turnPolicy: z.enum(["burst", "between-batches"]).default("burst"),
-  scriptMode: z.enum(["default", "outside-only", "dangerously"]).default("default"),
+  // "vitest" is Vitest's jsdom environment: runScripts "dangerously", pretendToBeVisual and http://localhost:3000.
+  scriptMode: z.enum(["default", "outside-only", "dangerously", "vitest"]).default("default"),
 });
 export type Dimensions = z.infer<typeof dimensionsSchema>;
 export type Provider = z.infer<typeof providerSchema>;

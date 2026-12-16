@@ -59,10 +59,13 @@ export async function loadProvider(
   else delete process.env.RUN_DOM_HTML_PARSER;
   const consumer = provider === "run-dom-rust" ? "run-dom" : provider;
   const require = createRequire(join(cohort, consumer, "package.json"));
-  const options = {
-    url: "https://example.test/",
-    ...(dimensions.scriptMode === "default" ? {} : { runScripts: dimensions.scriptMode }),
-  };
+  const options =
+    dimensions.scriptMode === "vitest"
+      ? { runScripts: "dangerously", pretendToBeVisual: true, url: "http://localhost:3000" }
+      : {
+          url: "https://example.test/",
+          ...(dimensions.scriptMode === "default" ? {} : { runScripts: dimensions.scriptMode }),
+        };
   if (provider === "happy-dom") {
     if (dimensions.scriptMode !== "default")
       throw new Error("Happy DOM has no equivalent jsdom runScripts realm contract");
