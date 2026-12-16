@@ -5304,6 +5304,8 @@ function leanDeclarationBlock(
 }
 const leanBlocks = new WeakSet<DeclarationBlock>();
 const leanViews = new WeakMap<DeclarationBlock, LeanDeclaration>();
+// Style attribute text to its immutable lean view, or null when cssstyle must read it.
+const leanInlineViews = new Map<string, LeanDeclaration | null>();
 
 /** The cascade's read-only view of a lean block; script gets a cssstyle declaration restored from it. */
 class LeanDeclaration implements DeclarationImplementation {
@@ -8574,6 +8576,49 @@ export function createStyles(input: {
   // cssstyle's border, flex and box longhand setters rebuild their shorthand from sibling state.
   const statefulSetter =
     /^(?:border(?:-(?:top|right|bottom|left))?(?:-(?:width|style|color))?|flex(?:-(?:grow|shrink|basis))?|(?:margin|padding)(?:-(?:top|right|bottom|left))?)$/;
+  // cssstyle's overflow axes and radius corners also rebuild their shorthand from sibling state.
+  const statefulInline = /^(?:overflow-[xy]|border-(?:top|bottom)-(?:left|right)-radius)$/;
+  /** The cascade's view of a style attribute whose every declaration stores only itself, or undefined. */
+  function leanInlineDeclaration(text: string): LeanDeclaration | undefined {
+    const known = leanInlineViews.get(text);
+    if (known !== undefined) return known ?? undefined;
+    let lean: LeanDeclaration | null = null;
+    // A semicolon only ends a declaration outside quotes, comments and blocks; decline all three.
+    if (text.length <= 1024 && !/["'\\!{}[\]]|\/\*/.test(text)) {
+      const values = new Map<string, string>();
+      for (const part of text.split(";")) {
+        if (/^[\t\n\f\r ]*$/.test(part)) continue;
+        const match = /^[\t\n\f\r ]*([a-z][a-z-]*)[\t\n\f\r ]*:[\t\n\f\r ]*(.*?)[\t\n\f\r ]*$/.exec(
+          part,
+        );
+        const [, name = "", value = ""] = match ?? [];
+        const stored =
+          !values.has(name) &&
+          !statefulSetter.test(name) &&
+          !statefulInline.test(name) &&
+          !/[\t\n\f\r]| {2}/.test(value)
+            ? // The inline recognizer's values are the ones inlineStyle() seeds into cssstyle.
+              (leanStoredValue(name, value) ??
+              parseInlineBlock(`${name}: ${value}`)?.entries[0]?.[1])
+            : undefined;
+        if (stored === undefined) {
+          values.clear();
+          break;
+        }
+        values.set(name, stored);
+      }
+      if (values.size || /^[\t\n\f\r ;]*$/.test(text))
+        lean = new LeanDeclaration({
+          values,
+          priorities: new Map(),
+          properties: [...values.keys()],
+          borderOrder: undefined,
+          lastBorderOrder: 0,
+        });
+    }
+    rememberSyntax(leanInlineViews, text, lean, 256);
+    return lean ?? undefined;
+  }
   function setComputedProperty(style: ComputedDeclaration, name: string, value: string): void {
     const key = name + "\0" + value;
     let stored = validatedWrites.get(key);
@@ -9898,10 +9943,13 @@ export function createStyles(input: {
       if (!activePseudo) {
         const inline = inlineStyles?.get(element)?.style;
         if (inline) take(inline, 2 ** 52);
-        else if (
-          element.attrs.some((attr) => !attr.namespace && attr.name === "style" && attr.value)
-        )
-          take(inlineStyle(element), 2 ** 52);
+        else {
+          const text = element.attrs.find(
+            (attr) => !attr.namespace && attr.name === "style",
+          )?.value;
+          // A lean view leaves el.style unmaterialized; its values hold no URL needing a base.
+          if (text) take(leanInlineDeclaration(text) ?? inlineStyle(element), 2 ** 52);
+        }
       }
       if (shape && !sheetRegistrations) {
         for (const candidate of siblingFrames
