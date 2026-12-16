@@ -151,19 +151,12 @@ const fixtures: Record<string, Fixture> = {
 };
 
 // Materialized RunDOM values that already differed from jsdom 31.0.1 before reads were deferred,
-// keyed by fixture with and without the unrelated stylesheet. RunDOM inherits fewer properties
-// than jsdom's definitions mark inherited, and its user-agent sheet and shorthand expansion are
-// smaller. Remove a name once its materialized value matches jsdom.
+// keyed by fixture with and without the unrelated stylesheet. RunDOM's user-agent rules are a
+// subset of jsdom's default stylesheet, `word-wrap` does not reach `overflow-wrap`, and
+// `text-decoration` leaves its color as `currentcolor`. Remove a name once it matches jsdom.
 const knownDivergences: Record<string, string> = {
-  "a shadow-tree element": "margin-block-end margin-block-start margin-bottom margin-top",
-  "an element whose parent declares the property":
-    "-webkit-text-fill-color -webkit-text-stroke-color -webkit-text-stroke-width accent-color border-collapse border-spacing caret-color color-interpolation color-interpolation-filters empty-cells fill-opacity hyphenate-limit-chars hyphenate-limit-lines hyphenate-limit-zone image-orientation initial-letter-align initial-letter-wrap interest-delay-end interest-delay-start line-height-step line-padding list-style-image list-style-position list-style-type marker-end marker-mid marker-start math-depth quotes ruby-align ruby-merge stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width tab-size text-align-all text-align-last text-autospace text-combine-upright text-decoration-skip-box text-decoration-skip-spaces text-emphasis-color text-emphasis-position text-emphasis-style text-indent text-justify text-size-adjust text-spacing-trim text-underline-offset text-underline-position text-wrap-mode voice-balance",
-  "an element with flow-relative margins and vertical writing": "padding-left",
-  "an element with inline shorthand winners":
-    "background-repeat-block background-repeat-inline border-end-end-radius border-end-start-radius border-start-end-radius border-start-start-radius bottom inset-inline-end inset-inline-start overflow-block overflow-inline overflow-wrap overflow-x overflow-y padding-left padding-right scroll-margin-block-end scroll-margin-block-start scroll-margin-inline-end scroll-margin-inline-start text-decoration-color top",
-  "an element with shorthand winners in a rule":
-    "background-repeat-block background-repeat-inline border-end-end-radius border-end-start-radius border-start-end-radius border-start-start-radius bottom inset-inline-end inset-inline-start overflow-block overflow-inline overflow-wrap overflow-x overflow-y padding-left padding-right scroll-margin-block-end scroll-margin-block-start scroll-margin-inline-end scroll-margin-inline-start text-decoration-color top",
-  "an element with winners for other properties": "inline-size",
+  "an element with inline shorthand winners": "overflow-wrap text-decoration-color",
+  "an element with shorthand winners in a rule": "overflow-wrap text-decoration-color",
   "user-agent element <a id=t href=x>a</a>":
     "-webkit-text-fill-color -webkit-text-stroke-color border-block-end-color border-block-start-color border-bottom-color border-inline-end-color border-inline-start-color border-left-color border-right-color border-top-color caret-color color column-rule-color cursor outline-color row-rule-color text-decoration-color text-decoration-line text-emphasis-color",
   "user-agent element <button id=t>b</button>":
@@ -180,10 +173,7 @@ const knownDivergences: Record<string, string> = {
     "align-content appearance overflow-block overflow-inline overflow-x overflow-y",
   "user-agent element <input id=t>":
     "align-content appearance overflow-block overflow-inline overflow-x overflow-y",
-  "user-agent element <p id=t>p</p>":
-    "margin-block-end margin-block-start margin-bottom margin-top",
-  "user-agent element <pre id=t></pre>":
-    "margin-block-end margin-block-start margin-bottom margin-top text-wrap-mode white-space-collapse",
+  "user-agent element <pre id=t></pre>": "text-wrap-mode white-space-collapse",
   "user-agent element <select id=t><option>o</option></select>":
     "appearance background-color box-sizing",
   "user-agent element <svg><circle id=t /></svg>": "transform-origin",
@@ -416,6 +406,34 @@ describe("getComputedStyle initial-value reads", () => {
       bare: { values: initial, added: 0 },
       styled: { values: initial, added: 0 },
     });
+  });
+
+  it("should give lists jsdom's user-agent markers over an inherited list style", () => {
+    // Given: nested lists, plain and under a parent that declares a list style
+    const lists =
+      "<ul><li>a<ul><li>b<ul><li>c<ol><li>d</li></ol></li></ul></li></ul></li></ul><menu><li>e</li></menu><dir><li>f</li></dir>";
+    for (const html of [
+      lists,
+      unusedSheet + lists,
+      `<div style="list-style: square inside">${lists}</div>`,
+      `${unusedSheet}<div style="list-style-type: lower-roman">${lists}</div>`,
+    ]) {
+      const read = (window: Window) =>
+        [...window.document.querySelectorAll("body *")].map(
+          (element) =>
+            `${element.localName}: ${window.getComputedStyle(element).getPropertyValue("list-style-type")}`,
+        );
+      const ours = new JSDOM(html).window;
+      const theirs = new ReferenceJSDOM(html).window;
+      try {
+        // When: every element's list-style-type is read
+        // Then: each is jsdom's (disc, circle, square by depth; decimal for ol; inherited by li)
+        expect(read(ours)).toEqual(read(theirs));
+      } finally {
+        ours.close();
+        theirs.close();
+      }
+    }
   });
 
   function enumeration(style: Declaration) {

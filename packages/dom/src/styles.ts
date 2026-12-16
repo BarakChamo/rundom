@@ -38,6 +38,8 @@ import { createRequire } from "node:module";
 import { serializePhysicalBorder, isPhysicalBorder } from "./css-border-serialization.js";
 import { InlineDeclaration, parseInlineBlock } from "./inline-declaration.js";
 import { parseSizeDeclaration } from "./css-sizing.js";
+import { inheritedProperties as inherited } from "./css-inherited.js";
+import { logicalCounterparts, logicalGroups, logicalPairs } from "./css-logical.js";
 import { acceptsAnchors, anchorComponents } from "./css-anchor.js";
 import { hasContextlessPercentage, serializeCSSMath } from "./css-numeric.js";
 import { directExpansion, directSpecifiedValue, reservedWords } from "./css-direct-values.js";
@@ -632,8 +634,12 @@ function physicalBorderSides(writingMode: string, rtl: boolean): readonly string
   ];
 }
 
+// Flow-relative widths read their own side's style, as in jsdom.
 const borderWidthStyles = new Map(
-  borderSides.map((side) => [`border-${side}-width`, `border-${side}-style`]),
+  [...borderSides, "block-start", "block-end", "inline-start", "inline-end"].map((side) => [
+    `border-${side}-width`,
+    `border-${side}-style`,
+  ]),
 );
 
 const borderSideStyles = new Set(borderWidthStyles.values());
@@ -1383,10 +1389,39 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
     writtenLonghands.set(source, found);
     return found;
   }
+  // The flow-relative or physical longhands each declared name writes, for logical pairing.
+  const logicalWrites = new Map<string, readonly string[]>();
+  function writtenLogicalLonghands(source: string): readonly string[] {
+    let known = logicalWrites.get(source);
+    if (known) return known;
+    // A group's own shorthand writes its physical side even where cssstyle lists no longhands.
+    known = logicalCounterparts.has(source)
+      ? [source]
+      : source.startsWith("--")
+        ? []
+        : [
+            ...new Set([
+              ...[...writes(source)].filter((name) => logicalCounterparts.has(name)),
+              ...(logicalGroups.get(source)?.[1] ?? []),
+            ]),
+          ];
+    if (!source.startsWith("--")) logicalWrites.set(source, known);
+    return known;
+  }
+  /** Whether a declared name writes a longhand `name` can pair with in some writing mode. */
+  function writesCounterpart(name: string, declared: Iterable<string>): boolean {
+    const counterparts = logicalCounterparts.get(name);
+    if (!counterparts) return false;
+    for (const source of declared)
+      if (writtenLogicalLonghands(source).some((member) => counterparts.includes(member)))
+        return true;
+    return false;
+  }
   /**
    * The computed value of `name` when none of the `declared` winners can write it and it reads
-   * no other property; undefined sends the read to the materialized declaration. Margins pair
-   * physical and flow-relative sides, and border longhands read each other or the foreground.
+   * no other property; undefined sends the read to the materialized declaration. Margins and
+   * every longhand whose flow-relative or physical pair is declared pair with it, and border
+   * longhands read each other or the foreground.
    */
   function unsetValue(name: string, declared: Iterable<string>): string | undefined {
     if (
@@ -1397,8 +1432,11 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
       plainNameKind(name) & (plainShorthand | plainGeneral)
     )
       return undefined;
+    const counterparts = logicalCounterparts.get(name);
     for (const source of declared) {
       if (source === name || source === "all") return undefined;
+      if (counterparts && writtenLogicalLonghands(source).some((n) => counterparts.includes(n)))
+        return undefined;
       if (
         !source.startsWith("--") &&
         plainNameKind(source) & (plainShorthand | plainGeneral) &&
@@ -2953,7 +2991,15 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
       computedContexts.get(source) ?? createComputedPublisher(source, inherited, foreground);
     return publish();
   }
-  return { CSSStyleDeclaration, CSSStyleProperties, computedContext, computedView, unsetValue };
+  return {
+    CSSStyleDeclaration,
+    CSSStyleProperties,
+    computedContext,
+    computedView,
+    unsetValue,
+    writesCounterpart,
+    writtenLogicalLonghands,
+  };
 }
 
 function sheetIndex(key: PropertyKey): number | undefined {
@@ -6088,7 +6134,21 @@ function userAgentStyle(element: Raw.Element) {
     userAgentDisplay,
     userAgentContentVisibility,
     needsDirection,
+    userAgentListStyle: isHTML ? listMarker(element) : undefined,
   };
+}
+
+const listTags = new Set(["dir", "menu", "ol", "ul"]);
+/** jsdom's user-agent list-style-type for a list: decimal for ol, else disc, circle, square by list depth. */
+function listMarker(element: Raw.Element): string | undefined {
+  if (!listTags.has(element.tagName)) return undefined;
+  if (element.tagName === "ol") return "decimal";
+  let depth = 0;
+  for (let parent = element.parentNode; parent && tree.isElementNode(parent) && depth < 2;) {
+    if (parent.namespaceURI === html.NS.HTML && listTags.has(parent.tagName)) depth++;
+    parent = parent.parentNode;
+  }
+  return depth === 0 ? "disc" : depth === 1 ? "circle" : "square";
 }
 
 function resolveCSSURLs(value: string, base: string): string {
@@ -6536,27 +6596,6 @@ function computedTextColor(
   }
 }
 
-const inherited = new Set([
-  "color-scheme",
-  "cursor",
-  "direction",
-  "writing-mode",
-  "text-orientation",
-  "fill",
-  "font-family",
-  "font-size",
-  "font-style",
-  "font-variant",
-  "font-weight",
-  "letter-spacing",
-  "line-height",
-  "stroke",
-  "text-align",
-  "visibility",
-  "white-space",
-  "word-spacing",
-]);
-
 let declarationMetadataInitialized = false;
 function initializeDeclarationMetadata(
   properties: ReadonlyMap<
@@ -6590,7 +6629,6 @@ function initializeDeclarationMetadata(
         ))
     )
       continue;
-    if (metadata.inherited === "yes") inherited.add(name);
     if (!computedInitialValues.has(name) && metadata.initial !== undefined)
       computedInitialValues.set(name, metadata.initial);
   }
@@ -8265,7 +8303,8 @@ export function createStyles(input: {
       )
         return;
       const defaults = element === node ? target : userAgentStyle(element);
-      if (defaults.needsDirection) return;
+      // Lists set an inherited marker, so neither they nor their content use the snapshot.
+      if (defaults.needsDirection || defaults.userAgentListStyle) return;
       // The nearest UA foreground wins in the absence of authored inheritance.
       if (foreground === undefined) {
         if (defaults.isHTML && defaults.tag === "mark") foreground = initialColor;
@@ -8798,13 +8837,17 @@ export function createStyles(input: {
       const { value: specified, base, shorthand, context } = winner;
       const isCustomProperty = name.startsWith("--");
       if (context === -1 || context === Infinity) {
+        // User-agent lengths in em (block margins) compute against the element's font size.
+        const em = /^(\d*\.?\d+)em$/.exec(specified);
         result._setProperty(
           name,
           !isCustomProperty &&
             name.endsWith("-color") &&
             !(name === "outline-color" && specified === "auto")
             ? resolveColor(specified, { currentColor: color, colorScheme })
-            : specified,
+            : em
+              ? `${Number((Number(em[1]) * fontSize).toPrecision(12))}px`
+              : specified,
           "",
         );
         continue;
@@ -8870,7 +8913,9 @@ export function createStyles(input: {
       if (name === "opacity" || name.endsWith("-opacity")) {
         const fraction = value.endsWith("%") ? Number(value.slice(0, -1)) / 100 : Number(value);
         if (Number.isFinite(fraction)) {
-          result._setProperty(name, String(Math.max(0, Math.min(1, fraction))), "");
+          // jsdom 31.0.1 clamps only `opacity`; the SVG `*-opacity` values keep their range.
+          const clamped = name === "opacity" ? Math.max(0, Math.min(1, fraction)) : fraction;
+          result._setProperty(name, String(clamped), "");
           continue;
         }
       }
@@ -9017,34 +9062,40 @@ export function createStyles(input: {
     if (property !== undefined) return result;
     if (placements && placementIndex < placements.length)
       result._setProperty(` ${placementIndex}`, "1", "");
-    if (
-      winners.has("margin-block-start") ||
-      winners.has("margin-block-end") ||
-      winners.has("margin-inline-start") ||
-      winners.has("margin-inline-end")
-    ) {
-      const sides = physicalBorderSides(
-        result.getPropertyValue("writing-mode"),
-        result.getPropertyValue("direction") === "rtl",
-      );
-      for (const [index, axis] of [
-        "block-start",
-        "block-end",
-        "inline-start",
-        "inline-end",
-      ].entries()) {
-        const logical = "margin-" + axis;
-        const physical = "margin-" + sides[index];
-        const logicalWinner = objectWinner(winners.get(logical));
-        const physicalWinner = objectWinner(winners.get(physical));
+    // A flow-relative longhand and its physical pair share one cascade, as in jsdom: the
+    // higher-ranked or later declaration of either sets both.
+    let paired: Map<string, Winner> | undefined;
+    const { writtenLogicalLonghands } = declarationInterface();
+    for (const [name, winner] of winners) {
+      if (typeof winner === "string") continue;
+      for (const member of writtenLogicalLonghands(name)) {
+        const incumbent = (paired ??= new Map()).get(member);
+        if (!incumbent || outranks(winner, incumbent)) paired.set(member, winner);
+      }
+    }
+    if (paired) {
+      const writingMode = result.getPropertyValue("writing-mode");
+      const rtl =
+        result.getPropertyValue("direction") === "rtl" &&
+        !(
+          writingMode.startsWith("vertical-") &&
+          result.getPropertyValue("text-orientation") === "upright"
+        );
+      for (const [logical, physical] of logicalPairs(writingMode, rtl)) {
+        const logicalWinner = paired.get(logical);
+        const physicalWinner = paired.get(physical);
         if (!logicalWinner && !physicalWinner) continue;
         const logicalWins =
-          logicalWinner && (!physicalWinner || outranks(logicalWinner, physicalWinner));
-        result._setProperty(
-          logicalWins ? physical : logical,
-          result.getPropertyValue(logicalWins ? logical : physical),
-          "",
-        );
+          logicalWinner !== undefined &&
+          (physicalWinner === undefined || outranks(logicalWinner, physicalWinner));
+        // Copy the stored value so each side's read-time rules (border styles, currentcolor) apply.
+        // A side a stored shorthand wrote (overflow, border-radius) is stored too.
+        const source = logicalWins ? logical : physical;
+        const stored = result._values.get(source);
+        const value = stored ?? result.getPropertyValue(source);
+        if (!value) continue;
+        if (stored === undefined) result._setProperty(source, value, "");
+        result._setProperty(logicalWins ? physical : logical, value, "");
       }
     }
     if (borderColorSourceOrder.has(result)) {
@@ -9235,6 +9286,7 @@ export function createStyles(input: {
           if (winners.has("all")) return;
           if (!custom && !independentProperties.has(name))
             return declarationInterface().unsetValue(name, winners.keys());
+          if (declarationInterface().writesCounterpart(name, winners.keys())) return;
           const known = reads?.get(name);
           if (known !== undefined) return known;
           const winner = winners.get(name);
@@ -9541,6 +9593,7 @@ export function createStyles(input: {
         userAgentDisplay,
         userAgentContentVisibility,
         needsDirection,
+        userAgentListStyle,
       } = activePseudo
         ? {
             isHTML: false,
@@ -9556,6 +9609,7 @@ export function createStyles(input: {
               : undefined,
             userAgentContentVisibility: undefined,
             needsDirection: false,
+            userAgentListStyle: undefined,
           }
         : userAgentStyle(element);
       const userAgentFocus =
@@ -10094,6 +10148,7 @@ export function createStyles(input: {
             : layerIndex === undefined
               ? undefined
               : -layerIndex;
+          let position = 0;
           for (const {
             name,
             important,
@@ -10102,6 +10157,7 @@ export function createStyles(input: {
             shorthand,
             base: propertyBase,
           } of source.entries) {
+            position++;
             // Normal declarations prefer the outer scope. Important declarations prefer the inner scope.
             const offset =
               source.outerDepth && source.outerDepth > 0
@@ -10161,6 +10217,10 @@ export function createStyles(input: {
             if (order !== undefined) {
               winner.block = block;
               winner.order = order;
+            } else if (logicalCounterparts.has(name)) {
+              // A flow-relative longhand and its physical pair compete by declaration position.
+              winner.block = block;
+              winner.order = position;
             }
             if (shorthand) {
               hasVariableShorthand = true;
@@ -10225,6 +10285,8 @@ export function createStyles(input: {
           for (const side of ["block-start", "block-end"])
             winners.set("margin-" + side, { context: -1, weight: 0, value: "1em" });
         }
+        if (userAgentListStyle)
+          winners.set("list-style-type", { context: -1, weight: 0, value: userAgentListStyle });
         if (userAgentColor) winners.set("color", { context: -1, weight: 0, value: userAgentColor });
         if (isHTML && tag === "mark") {
           winners.set("background-color", { context: -1, weight: 0, value: "rgb(255, 255, 0)" });
