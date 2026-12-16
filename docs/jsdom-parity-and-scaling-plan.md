@@ -235,6 +235,18 @@ Measured on Node 24.22.3 through the new lab scenarios and a direct probe, singl
 | B3.6  | W    | `window.ts` L743 to 751       | `needsLiveParser` includes `scriptingEnabled`, so script-enabled Windows bypass the inactive parser and its template cache. Take the inactive path when the markup contains none of `<script`, `<noscript`, `<iframe`, `<frame`, `<object`, `<embed`, `<svg`, an inline `on*=` handler or `shadowrootmode`, and there is no `beforeParse`. Verify `readyState` and event order against jsdom. |
 | B4.6  | W    | none until the cause is known | Profile element creation and append in a Vitest-shaped Window against a default one (`node --cpu-prof`), name the extra work, and propose a fix with its expected gain. No code change in this slice.                                                                                                                                                                                         |
 
+### Script-enabled Windows, investigated (B4.6)
+
+Instruction counts per iteration on Node 24.22.3, shared machine; verify before quoting.
+
+- **Only `runScripts` costs anything.** `pretendToBeVisual` and `url` cost about nothing. In a process that only ever creates one Vitest-shaped Window, ordinary DOM work is 0 to 11% slower than in a default Window.
+- **The 33 µs against 46 µs figure above was mostly a second Window in the process**, of any kind: per-Window prototypes make shared code polymorphic (`Records.read` rose from 19 to 102 ms in the profile). jsdom pays more for the same thing (+56% against +24 to 35%).
+- **B4.6 fix (Lane W, about 2 lines):** `finishInsertedContent` calls `activateInsertedScript(parent)` on every insertion when scripting is on. Guard both calls with the parent being a `<script>`. Expected gain: about 3% of append and 7% of `textContent` writes in script-enabled Windows.
+- **B3.6 is a go, with a smaller gate than first written:** take the inactive-parser path unless the markup contains `<script` (keep the existing `beforeParse`, `shadowrootmode` and XML checks). With that gate the suite showed no new failures and the probes found no observable difference in `readyState`, event order, `<noscript>`, inline handlers, custom-element upgrade or `document.write`. Repeated 1,024-row markup fell from about 1,800 µs to about 613 µs in a Vitest-shaped Window.
+- **B3.1 is confirmed worth doing:** of the extra 3.3M instructions a script-enabled Window costs to create, `vm.createContext` is about 130 µs and cannot be removed (jsdom pays it too); `Object.assign` of 157 bindings onto the global is about 32 µs and can. Node 24 allows private fields on the VM global proxy.
+- **Not determined:** whether Vitest's `vmThreads`/`vmForks` pools put many Windows in one process, which decides whether the second-Window cost reaches real users.
+- **Existing differences from jsdom found on both parser paths, not changed:** at constructor return RunDOM's `readyState` is `"loading"` and jsdom's is `"interactive"`; RunDOM fires `load` before the first timer and jsdom after it.
+
 ## Integration order
 
 1. A0.1 lands first. B1 (all lanes) and A0.2 to A0.4 start at the same time.
