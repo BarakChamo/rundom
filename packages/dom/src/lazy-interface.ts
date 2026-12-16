@@ -65,8 +65,12 @@ class LazyInterface implements ProxyHandler<Function> {
     return Reflect.getOwnPropertyDescriptor(this.real ?? this.#materialize(), key);
   }
   defineProperty(target: Function, key: PropertyKey, descriptor: PropertyDescriptor): boolean {
-    if (!Reflect.defineProperty(this.real ?? this.#materialize(), key, descriptor)) return false;
-    if (descriptor.configurable === false || !Reflect.isExtensible(target)) this.#mirror(key);
+    const real = this.real ?? this.#materialize();
+    if (!Reflect.defineProperty(real, key, descriptor)) return false;
+    // Read the result, not the request: a new key defaults to non-configurable and a partial
+    // redefinition (`{ writable: false }`) changes a non-configurable key the target already holds.
+    const fixed = Reflect.getOwnPropertyDescriptor(real, key)?.configurable === false;
+    if (fixed || !Reflect.isExtensible(target)) this.#mirror(key);
     return true;
   }
   deleteProperty(target: Function, key: PropertyKey): boolean {
