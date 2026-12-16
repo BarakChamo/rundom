@@ -6409,17 +6409,25 @@ function buildWindow(
     if (!list) {
       const foreign = foreignIdentity(node);
       if (foreign) return foreign.children(node, owner) as HTMLCollection;
+      // The owning realm's member cache is dropped on every child-list mutation, so a held
+      // collection neither serves a stale list nor keeps removed children alive.
+      const current = (): Raw.Element[] => {
+        const realm = owningRealm(owner);
+        const cache =
+          realm === token
+            ? collectionMembersCache()
+            : realmTreeOperations.get(realm)?.collectionMembersCache();
+        const known = cache?.get(current);
+        if (known) return known;
+        const members = owner.childNodes.filter(tree.isElementNode);
+        cache?.set(current, members);
+        return members;
+      };
       list = new HTMLCollection(token, {
-        length() {
-          let size = 0;
-          for (const child of owner.childNodes) if (tree.isElementNode(child)) size++;
-          return size;
-        },
+        length: () => current().length,
         at(index) {
-          for (const child of owner.childNodes) {
-            if (tree.isElementNode(child) && index-- === 0) return wrapElement(child);
-          }
-          return undefined;
+          const child = current()[index];
+          return child && wrapElement(child);
         },
       });
       elementLists.set(node, list);

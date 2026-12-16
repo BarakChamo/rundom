@@ -123,6 +123,47 @@ describe("DOM operation scaling", () => {
   );
 
   expectLinear(
+    "indexes every child through a held children collection",
+    listOf,
+    ({ list }) => {
+      const children = list.children;
+      let seen = 0;
+      for (let index = 0; index < children.length; index++) if (children[index]) seen++;
+      return seen;
+    },
+    closeList,
+  );
+
+  expectLinear(
+    "reads children.length once per child",
+    listOf,
+    ({ list }) => {
+      let total = 0;
+      for (let index = 0; index < list.childNodes.length; index++) total += list.children.length;
+      return total;
+    },
+    closeList,
+  );
+
+  expectLinear(
+    "copies children with Array.from",
+    listOf,
+    ({ list }) => Array.from(list.children).length,
+    closeList,
+  );
+
+  expectLinear(
+    "reads childElementCount once per child",
+    listOf,
+    ({ list }) => {
+      let total = 0;
+      for (let index = 0; index < list.childNodes.length; index++) total += list.childElementCount;
+      return total;
+    },
+    closeList,
+  );
+
+  expectLinear(
     "walks firstChild then nextSibling",
     listOf,
     ({ list }) => {
