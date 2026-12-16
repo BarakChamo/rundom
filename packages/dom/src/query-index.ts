@@ -6,6 +6,7 @@ import { normalizeSelector, parseSelectorList } from "./selector-syntax.js";
 
 import { simpleSelectorList } from "./selectors.js";
 import { parseDirectSelector, type DirectComplex } from "./selector-parser.js";
+import type { ChangeKind } from "./change-epochs.js";
 
 const require = createRequire(import.meta.url);
 type Hints = readonly (readonly string[])[];
@@ -83,7 +84,10 @@ export function queryCandidateHints(selector: string): Hints | undefined {
   return hints;
 }
 
-/** Builds a derived view with a fixed entry budget; oversized trees retain linear traversal. */
+/**
+ * Builds a derived view with a fixed entry budget; oversized trees retain linear traversal.
+ * Buckets read only tags, attribute presence, ids and class tokens, so other value writes keep it.
+ */
 export function createQueryIndex(nodes: Iterable<Raw.Node>):
   | {
       readonly entries: number;
@@ -133,6 +137,48 @@ export function createQueryIndex(nodes: Iterable<Raw.Node>):
       return [...members].sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
     },
   };
+}
+
+const everything: readonly ChangeKind[] = [
+  "structure",
+  "id",
+  "class",
+  "attributePresence",
+  "anyAttributeValue",
+  "text",
+];
+
+/**
+ * What a remembered result of `selector` reads: change kinds plus attribute names. Each name is
+ * listed as written and lowercased, since writes are recorded under the stored name: HTML
+ * elements in HTML documents match the lowercased name, other elements and XML the written one.
+ * Selectors outside the direct grammar read everything.
+ */
+export function selectorReads(selector: string): {
+  kinds: readonly ChangeKind[];
+  names: readonly string[];
+} {
+  const direct = parseDirectSelector(selector);
+  if (!direct) return { kinds: everything, names: [] };
+  const kinds = new Set<ChangeKind>(["structure"]);
+  const names = new Set<string>();
+  // Nesting is bounded by the parser's 4,096-character limit.
+  const visit = (list: readonly DirectComplex[]): void => {
+    for (const branch of list)
+      for (const compound of branch.compounds)
+        for (const part of compound) {
+          // id and class also read their attribute by name, which namespaced writes bump.
+          if (part.kind === "id" || part.kind === "class") {
+            kinds.add(part.kind);
+            names.add(part.kind);
+          } else if (part.kind === "attr") names.add(part.name).add(fold(part.name));
+          else if (part.kind === "list") visit(part.list);
+        }
+  };
+  visit(direct.list);
+  // Positional pseudo-classes count elements only; `:empty` is the one direct reader of text.
+  if (direct.pseudos.has("empty")) kinds.add("text");
+  return { kinds: [...kinds], names: [...names] };
 }
 
 const treePseudos = new Set([

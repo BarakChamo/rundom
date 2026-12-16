@@ -7,7 +7,12 @@ import {
   discardCustomReactions,
 } from "./custom-reactions.js";
 import { initializeCustomStates, customStateValues } from "./custom-state.js";
-import { createQueryIndex, queryCandidateHints, queryDependsOnlyOnTree } from "./query-index.js";
+import {
+  createQueryIndex,
+  queryCandidateHints,
+  queryDependsOnlyOnTree,
+  selectorReads,
+} from "./query-index.js";
 import { createChangeEpochs, type ChangeDependency, type ChangeKind } from "./change-epochs.js";
 import {
   defaultTreeAdapter as tree,
@@ -3373,10 +3378,7 @@ function buildWindow(
       return Reflect.apply(factory, receiver, args);
     },
     revision: () => revision,
-    structureChanged() {
-      noteChange("structure");
-      invalidateQueryIndices();
-    },
+    structureChanged: () => noteChange("structure"),
     cachedMembers,
     observeXPathVersion,
     baseURL,
@@ -3449,7 +3451,11 @@ function buildWindow(
   type QueryResult = {
     byRoot: WeakMap<Raw.ParentNode, { owner: Raw.Document; nodes: QueryVector }>;
     kind: "first" | "all";
-    generation: number;
+    // What the selector reads; the result is valid while its stamp is unchanged.
+    dependency: ChangeDependency;
+    stamp: number;
+    // `changes` when the stamp was last confirmed, so hits with no change since skip the stamp.
+    checked: number;
     units: number;
   };
   let queryResults: Map<string, QueryResult> | undefined;
@@ -3462,8 +3468,11 @@ function buildWindow(
   ): QueryVector | undefined {
     if (owningRealm(root) !== token) return undefined;
     const result = queryResults?.get(selector);
-    if (!result || (kind === "all" && result.kind !== "all") || result.generation !== revision)
-      return undefined;
+    if (!result || (kind === "all" && result.kind !== "all")) return undefined;
+    if (result.checked !== changes) {
+      if (result.stamp !== result.dependency.stamp()) return undefined;
+      result.checked = changes;
+    }
     const entry = result.byRoot.get(root);
     return entry?.owner === ownerRecord(root) ? entry.nodes : undefined;
   }
@@ -3483,6 +3492,9 @@ function buildWindow(
     )
       return;
     const previous = queryResults?.get(selector);
+    const reads = previous ? undefined : selectorReads(selector);
+    const dependency =
+      previous?.dependency ?? changeEpochs.dependency(reads?.kinds ?? [], reads?.names);
     if (previous) {
       queryResultUnits -= previous.units;
       queryResultCharacters -= selector.length;
@@ -3491,15 +3503,14 @@ function buildWindow(
       (queryResults?.size ?? 0) >= 512 ||
       queryResultUnits + size > 8192 ||
       queryResultCharacters + selector.length > 32768
-    ) {
-      queryResults = undefined;
-      queryResultUnits = 0;
-      queryResultCharacters = 0;
-    }
+    )
+      forgetQueryResults();
     (queryResults ??= new Map()).set(selector, {
       byRoot: new WeakMap([[root, { owner: ownerRecord(root), nodes }]]),
       kind,
-      generation,
+      dependency,
+      stamp: dependency.stamp(),
+      checked: changes,
       units: size,
     });
     queryResultUnits += size;
@@ -3510,9 +3521,16 @@ function buildWindow(
     indexedRoots = 0;
     indexedEntries = 0;
   }
+  function forgetQueryResults(): void {
+    queryResults = undefined;
+    queryResultUnits = 0;
+    queryResultCharacters = 0;
+  }
   // Per-kind change counters. A member list records the sum of the counters it reads and is
   // valid while that sum is unchanged, so an attribute write keeps lists that do not read it.
   const changeEpochs = createChangeEpochs();
+  // Counts calls that bump the epochs, a cheap first test that nothing changed at all.
+  let changes = 0;
   const memberDependencies: Record<MemberDependency, ChangeDependency> = {
     structure: changeEpochs.dependency(["structure"]),
     class: changeEpochs.dependency(["structure", "class"]),
@@ -3529,26 +3547,39 @@ function buildWindow(
   };
   /** Records a change. `"everything"` stands for a change of unknown extent, such as parser output. */
   function noteChange(kind: ChangeKind | "everything"): void {
+    changes++;
     if (kind === "everything") {
       for (const each of ["id", "class", "attributePresence", "anyAttributeValue", "text"] as const)
         changeEpochs.bump(each);
-    } else if (kind !== "structure") return changeEpochs.bump(kind);
+    } else if (kind !== "structure") {
+      changeEpochs.bump(kind);
+      // Query index buckets read ids, class tokens and attribute presence.
+      if (kind === "id" || kind === "class" || kind === "attributePresence") resetQueryIndices();
+      return;
+    }
     changeEpochs.bump("structure");
-    // Every member list reads child lists, so they go at once and removed nodes are not kept.
+    // Every member list, index and remembered query reads child lists, so they go at once and
+    // removed nodes are not kept.
     liveMembers = undefined;
     tablePositions = undefined;
+    resetQueryIndices();
+    forgetQueryResults();
   }
   /**
    * Records an attribute write after it happened: presence when the attribute was added or removed,
    * and its value under the stored name, which HTML has already lowercased. A namespaced attribute
-   * bumps every name, since caches look names up without a namespace.
+   * bumps every name, since caches look names up without a namespace. The query index goes only
+   * when a bucket can change: presence, or an `id` or `class` value in any namespace.
    */
   function noteAttributeChange(
     record: Raw.Element,
     attr: AttributeRecord,
     oldValue: string | null,
   ): void {
-    if (oldValue === null || !record.attrs.includes(attr)) changeEpochs.bump("attributePresence");
+    changes++;
+    const presenceChanged = oldValue === null || !record.attrs.includes(attr);
+    if (presenceChanged) changeEpochs.bump("attributePresence");
+    if (presenceChanged || attr.name === "id" || attr.name === "class") resetQueryIndices();
     if (attr.namespace) return changeEpochs.bump("anyAttributeValue");
     changeEpochs.bump("anyAttributeValue", attr.name);
     if (attr.name === "id") changeEpochs.bump("id");
@@ -3575,13 +3606,6 @@ function buildWindow(
   };
   // Rows and cells per table part, for `tablePosition`; dropped with the member lists so removed rows are not kept.
   let tablePositions: WeakMap<Raw.Element, TablePositions> | undefined;
-  function invalidateQueryIndices(): void {
-    // Mutation invalidates both derived views; index-budget eviction invalidates indices alone.
-    resetQueryIndices();
-    queryResults = undefined;
-    queryResultUnits = 0;
-    queryResultCharacters = 0;
-  }
   function advanceRevision({
     namesChanged = true,
     idsChanged = true,
@@ -3602,7 +3626,6 @@ function buildWindow(
       namedRevision++;
       documentNameIndices = undefined;
     }
-    invalidateQueryIndices();
   }
 
   const documentNamedLocalNames = new Set(["embed", "form", "iframe", "img", "object"]);
@@ -4747,7 +4770,6 @@ function buildWindow(
       detachChild(node);
       invalidateDocumentIdsIn(node);
       noteChange("structure");
-      invalidateQueryIndices();
       updateSlotsAfterChildren(target);
       return;
     }
@@ -4758,7 +4780,6 @@ function buildWindow(
     detachChild(node);
     invalidateDocumentIdsIn(node);
     noteChange("structure");
-    invalidateQueryIndices();
     if (notify)
       queueMutation({
         type: "childList",
@@ -5967,6 +5988,7 @@ function buildWindow(
     if (tree.isTextNode(node)) node.value = next;
     else node.data = next;
     changeEpochs.bump("text");
+    changes++;
     const parent = node.parentNode;
     if (
       isTextData(node) &&
@@ -5977,9 +5999,6 @@ function buildWindow(
     ) {
       invalidateStyleSource(parent);
       advanceRevision({ changed: "text" });
-    } else if (isTextData(node) && (oldValue.length === 0) !== (next.length === 0)) {
-      // :empty and relational selectors can change without any topology or attribute mutation.
-      invalidateQueryIndices();
     }
     rangeIndex()?.dataReplaced(node, offset, removed, value.length);
     queueMutation({ type: "characterData", target: node, oldValue });
@@ -6239,7 +6258,6 @@ function buildWindow(
       (record.parentNode !== null && (oldValue === null || attribute(record, name) !== oldValue));
     if (styleChanged) computedStyleRevision++;
     noteAttributeChange(record, attr, oldValue);
-    invalidateQueryIndices();
     // A detached element cannot displace a document match. Insertion invalidates its key.
     if (!namespace && name === "id" && record.parentNode) {
       invalidateDocumentId(oldValue);
