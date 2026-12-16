@@ -85,8 +85,13 @@ type RegisteredObserver = {
   deliver: () => void;
 };
 
-const observed = new WeakMap<Raw.Node, Map<RegisteredObserver, Registration>>();
-const transientObserved = new WeakMap<Raw.Node, Map<RegisteredObserver, Set<Registration>>>();
+/** A node's own registrations and the transient ones it holds as a removed subtree root. */
+type NodeRegistrations = {
+  direct?: Map<RegisteredObserver, Registration>;
+  transient?: Map<RegisteredObserver, Set<Registration>>;
+};
+// One map, so each ancestor in a mutation walk costs one lookup.
+const observed = new WeakMap<Raw.Node, NodeRegistrations>();
 const scheduled = new Set<RegisteredObserver>();
 const afterObservers = new Map<object, () => void>();
 let pending = false;
@@ -239,8 +244,9 @@ export function createMutationObservers<Node, Nodes>(context: {
       const node = context.raw(target);
       const settings = registration(options);
       const state = stateFor(this);
-      let registrations = observed.get(node);
-      if (!registrations) observed.set(node, (registrations = new Map()));
+      let entry = observed.get(node);
+      if (!entry) observed.set(node, (entry = {}));
+      const registrations = (entry.direct ??= new Map());
       const previous = registrations.get(state);
       if (previous) clearTransients(state, previous);
       else {
@@ -255,7 +261,7 @@ export function createMutationObservers<Node, Nodes>(context: {
       const state = stateFor(this);
       for (const reference of state.targets) {
         const target = reference.deref();
-        if (target) observed.get(target)?.delete(state);
+        if (target) observed.get(target)?.direct?.delete(state);
         if (registrationCleanup.unregister(reference)) registrationCount--;
       }
       state.targets.clear();
@@ -278,19 +284,25 @@ function clearTransients(observer: RegisteredObserver, source?: Registration): v
   for (const [node, registrations] of observer.transients) {
     if (source) registrations.delete(source);
     if (source && registrations.size) continue;
-    transientObserved.get(node)?.delete(observer);
+    observed.get(node)?.transient?.delete(observer);
     observer.transients.delete(node);
     registrationCount--;
   }
 }
 
-function* registrationsFor(node: Raw.Node): Iterable<[RegisteredObserver, Registration]> {
-  yield* observed.get(node) ?? [];
-  const transient = transientObserved.get(node);
-  if (transient) {
-    for (const [observer, sources] of transient)
-      for (const source of sources) yield [observer, source];
+function retain(root: Raw.Node, observer: RegisteredObserver, settings: Registration): void {
+  if (!settings.subtree) return;
+  let sources = observer.transients.get(root);
+  if (!sources) {
+    sources = new Set();
+    observer.transients.set(root, sources);
+    registrationCount++;
+    let entry = observed.get(root);
+    if (!entry) observed.set(root, (entry = {}));
+    (entry.transient ??= new Map()).set(observer, sources);
   }
+  sources.add(settings);
+  scheduled.add(observer);
 }
 
 export function retainRemovedSubtree(root: Raw.Node, previousParent: Raw.Node): void {
@@ -300,20 +312,13 @@ export function retainRemovedSubtree(root: Raw.Node, previousParent: Raw.Node): 
     node;
     node = "parentNode" in node ? node.parentNode : null
   ) {
-    for (const [observer, settings] of registrationsFor(node)) {
-      if (!settings.subtree) continue;
-      let sources = observer.transients.get(root);
-      if (!sources) {
-        sources = new Set();
-        observer.transients.set(root, sources);
-        registrationCount++;
-        let observers = transientObserved.get(root);
-        if (!observers) transientObserved.set(root, (observers = new Map()));
-        observers.set(observer, sources);
-      }
-      sources.add(settings);
-      scheduled.add(observer);
-    }
+    const entry = observed.get(node);
+    if (!entry) continue;
+    if (entry.direct)
+      for (const [observer, settings] of entry.direct) retain(root, observer, settings);
+    if (entry.transient)
+      for (const [observer, sources] of entry.transient)
+        for (const source of sources) retain(root, observer, source);
   }
   if (scheduled.size) schedule();
 }
@@ -340,30 +345,48 @@ function schedule(): void {
 
 export function queueMutation(change: Change): void {
   if (!registrationCount) return;
-  let recipients: Map<RegisteredObserver, boolean> | undefined;
+  // Most mutations reach one observer, so the first needs no map.
+  let first: RegisteredObserver | undefined;
+  let firstOldValue = false;
+  let others: Map<RegisteredObserver, boolean> | undefined;
+  let ancestor = false;
+  const consider = (observer: RegisteredObserver, settings: Registration): void => {
+    if (!matches(settings, change, ancestor)) return;
+    const oldValue =
+      change.type === "attributes"
+        ? settings.attributeOldValue
+        : change.type === "characterData" && settings.characterDataOldValue;
+    if (!first || first === observer) {
+      first = observer;
+      firstOldValue ||= oldValue;
+      return;
+    }
+    others ??= new Map();
+    others.set(observer, Boolean(others.get(observer) || oldValue));
+  };
   // Parent links are acyclic and terminate at the tree root.
   for (
     let node: Raw.Node | null = change.target;
     node;
     node = "parentNode" in node ? node.parentNode : null
   ) {
-    if (!observed.has(node) && !transientObserved.has(node)) continue;
-    for (const [observer, settings] of registrationsFor(node)) {
-      if (!matches(settings, change, node !== change.target)) continue;
-      const oldValue =
-        change.type === "attributes"
-          ? settings.attributeOldValue
-          : change.type === "characterData" && settings.characterDataOldValue;
-      recipients ??= new Map();
-      recipients.set(observer, Boolean(recipients.get(observer) || oldValue));
+    const entry = observed.get(node);
+    ancestor = node !== change.target;
+    if (!entry) continue;
+    if (entry.direct) for (const [observer, settings] of entry.direct) consider(observer, settings);
+    if (entry.transient)
+      for (const [observer, sources] of entry.transient)
+        for (const source of sources) consider(observer, source);
+  }
+  if (!first) return;
+  first.enqueue(change, firstOldValue);
+  scheduled.add(first);
+  if (others)
+    for (const [observer, includeOldValue] of others) {
+      observer.enqueue(change, includeOldValue);
+      scheduled.add(observer);
     }
-  }
-  if (!recipients) return;
-  for (const [observer, includeOldValue] of recipients) {
-    observer.enqueue(change, includeOldValue);
-    scheduled.add(observer);
-  }
-  if (scheduled.size) schedule();
+  schedule();
 }
 
 export function queueAfterObservers(key: object, callback: () => void): void {
