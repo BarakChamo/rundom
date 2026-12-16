@@ -8,8 +8,8 @@ Rule 14.4 caps a plan at about five slices, so this is a programme of nine small
 
 As of 2026-12-16, on local branch `plan/jsdom-parity-and-scaling` (not pushed). `git log` on that branch is the record; this list is a summary.
 
-- **Landed:** A0.1, A0.2, A0.3, A0.4, A1.1, A1.2, A1.3, A3.1, B1.1, B1.2, B1.3, B1.4, B1.5.
-- **Measured and rejected:** B3.3 (warming the code cache costs every process about 1 ms and 0.9 MiB to save about 4 ms in those that read computed style; see the project guide).
+- **Landed:** A0.1, A0.2, A0.3, A0.4, A1.1, A1.2, A1.3, A3.1, B1.1, B1.2, B1.3, B1.4, B1.5, B3.4, B3.5, B4.3.
+- **Measured and rejected:** B3.2 (WeakMaps are not what gets closed Windows promoted; per-Window classes are; see the project guide). B3.3 (warming the code cache costs every process about 1 ms and 0.9 MiB to save about 4 ms in those that read computed style; see the project guide).
 - **Next:** A2.1 in Lane W, then A2.2–A2.4 and A3.1–A3.5 in order. B2, B3, B4 and B5.1 can run beside them in their own lanes.
 - **Not started:** A1.0 (optional extraction).
 - **Never run for any slice:** `bun run conformance:api candidate` (needs `.cache/jsdom-reference`), `bun run check` as a whole, the lab CLI end to end, anything with the Rust addon.
