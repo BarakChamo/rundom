@@ -744,7 +744,8 @@ export function createWindow(
   const needsLiveParser =
     options.isXML ||
     beforeParse !== undefined ||
-    parserOptions.scriptingEnabled ||
+    // Without scripts both paths load alike; frames keep the live order (parent sheets block them).
+    (parserOptions.scriptingEnabled && /<(?:script|i?frame)/i.test(markup)) ||
     (!options.detachedDocument && !ready?.shadowSyntaxAbsent && /shadowrootmode/i.test(markup));
   let source: Raw.Document;
   if (needsLiveParser) source = tree.createDocument();
@@ -1571,16 +1572,38 @@ interface CollectionMemo {
   collection: object | undefined;
   /** Every further entry, allocated on a second distinct argument. */
   more: Map<string, object> | undefined;
+  /** The count of non-empty memos made under owner, which this memo joins while non-empty. */
+  count: MemoCount;
 }
+/** Shared with collectedMemoOwners, so it must not reach its document. */
+type MemoCount = { filled: number };
 // Module-level so every Window's mutation primitives clear entries for adopted and foreign roots.
 // Weak keys: an entry lives only while its root does. Mirrors jsdom's per-node memoized queries.
 // A cleared memo stays in place empty, so a mutation and lookup cycle adds no weak entry.
 const collectionMemos = new WeakMap<Raw.Node, CollectionMemo>();
-// Memos that may be non-empty. Collected roots never decrement it; that only costs a walk.
+// Memos that may be non-empty. While positive, every mutation walks its ancestors.
 let memoizedRoots = 0;
+// Per owner document; every memo holds its owner, so a collected document leaves no memo behind.
+// Uncounting it there stops a dropped Window's memos from costing every later mutation a walk.
+const memoCounts = new WeakMap<Raw.Node, MemoCount>();
+const collectedMemoOwners = new FinalizationRegistry<MemoCount>((count) => {
+  memoizedRoots -= count.filled;
+});
+
 // shortcut: jsdom keeps every distinct argument until a mutation; past this many per root the
 // further entries are dropped together, so their next calls return new (still correct) collections.
 const maxMemoizedCollections = 1024;
+
+/** The non-empty memo count of owner, registered for uncounting on its first memo. */
+function memoCountFor(owner: Raw.Node): MemoCount {
+  let count = memoCounts.get(owner);
+  if (!count) {
+    count = { filled: 0 };
+    memoCounts.set(owner, count);
+    collectedMemoOwners.register(owner, count);
+  }
+  return count;
+}
 
 /**
  * Drops the memoized collections of node and its inclusive ancestors, as jsdom's
@@ -1604,6 +1627,7 @@ function forgetRootCollections(node: Raw.Node): void {
 /** Empties a non-empty memo in place. */
 function emptyMemo(memo: CollectionMemo): void {
   memo.key = memo.collection = memo.more = undefined;
+  memo.count.filled--;
   memoizedRoots--;
 }
 
@@ -1630,9 +1654,13 @@ function rememberCollection(
   collection: object,
 ): void {
   if (!memo) {
+    const count = memoCountFor(owner);
+    count.filled++;
     memoizedRoots++;
-    collectionMemos.set(root, { owner, key, collection, more: undefined });
+    collectionMemos.set(root, { owner, key, collection, more: undefined, count });
   } else if (memo.key === undefined) {
+    if (memo.owner !== owner) memo.count = memoCountFor(owner);
+    memo.count.filled++;
     memoizedRoots++;
     memo.owner = owner;
     memo.key = key;
@@ -21404,8 +21432,13 @@ function buildWindow(
 
   function finishInsertedContent(roots: readonly Raw.ChildNode[], parent: Raw.ParentNode): void {
     const scriptsEnabled = options.runScripts === "dangerously";
+    // Only a script parent can be prepared; canRunScript rejects every other element anyway.
+    const scriptParent =
+      scriptsEnabled && tree.isElementNode(parent) && elementLocalName(parent) === "script"
+        ? parent
+        : undefined;
     if (roots.every(insertedRootIsInert)) {
-      if (scriptsEnabled && tree.isElementNode(parent)) activateInsertedScript(parent);
+      if (scriptParent) activateInsertedScript(scriptParent);
       return;
     }
     // Capture the eligible descendants before scripts can mutate or remove later entries.
@@ -21454,7 +21487,7 @@ function buildWindow(
     if (hasStyles) for (const root of roots) if (tree.isElementNode(root)) scanInsertedStyles(root);
     // Children-changed steps precede post-connection steps of newly inserted descendants.
     // Only a script parent can be prepared, which requires scripting.
-    if (scriptsEnabled && tree.isElementNode(parent)) activateInsertedScript(parent);
+    if (scriptParent) activateInsertedScript(scriptParent);
     for (const node of active) {
       if (!connected(node)) continue;
       if (isFrame(node)) startFrame(node);

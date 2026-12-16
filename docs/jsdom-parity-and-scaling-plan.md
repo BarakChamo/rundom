@@ -8,9 +8,9 @@ Rule 14.4 caps a plan at about five slices, so this is a programme of nine small
 
 As of 2026-12-16, on local branch `plan/jsdom-parity-and-scaling` (not pushed). `git log` on that branch is the record; this list is a summary.
 
-- **Landed:** A0.1, A0.2, A0.3, A0.4, A1.1, A1.2, A1.3, A3.1, B1.1, B1.2, B1.3, B1.4, B1.5, B2.1, B2.2, B2.5 (inheritance, logical pairs, shadow margins; the user-agent sheet part is open), B3.4, B3.5, B4.2, B4.3. A2.1, A2.2 and A2.3 are also landed.
+- **Landed:** A0.1, A0.2, A0.3, A0.4, A1.1, A1.2, A1.3, A3.1, B1.1, B1.2, B1.3, B1.4, B1.5, B2.1, B2.2, B2.5 (inheritance, logical pairs, shadow margins; the user-agent sheet part is open), B3.4, B3.5, B4.2, B4.3. A2.1, A2.2, A2.3, B3.6, the B4.6 fix and the positional-selector slice are also landed.
 - **Measured and rejected:** B3.2 (WeakMaps are not what gets closed Windows promoted; per-Window classes are; see the project guide). B3.3 (warming the code cache costs every process about 1 ms and 0.9 MiB to save about 4 ms in those that read computed style; see the project guide).
-- **Next in Lane W, one at a time:** A2.3, the B4.6 fix with B3.6, A3.2 to A3.5, B3.1, B4.1, B4.4, B4.5. A2.4 only if a styled fixture shows a loss. **Next in Lane S:** B2.6 (new: three small computed-style differences from jsdom), B2.4, B2.3. Open design question: cascade jsdom's default stylesheet as a real user-agent origin to close the remaining 111 pinned pairs.
+- **Next in Lane W, one at a time:** A3.2 to A3.5, B3.1, B4.1, B4.4, B4.5. A2.4 only if a styled fixture shows a loss. **Next in Lane S:** B2.6 (new: three small computed-style differences from jsdom), B2.4, B2.3. Open design question: cascade jsdom's default stylesheet as a real user-agent origin to close the remaining 111 pinned pairs.
 - **Investigated, no code:** B4.6 and B5.1; see "Findings since the plan was written".
 - **Not started:** A1.0 (optional extraction).
 - **Never run for any slice:** `bun run conformance:api candidate` (needs `.cache/jsdom-reference`), `bun run check` as a whole, the lab CLI end to end, anything with the Rust addon.
