@@ -61,6 +61,8 @@ Across all three batches no Web Platform Test assertion that RunDOM passed was l
 
 ## Remaining gaps against TurboDOM
 
+A lab run of the finished parity-and-scaling branch on 2026-12-17 is in `performance-lab-results.md`: on a shared host, RunDOM's whole-process median was at or ahead of TurboDOM in 31 of 44 scenarios and its warm-batch median in 14 of 44. The table below predates that run; its causes still hold.
+
 | Scenario family                                | Ratio after batch 3         | Cause                                                                          |
 | ---------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------ |
 | Global read, warm                              | about 10× span, 3× peak RSS | Per-Window interface objects                                                   |
@@ -82,10 +84,31 @@ Each of these was built or modelled and measured; reasons are in `docs/project-g
 - Per-rule prepared declarations: blocks were already parsed once per process.
 - Lazy constructors for rare element interfaces: about 10% of Window creation for a large change to tag dispatch.
 
+## Cases that were slower than jsdom, and their closure
+
+Found in the December 2026 review and closed on branch `plan/jsdom-parity-and-scaling`. Each row is gated by a scaling or contract test in `packages/jsdom/test`; the reasons are in `docs/project-guide.md`. Figures are single-machine scratch measurements on a shared host, at 4,096 elements unless noted. Treat them as indicative and re-measure in the lab before quoting them.
+
+| Operation                                                      | Before  | After   | jsdom 31.0.1 | Gate                                  |
+| -------------------------------------------------------------- | ------- | ------- | ------------ | ------------------------------------- |
+| Attribute write, then `children[i]`                            | 33 µs   | 0.27 µs | 28 µs        | `scoped-invalidation-contracts`       |
+| Attribute write, then remembered `querySelectorAll`            | 85 µs   | 0.17 µs | 354 µs       | `scoped-query-contracts`              |
+| `matches(':nth-child(2n+1)')`                                  | 16.7 µs | 0.04 µs | 0.13 µs      | `selector-position-contracts`         |
+| `querySelectorAll('li:nth-child(odd)')` after an edit          | 45 ms   | 0.28 ms | 0.25 ms      | `selector-position-contracts`         |
+| Text edit, then one computed-style read                        | 1.8 µs  | 0.23 µs | 2.2 µs       | `scoped-style-invalidation-contracts` |
+| Append a `<style>`, read, remove (whole loop)                  | 37 ms   | 17 ms   | 20 ms        | `computed-read-path-contracts`        |
+| Read one style property of every element under an author sheet | 65 ms   | 37 ms   | 20.5 ms      | open                                  |
+| First style read in a fresh Window with an author sheet        | 112 µs  | 112 µs  | 50 µs        | open                                  |
+
+The last two rows are still behind jsdom. Reading every element once is spread across frame construction, the frame cache and garbage collection, with no single cause. The first read pays for per-Window declaration classes that jsdom builds at construction; with construction included, 200 style-reading Windows took 137 ms against jsdom's 366 ms.
+
 ## Next candidates
 
+- Per-Window declaration classes built once per process instead of once per Window: closes the first-read row above.
+- A cheaper computed-style frame, or a larger frame budget than 128: closes the read-every-element row above.
+- User-agent rule matching for fresh elements: 200 style-reading Windows measured about 12% more instructions after jsdom's default stylesheet became the user-agent origin.
+- `form.elements`, `table.rows`, `select.options`, `datalist.options` and `map.areas` still rebuild on `class`, `id` and `name` writes; they are keyed on `revision`, not on the change counters.
+- `of S` positional selectors and stepped positional selectors inside `:has` are still linear per call.
 - Per-file start cost: profile a fresh Vitest worker. Undici is loaded by Vitest itself before RunDOM (measured on issue #5), so the remaining cost is most likely module loading, about 560M instructions per worker; not yet measured.
 - Inline write pipeline: one validation per write, incremental `style` attribute reflection.
 - Material UI single-process peak RSS read about 30 MiB higher after batch 3 in three CI runs; the cause is not yet identified.
 - `css/css-cascade/all-prop-revert-layer-noop.html` takes 9–10 s, at the testharness limit, on every build.
-- `getComputedStyle(element).cssText` throws a brand error under Vitest but returns an empty string from the built package.
