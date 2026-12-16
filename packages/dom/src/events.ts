@@ -22,7 +22,11 @@ type Entry = {
   reportError: ((cause: unknown) => void) | undefined;
 };
 
-type ListenerList = { entries: Entry[]; shared: boolean };
+/**
+ * While `holds` is above zero, removal only marks entries and counts them in `removed`;
+ * the last release compacts, so a dispatch never splices once per removed listener.
+ */
+type ListenerList = { entries: Entry[]; shared: boolean; holds: number; removed: number };
 
 // Dispatch keeps the current array, so the next edit must leave that snapshot intact.
 function writableEntries(list: ListenerList): Entry[] {
@@ -37,12 +41,27 @@ function signalAborted(signal: AbortSignal): boolean {
   return Reflect.get(AbortSignal.prototype, "aborted", signal);
 }
 
-function removeEntry(list: ListenerList, entry: Entry, index = list.entries.indexOf(entry)): void {
+function removeEntry(list: ListenerList, entry: Entry): void {
   if (entry.removed) return;
   entry.removed = true;
-  if (index !== -1) writableEntries(list).splice(index, 1);
+  if (list.holds) list.removed++;
+  else {
+    const index = list.entries.indexOf(entry);
+    if (index !== -1) writableEntries(list).splice(index, 1);
+  }
   entry.abortCleanup?.[Symbol.dispose]();
   delete entry.abortCleanup;
+}
+
+function releaseList(list: ListenerList): void {
+  if (--list.holds || !list.removed) return;
+  list.entries = list.entries.filter((entry) => !entry.removed);
+  list.shared = false;
+  list.removed = 0;
+}
+
+function hasEntries(list: ListenerList | undefined): boolean {
+  return list !== undefined && list.entries.length > list.removed;
 }
 
 function watchAbort(signal: AbortSignal, listeners: ListenerList, entry: Entry): Disposable {
@@ -1421,7 +1440,22 @@ export function createEvents(
   ): void {
     const phases = listeners.get(target)?.get(type);
     const list = capture ? phases?.capture : phases?.bubble;
-    if (!list?.entries.length) return;
+    if (!list || !hasEntries(list)) return;
+    list.holds++;
+    try {
+      deliver(list, target, event, state, inShadow);
+    } finally {
+      releaseList(list);
+    }
+  }
+
+  function deliver(
+    list: ListenerList,
+    target: object,
+    event: Event,
+    state: DispatchState,
+    inShadow: boolean,
+  ): void {
     const snapshot = list.entries;
     list.shared = true;
     const context = inShadow ? undefined : eventContexts.get(target);
@@ -1460,7 +1494,7 @@ export function createEvents(
   function hasPathListeners(path: readonly object[], type: string): boolean {
     for (const node of path) {
       const phases = listeners.get(node)?.get(type);
-      if (phases?.capture?.entries.length || phases?.bubble?.entries.length) return true;
+      if (hasEntries(phases?.capture) || hasEntries(phases?.bubble)) return true;
     }
     return false;
   }
@@ -1485,9 +1519,9 @@ export function createEvents(
       let phases = byType.get(type);
       if (!phases) byType.set(type, (phases = {}));
       const phase = capture ? "capture" : "bubble";
-      const list = (phases[phase] ??= { entries: [], shared: false });
+      const list = (phases[phase] ??= { entries: [], shared: false, holds: 0, removed: 0 });
       for (const entry of list.entries) {
-        if (entry.listener !== listener) continue;
+        if (entry.listener !== listener || entry.removed) continue;
         if (!entry.signal || !signalAborted(entry.signal)) return;
         removeEntry(list, entry);
         break;
@@ -1522,7 +1556,7 @@ export function createEvents(
       const phases = listeners.get(this)?.get(type);
       const list = capture ? phases?.capture : phases?.bubble;
       if (!list) return;
-      const entry = list.entries.find((entry) => entry.listener === listener);
+      const entry = list.entries.find((entry) => entry.listener === listener && !entry.removed);
       if (entry) removeEntry(list, entry);
     }
 
@@ -1688,7 +1722,7 @@ export function createEvents(
     function updateSignalRetention(signal: AbortSignal): void {
       if (!retainedSignals.has(signal) || signal.aborted) return;
       const phases = listeners.get(signal)?.get("abort");
-      if (phases?.capture?.entries.length || phases?.bubble?.entries.length)
+      if (hasEntries(phases?.capture) || hasEntries(phases?.bubble))
         Reflect.apply(nativeAdd, signal, ["abort", keepSignalAlive, { once: true }]);
       else Reflect.apply(nativeRemove, signal, ["abort", keepSignalAlive]);
     }
@@ -1861,7 +1895,7 @@ export function createEvents(
       const byType = listeners.get(target);
       if (!byType) return false;
       for (const { capture, bubble } of byType.values()) {
-        if (capture?.entries.length || bubble?.entries.length) return true;
+        if (hasEntries(capture) || hasEntries(bubble)) return true;
       }
       return false;
     },
@@ -1872,10 +1906,9 @@ export function createEvents(
       for (const { capture, bubble } of byType.values()) {
         for (const list of [capture, bubble]) {
           if (!list) continue;
-          while (list.entries.length) {
-            const entry = list.entries.at(-1);
-            if (entry) removeEntry(list, entry, list.entries.length - 1);
-          }
+          list.holds++;
+          for (const entry of list.entries) removeEntry(list, entry);
+          releaseList(list);
         }
       }
     },
