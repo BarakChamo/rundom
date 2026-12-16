@@ -26,6 +26,7 @@ import {
 } from "./html-fragment.js";
 import { indexedProperty } from "./collection-index.js";
 import { createNodeRecords } from "./node-records.js";
+import { positionOf, siblingAt } from "./child-position.js";
 import {
   compileInactiveTemplate,
   copyInactiveTemplate,
@@ -1340,6 +1341,13 @@ function walkChild<N extends object, H>(
   if (!("childNodes" in record)) return null;
   return handleOf(last ? record.childNodes.at(-1) : record.childNodes[0], wrap);
 }
+/** The tree adapter's `detachNode`, finding the child's slot through its position hint instead of a scan. */
+function detachChild(node: Raw.ChildNode): void {
+  const parent = node.parentNode;
+  if (!parent) return;
+  parent.childNodes.splice(positionOf(parent.childNodes, node), 1);
+  node.parentNode = null;
+}
 function walkSibling<N extends object, H>(
   self: N,
   token: symbol,
@@ -1350,7 +1358,7 @@ function walkSibling<N extends object, H>(
   const record = localNode(self, token, raw);
   if (!("parentNode" in record) || !record.parentNode) return null;
   const siblings = record.parentNode.childNodes;
-  return handleOf(siblings[siblings.indexOf(record) + direction], wrap);
+  return handleOf(siblingAt(siblings, record, direction), wrap);
 }
 function walkElementChild<N extends object, H>(
   self: N,
@@ -1376,12 +1384,11 @@ function walkElementSibling<N extends object, H>(
   const siblings = node.parentNode?.childNodes;
   if (!siblings) return null;
   for (
-    let index = siblings.indexOf(node) + direction;
-    index >= 0 && index < siblings.length;
-    index += direction
+    let sibling = siblingAt(siblings, node, direction);
+    sibling;
+    sibling = siblingAt(siblings, sibling, direction)
   ) {
-    const sibling = siblings[index];
-    if (sibling && tree.isElementNode(sibling)) return handleOf(sibling, wrapElement);
+    if (tree.isElementNode(sibling)) return handleOf(sibling, wrapElement);
   }
   return null;
 }
@@ -4525,7 +4532,7 @@ function buildWindow(
           options: detailsParserOptions(markup, inertParsing),
         });
     markScriptsInert(fragment);
-    const index = target.childNodes.indexOf(record);
+    const index = positionOf(target.childNodes, record);
     if (index < 0) throw new Error("Parent must contain its child's reciprocal edge");
     const realm = owningRealm(target);
     const insert = realm === token ? insertNodeRecord : realmTreeOperations.get(realm)?.insert;
@@ -4550,17 +4557,17 @@ function buildWindow(
     const handle = wrappers.get(node);
     if (handle) parent.delete(handle as Node);
     if (!xpathVersions && !mutationObserversActive() && !rangeIndex()) {
-      tree.detachNode(node);
+      detachChild(node);
       invalidateDocumentIdsIn(node);
       invalidateQueryIndices();
       updateSlotsAfterChildren(target);
       return;
     }
-    const index = target.childNodes.indexOf(node);
+    const index = positionOf(target.childNodes, node);
     rangeIndex()?.removed(target, node, index);
     const previous = target.childNodes[index - 1];
     const next = target.childNodes[index + 1];
-    tree.detachNode(node);
+    detachChild(node);
     invalidateDocumentIdsIn(node);
     invalidateQueryIndices();
     if (notify)
@@ -4820,7 +4827,7 @@ function buildWindow(
     const id = attribute(replacing, "id");
     if (!id || index.get(id) !== replacing || attribute(candidate, "id") !== id) return;
     const children = target.childNodes;
-    if ((children[children.indexOf(replacing) + 1] ?? null) !== before) return;
+    if ((children[positionOf(children, replacing) + 1] ?? null) !== before) return;
     return { index, id, node: candidate, generation: revision };
   }
 
@@ -4889,7 +4896,7 @@ function buildWindow(
     }
     const index =
       before && "parentNode" in before
-        ? target.childNodes.indexOf(before)
+        ? positionOf(target.childNodes, before)
         : target.childNodes.length;
     const previous = target.childNodes[index - 1];
     invalidateSubtreeSummaries(target, composedParent);
@@ -5312,7 +5319,7 @@ function buildWindow(
       if (!("parentNode" in replaced) || replaced.parentNode !== target) {
         throw new DOMException("The replaced node is not a child of this node", "NotFoundError");
       }
-      const before = target.childNodes[target.childNodes.indexOf(replaced) + 1] ?? null;
+      const before = target.childNodes[positionOf(target.childNodes, replaced) + 1] ?? null;
       if (nodeRecord(child)?.realm !== token) hasAdditionalDocuments = true;
       const realm = owningRealm(target);
       const insert = realm === token ? insertNodeRecord : realmTreeOperations.get(realm)?.insert;
@@ -5766,7 +5773,7 @@ function buildWindow(
       advanceRevision();
       return;
     }
-    const index = owner.childNodes.indexOf(node) + 1;
+    const index = positionOf(owner.childNodes, node) + 1;
     const adjacent: Raw.TextNode[] = [];
     for (let next = index; next < owner.childNodes.length; next++) {
       const sibling = owner.childNodes[next];
@@ -5798,7 +5805,7 @@ function buildWindow(
     const siblings = owner.childNodes;
     const incoming = new Set(inputs.filter((value) => typeof value !== "string").map(raw));
     const step = position === "before" ? -1 : 1;
-    let index = siblings.indexOf(node) + step;
+    let index = positionOf(siblings, node) + step;
     let viable = siblings[index];
     // Conversion may move the receiver or its siblings into the temporary fragment.
     while (viable && incoming.has(viable)) {
@@ -5822,7 +5829,7 @@ function buildWindow(
       return;
     }
     const reference =
-      position === "before" ? siblings[viable ? siblings.indexOf(viable) + 1 : 0] : viable;
+      position === "before" ? siblings[viable ? positionOf(siblings, viable) + 1 : 0] : viable;
     Node.prototype.insertBefore.call(parent, moving, reference ? wrap(reference) : null);
   }
 
@@ -5915,7 +5922,7 @@ function buildWindow(
       const remainder = owned(new Text(data.slice(start)), ownerRecord(node));
       const owner = node.parentNode;
       if (owner) {
-        const index = owner.childNodes.indexOf(node) + 1;
+        const index = positionOf(owner.childNodes, node) + 1;
         const next = owner.childNodes[index];
         wrap(owner).insertBefore(remainder, next ? wrap(next) : null);
         rangeIndexes.get(owningRealm(owner))?.textSplit(node, raw(remainder), start, owner, index);
@@ -5927,7 +5934,7 @@ function buildWindow(
       const node = this.dataRecord();
       const siblings = node.parentNode?.childNodes;
       if (!siblings) return dataOf(node);
-      let index = siblings.indexOf(node);
+      let index = positionOf(siblings, node);
       while (isTextData(siblings[index - 1])) index--;
       const parts: string[] = [];
       for (let sibling = siblings[index]; isTextData(sibling); sibling = siblings[++index]) {
@@ -6699,7 +6706,10 @@ function buildWindow(
       case "afterend": {
         const target = node.parentNode;
         if (!target) return;
-        return { target, before: target.childNodes[target.childNodes.indexOf(node) + 1] ?? null };
+        return {
+          target,
+          before: target.childNodes[positionOf(target.childNodes, node) + 1] ?? null,
+        };
       }
       case "afterbegin":
         return { target: node, before: node.childNodes[0] ?? null };
@@ -8929,7 +8939,7 @@ function buildWindow(
   function mergeNextText(node: Raw.ChildNode | undefined): void {
     if (!node || !tree.isTextNode(node) || !node.parentNode) return;
     const owner = node.parentNode;
-    const next = owner.childNodes[owner.childNodes.indexOf(node) + 1];
+    const next = owner.childNodes[positionOf(owner.childNodes, node) + 1];
     if (!next || !tree.isTextNode(next)) return;
     replaceData(node, node.value.length, 0, next.value);
     Node.prototype.removeChild.call(wrap(owner), wrap(next));
@@ -9048,7 +9058,7 @@ function buildWindow(
       const children = renderedTextChildren(value);
       const owner = target.parentNode;
       if (!owner) throw new DOMException("The element has no parent", "NoModificationAllowedError");
-      const position = owner.childNodes.indexOf(target);
+      const position = positionOf(owner.childNodes, target);
       const previous = owner.childNodes[position - 1];
       const next = owner.childNodes[position + 1];
       const fragment = owned(new DocumentFragment(), ownerRecord(target));
@@ -9060,7 +9070,7 @@ function buildWindow(
       Node.prototype.replaceChild.call(wrap(owner), fragment, this);
       if (next?.parentNode) {
         const siblings = next.parentNode.childNodes;
-        mergeNextText(siblings[siblings.indexOf(next) - 1]);
+        mergeNextText(siblings[positionOf(siblings, next) - 1]);
       }
       mergeNextText(previous);
     }
@@ -12736,12 +12746,11 @@ function buildWindow(
     const siblings = node.parentNode?.childNodes;
     if (!siblings) return null;
     for (
-      let index = siblings.indexOf(node) + direction;
-      index >= 0 && index < siblings.length;
-      index += direction
+      let sibling = siblingAt(siblings, node, direction);
+      sibling;
+      sibling = siblingAt(siblings, sibling, direction)
     ) {
-      const sibling = siblings[index];
-      if (sibling && tree.isElementNode(sibling)) return wrapElement(sibling);
+      if (tree.isElementNode(sibling)) return wrapElement(sibling);
     }
     return null;
   }
@@ -13302,7 +13311,7 @@ function buildWindow(
     createTBody(): HTMLTableSectionElement {
       const node = element(this);
       const last = directTableParts(node, "tbody").at(-1);
-      const next = last && node.childNodes[node.childNodes.indexOf(last) + 1];
+      const next = last && node.childNodes[positionOf(node.childNodes, last) + 1];
       const body = newTablePart(this, "tbody") as HTMLTableSectionElement;
       Node.prototype.insertBefore.call(this, body, next ? wrap(next) : null);
       return body;
@@ -15580,11 +15589,11 @@ function buildWindow(
       reference = raw(remainder);
     }
     const { before, added } = insertionPlan(target, moving.node, reference, false, Exception);
-    let end = before ? target.childNodes.indexOf(before) : target.childNodes.length;
+    let end = before ? positionOf(target.childNodes, before) : target.childNodes.length;
     if (
       "parentNode" in moving.node &&
       moving.node.parentNode === target &&
-      target.childNodes.indexOf(moving.node) < end
+      positionOf(target.childNodes, moving.node) < end
     )
       end--;
     end += added.length;
@@ -17471,7 +17480,7 @@ function buildWindow(
         // jsdom parses each call in a div and inserts its children immediately after the script.
         const context = tree.createElement("div", html.NS.HTML, []);
         const { fragment } = parseElementMarkup(context, markup);
-        const next = parent.childNodes[parent.childNodes.indexOf(currentScript) + 1] ?? null;
+        const next = parent.childNodes[positionOf(parent.childNodes, currentScript) + 1] ?? null;
         insertNodeRecord(parent, fragment, next, false);
         return;
       }

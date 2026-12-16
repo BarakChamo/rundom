@@ -10,6 +10,8 @@ class HintTarget {
 
 // A private slot adds no observable key and, unlike a WeakMap, dies with its node in a minor GC.
 // Every read is checked against the live array, so no mutation path ever updates or clears it.
+const shortList = 16;
+
 class Hints extends HintTarget {
   #hint: number;
   constructor(node: Raw.ChildNode, hint: number) {
@@ -21,6 +23,8 @@ class Hints extends HintTarget {
     else new Hints(node, hint);
   }
   static positionOf(children: readonly Raw.ChildNode[], node: Raw.ChildNode): number {
+    // A scan of a short list is cheaper than the brand check and the stamp.
+    if (children.length <= shortList) return children.indexOf(node);
     if (#hint in node) {
       const hint = (node as Hints).#hint;
       if (children[hint] === node) return hint;
@@ -56,6 +60,6 @@ export function siblingAt(
   const index = positionOf(children, node);
   if (index < 0) return undefined;
   const neighbour = children[index + offset];
-  if (neighbour) Hints.stamp(neighbour, index + offset);
+  if (neighbour && children.length > shortList) Hints.stamp(neighbour, index + offset);
   return neighbour;
 }

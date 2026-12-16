@@ -4,6 +4,8 @@ import { describe, expect, it } from "vitest";
 import { expectLinear, measureScaling } from "./scaling.js";
 
 type Element = InstanceType<JSDOM["window"]["Element"]>;
+type ChildNode = InstanceType<JSDOM["window"]["Node"]>;
+type Text = InstanceType<JSDOM["window"]["Text"]>;
 
 const range = (size: number): number[] => Array.from({ length: size }, (_, index) => index);
 
@@ -46,7 +48,46 @@ const listOf = (size: number): ListFixture => {
   return { window, list };
 };
 
-const closeList = ({ window }: ListFixture): void => window.close();
+const closeList = ({ window }: { readonly window: JSDOM["window"] }): void => window.close();
+
+interface TextFixture {
+  readonly window: JSDOM["window"];
+  readonly texts: readonly Text[];
+}
+
+/** Builds a `<p>` of `size` repetitions of `unit` and collects its text nodes. */
+const textsOf =
+  (unit: string) =>
+  (size: number): TextFixture => {
+    const { window } = new JSDOM(`<p>${unit.repeat(size)}</p>`);
+    const paragraph = window.document.querySelector("p");
+    if (!paragraph) throw new Error("Expected the paragraph fixture");
+    const texts = Array.from(paragraph.childNodes).filter(
+      (node): node is Text => node instanceof window.Text,
+    );
+    return { window, texts };
+  };
+
+/** Builds a `<p>` holding `size` adjacent text nodes, which the parser alone would merge. */
+const adjacentTextsOf = (size: number): TextFixture => {
+  const { window } = new JSDOM("<p></p>");
+  const paragraph = window.document.querySelector("p");
+  if (!paragraph) throw new Error("Expected the paragraph fixture");
+  const texts = Array.from({ length: size }, () => window.document.createTextNode("t"));
+  for (const text of texts) paragraph.appendChild(text);
+  return { window, texts };
+};
+
+interface SparesFixture extends ListFixture {
+  readonly spares: readonly Element[];
+}
+
+/** Builds a list of `size` items plus `size` detached items to insert. */
+const withSpares = (size: number): SparesFixture => {
+  const fixture = listOf(size);
+  const spares = Array.from({ length: size }, () => fixture.window.document.createElement("li"));
+  return { ...fixture, spares };
+};
 
 describe("DOM operation scaling", () => {
   // Each case: given a list of n items, when the operation runs at two sizes, then time grows linearly.
@@ -78,6 +119,101 @@ describe("DOM operation scaling", () => {
     "counts querySelectorAll matches",
     listOf,
     ({ list }) => list.querySelectorAll("li").length,
+    closeList,
+  );
+
+  expectLinear(
+    "walks firstChild then nextSibling",
+    listOf,
+    ({ list }) => {
+      let seen = 0;
+      for (let node = list.firstChild; node; node = node.nextSibling) seen++;
+      return seen;
+    },
+    closeList,
+  );
+
+  expectLinear(
+    "walks lastChild then previousSibling",
+    listOf,
+    ({ list }) => {
+      let seen = 0;
+      for (let node = list.lastChild; node; node = node.previousSibling) seen++;
+      return seen;
+    },
+    closeList,
+  );
+
+  expectLinear(
+    "walks firstElementChild then nextElementSibling",
+    listOf,
+    ({ list }) => {
+      let seen = 0;
+      for (let node = list.firstElementChild; node; node = node.nextElementSibling) seen++;
+      return seen;
+    },
+    closeList,
+  );
+
+  expectLinear(
+    "walks lastElementChild then previousElementSibling",
+    listOf,
+    ({ list }) => {
+      let seen = 0;
+      for (let node = list.lastElementChild; node; node = node.previousElementSibling) seen++;
+      return seen;
+    },
+    closeList,
+  );
+
+  expectLinear(
+    "reads wholeText of every text node separated by elements",
+    textsOf("t<b></b>"),
+    ({ texts }) => {
+      let length = 0;
+      for (const text of texts) length += text.wholeText.length;
+      return length;
+    },
+    closeList,
+  );
+
+  expectLinear(
+    "reads wholeText of the first, middle and last adjacent text node",
+    adjacentTextsOf,
+    ({ texts }) => {
+      const picks = [texts[0], texts[texts.length >> 1], texts.at(-1)];
+      return picks.reduce((length, text) => length + (text?.wholeText.length ?? 0), 0);
+    },
+    closeList,
+  );
+
+  expectLinear(
+    "removes every child from the back, then appends them again",
+    listOf,
+    ({ list }) => {
+      const removed: ChildNode[] = [];
+      for (let last = list.lastChild; last; last = list.lastChild)
+        removed.push(list.removeChild(last));
+      for (let index = removed.length - 1; index >= 0; index--)
+        list.appendChild(removed[index] as ChildNode);
+      return removed.length;
+    },
+    closeList,
+  );
+
+  expectLinear(
+    "inserts after and before the middle child",
+    withSpares,
+    ({ list, spares }) => {
+      const middle = list.children[list.children.length >> 1];
+      const [after, before] = spares;
+      if (!middle || !after || !before) throw new Error("Expected a middle child and two spares");
+      middle.after(after);
+      middle.before(before);
+      after.remove();
+      before.remove();
+      return list.childNodes.length;
+    },
     closeList,
   );
 });
