@@ -66,9 +66,24 @@ const implementations = new WeakMap<object, DeclarationImplementation>();
 // The receiver and target seen by the latest declaration-view trap. Accessors and methods reached
 // through that trap receive the proxy as `this`; when the target's own proxy is that receiver,
 // the target is known without reading the slot on the proxy, which is slow. A user proxy wrapping
-// a view forwards its own receiver, which never matches. It keeps at most one view reachable.
+// a view forwards its own receiver, which never matches. The memo is released at the end of the
+// turn that set it, so it never keeps a discarded Window's tree reachable across turns.
 let trapView: object | undefined;
 let trapTarget: object | undefined;
+// Captured at load: fake timers that later replace the global must not see or delay this release.
+const hostQueueMicrotask = queueMicrotask;
+let trapReleaseQueued = false;
+function releaseTrap(): void {
+  trapView = trapTarget = undefined;
+  trapReleaseQueued = false;
+}
+function rememberTrap(view: object, target: object): void {
+  trapView = view;
+  trapTarget = target;
+  if (trapReleaseQueued) return;
+  trapReleaseQueued = true;
+  hostQueueMicrotask(releaseTrap);
+}
 
 type ComputedSource = DeclarationImplementation | (() => object | undefined);
 type ComputedResolver = (target: object) => DeclarationImplementation;
@@ -284,8 +299,7 @@ function indexedHandler(
 ): ProxyHandler<object> {
   return {
     get(target, key, proxy) {
-      trapView = proxy;
-      trapTarget = target;
+      rememberTrap(proxy, target);
       const index = indexOf(key);
       return index === undefined ? lookup.get(target, key, proxy) : item(target, index);
     },
@@ -310,8 +324,7 @@ function indexedHandler(
         : undefined;
     },
     set(target, key, value, proxy) {
-      trapView = proxy;
-      trapTarget = target;
+      rememberTrap(proxy, target);
       return indexOf(key) === undefined && lookup.set(target, key, value, proxy);
     },
     defineProperty(target, key, descriptor) {

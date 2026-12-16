@@ -164,13 +164,13 @@ Gate for A3.4 and A3.5: the Web Platform Test selections for selectors and CSS n
 
 These start in parallel with A0 and depend on nothing in A1 to A3.
 
-| Slice | Lane | Files                                                      | Change                                                                                                                                               |
-| ----- | ---- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| B1.1  | S    | `styles.ts` L5174, L5196, L5231, L5209 to 5269             | Reject negative zero in `leanLength` and `leanTime`. Use `reservedWords` for `transition-property`. Replace the `!` assertions with narrowing.       |
-| B1.2  | S    | `lazy-interface.ts` L67                                    | In `defineProperty`, also mirror when the target already holds the key as non-configurable.                                                          |
-| B1.3  | S    | `css-declaration-view.ts` L70, `selector-signature.ts` L53 | Export a `releasePins()` from each. Lane W calls both from `closeWindow` in its next slice.                                                          |
-| B1.4  | T    | `mutations.ts` L319                                        | Number each observer at construction; sort the delivery batch by it.                                                                                 |
-| B1.5  | F    | `main-resource.ts` L236 and L625 to 634, `websocket.ts`    | Add the fetch bad-port set (copy the list from jsdom's `jsdom-dispatcher.js`). Fail a CORS-tainted redirect whose target has a username or password. |
+| Slice | Lane | Files                                                      | Change                                                                                                                                                                                    |
+| ----- | ---- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| B1.1  | S    | `styles.ts` L5174, L5196, L5231, L5209 to 5269             | Reject negative zero in `leanLength` and `leanTime`. Use `reservedWords` for `transition-property`. Replace the `!` assertions with narrowing.                                            |
+| B1.2  | S    | `lazy-interface.ts` L67                                    | In `defineProperty`, also mirror when the target already holds the key as non-configurable.                                                                                               |
+| B1.3  | S    | `css-declaration-view.ts` L70, `selector-signature.ts` L53 | Done differently: each memo clears itself in a microtask queued when it is first set in a turn, so no `closeWindow` call is needed and Windows dropped without `close()` are covered too. |
+| B1.4  | T    | `mutations.ts` L319                                        | Number each observer at construction; sort the delivery batch by it.                                                                                                                      |
+| B1.5  | F    | `main-resource.ts` L236 and L625 to 634, `websocket.ts`    | Add the fetch bad-port set (copy the list from jsdom's `jsdom-dispatcher.js`). Fail a CORS-tainted redirect whose target has a username or password.                                      |
 
 ### Plan B2: style resolution (Lane S, after A3.5)
 
