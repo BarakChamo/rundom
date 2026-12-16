@@ -319,7 +319,6 @@ export async function runLaboratory(args: readonly string[]): Promise<void> {
           const args = [
             "--import",
             pathToFileURL(join(cohortPath, "guard.mjs")).href,
-            ...(mode === "memory" ? ["--expose-gc"] : []),
             join(cohortPath, "tools/lab/worker.ts"),
             JSON.stringify(request),
           ];

@@ -164,6 +164,8 @@ export const resultSchema = z.object({
       namedScans: z.number().int().nonnegative().optional(),
     })
     .optional(),
+  /** Memory mode only: per cached artifact, whether V8 accepted its code cache; null when the provider ships none. */
+  codeCache: z.record(z.string(), z.boolean()).nullable().optional(),
   modules: z.array(z.string()),
   checkedOperations: z.number().int().positive().optional(),
   verified: z.literal(true),

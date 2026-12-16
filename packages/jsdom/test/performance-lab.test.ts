@@ -8,6 +8,7 @@ import {
   defaultOperations,
   distribution,
   summarize,
+  type TrialResult,
 } from "../bench/lab/contracts.js";
 import {
   budgetSchema,
@@ -454,7 +455,9 @@ async function workerTrial(
   provider: "run-dom" | "jsdom",
   scenario: string,
   scriptMode: string,
-): Promise<{ status: number | null; stderr: string; result: unknown }> {
+  mode: "timing" | "memory" = "timing",
+  execArgv: readonly string[] = [],
+): Promise<{ status: number | null; stderr: string; result: TrialResult | undefined }> {
   const { spawnSync } = await import("node:child_process");
   const { mkdtempSync, readFileSync: read } = await import("node:fs");
   const { join } = await import("node:path");
@@ -462,7 +465,7 @@ async function workerTrial(
   const request = requestSchema.parse({
     provider,
     scenario: "control",
-    mode: "timing",
+    mode,
     dimensions: { size: 4, depth: 2, windows: 1, operations: 2, batches: 1, warmupBatches: 0 },
     cohort,
     output,
@@ -471,6 +474,7 @@ async function workerTrial(
   const child = spawnSync(
     process.execPath,
     [
+      ...execArgv,
       "bench/lab/worker.ts",
       JSON.stringify({ ...request, scenario, dimensions: { ...request.dimensions, scriptMode } }),
     ],
@@ -558,6 +562,43 @@ it("creates Vitest-shaped Windows that run scripts at localhost and rejects a de
   });
   // Then: the inline script ran at the Vitest URL, TurboDOM stays unqualified, and the default Window fails the check.
   expect(result.status, result.stderr).toBe(0);
+});
+
+it("measures memory on the code-cached path RunDOM users run, with forced collections at every checkpoint", async () => {
+  // Given: RunDOM ships V8 code-cache data that V8 rejects when the process starts with --expose-gc.
+  const { constants } = await import("node:perf_hooks");
+  // When: a memory-mode trial runs against RunDOM started the way the laboratory starts it.
+  const trial = await workerTrial("run-dom", "windows-create-close", "default", "memory");
+  // Then: every cached artifact was accepted and each checkpoint still forced its collections.
+  expect(trial.status, trial.stderr).toBe(0);
+  const codeCache = trial.result?.codeCache;
+  expect(codeCache).toMatchObject({ "window-implementation.cjs": true });
+  expect(Object.values(codeCache ?? {})).not.toContain(false);
+  const major = trial.result?.gc.filter(
+    (entry) => entry.kind === constants.NODE_PERFORMANCE_GC_MAJOR,
+  );
+  // The observer can miss the final checkpoint's entries, which arrive after it disconnects.
+  expect(major?.length ?? 0).toBeGreaterThanOrEqual(3 * ((trial.result?.memory.length ?? 0) - 1));
+});
+
+it("records no code cache, rather than a rejected one, for a provider that ships none", async () => {
+  // Given: jsdom compiles its sources without V8 cache data.
+  // When: a memory-mode trial runs against jsdom.
+  const trial = await workerTrial("jsdom", "windows-create-close", "default", "memory");
+  // Then: the result says there was no cache at all.
+  expect(trial.status, trial.stderr).toBe(0);
+  expect(trial.result).toHaveProperty("codeCache", null);
+});
+
+it("refuses a memory trial started with a V8 flag that rejects the code cache", async () => {
+  // Given: a memory child started with --expose-gc, which would measure the compile-from-source path.
+  // When: the worker starts.
+  const trial = await workerTrial("run-dom", "windows-create-close", "default", "memory", [
+    "--expose-gc",
+  ]);
+  // Then: it fails before measuring and names the flag.
+  expect(trial.status).not.toBe(0);
+  expect(trial.stderr).toMatch(/must not start with --expose-gc/);
 });
 
 it("excludes a successful worker that exceeded its elapsed deadline", () => {
