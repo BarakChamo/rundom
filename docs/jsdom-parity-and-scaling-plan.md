@@ -4,6 +4,17 @@ December 16, 2026. This plan follows a review of the last source batch and a 60-
 
 Rule 14.4 caps a plan at about five slices, so this is a programme of nine small plans. Plans A0 to A3 are architecture work and land first, in order. Plans B1 to B5 are optimizations and run in parallel lanes.
 
+## Status
+
+As of 2026-12-16, on local branch `plan/jsdom-parity-and-scaling` (not pushed). `git log` on that branch is the record; this list is a summary.
+
+- **Landed:** A0.1, A0.2, A0.3, A0.4, A1.1, A1.2, A1.3, B1.1, B1.2, B1.3, B1.4, B1.5.
+- **Next:** A2.1 in Lane W, then A2.2–A2.4 and A3.1–A3.5 in order. B2, B3, B4 and B5.1 can run beside them in their own lanes.
+- **Not started:** A1.0 (optional extraction).
+- **Never run for any slice:** `bun run conformance:api candidate` (needs `.cache/jsdom-reference`), `bun run check` as a whole, the lab CLI end to end, anything with the Rust addon.
+- **Known flake:** `traversal-scaling-contracts.test.ts` failed one case in one of three full-suite runs on a loaded machine, and passed alone every time.
+- **Left for later slices:** the scaling gate reuses its fixture, so it does not cover a first walk over a new list. `findIndex` lookups in `insertionPlan` and the Range code still scan. Front insertion and removal on very large lists pay for array shifting. Forced-GC figures in `performance-lab-results.md` and `focus-cascade-and-material-ui-rss.md` predate A0.4 and are not re-measured.
+
 ## Requirement
 
 RunDOM must never be slower than jsdom 31.0.1 on any DOM operation, must match TurboDOM on equal passing work in real suites, and must keep jsdom's observable behaviour. Today it fails the first on wide and deep trees, and its invalidation design caps the second.
