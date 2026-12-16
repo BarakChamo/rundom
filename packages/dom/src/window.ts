@@ -8,6 +8,7 @@ import {
 } from "./custom-reactions.js";
 import { initializeCustomStates, customStateValues } from "./custom-state.js";
 import { createQueryIndex, queryCandidateHints, queryDependsOnlyOnTree } from "./query-index.js";
+import { createChangeEpochs, type ChangeDependency, type ChangeKind } from "./change-epochs.js";
 import {
   defaultTreeAdapter as tree,
   html,
@@ -1204,8 +1205,13 @@ const realmTreeOperations = new WeakMap<
     ) => object;
     enableForeignCapabilities: () => void;
     revision: () => number;
-    invalidateQueryIndices: () => void;
-    collectionMembersCache: () => WeakMap<object, Raw.Element[]>;
+    /** Records that a node left this Window for another, which changes its child lists. */
+    structureChanged: () => void;
+    cachedMembers: (
+      key: object,
+      dependency: MemberDependency,
+      fill: () => Raw.Element[],
+    ) => Raw.Element[];
     observeXPathVersion: (owner: Raw.Document) => () => number;
     baseURL: (owner: Raw.Document, kind?: "document" | "fallback") => string;
     documentEncoding: (owner: Raw.Document) => string;
@@ -1603,6 +1609,9 @@ function memoCountFor(owner: Raw.Node): MemoCount {
   }
   return count;
 }
+
+/** What a live collection's member list reads besides the child lists: class tokens, one attribute's values, or anything. */
+type MemberDependency = "structure" | "class" | "name" | "href" | "all";
 
 /**
  * Drops the memoized collections of node and its inclusive ancestors, as jsdom's
@@ -3364,8 +3373,11 @@ function buildWindow(
       return Reflect.apply(factory, receiver, args);
     },
     revision: () => revision,
-    invalidateQueryIndices,
-    collectionMembersCache,
+    structureChanged() {
+      noteChange("structure");
+      invalidateQueryIndices();
+    },
+    cachedMembers,
     observeXPathVersion,
     baseURL,
     documentEncoding,
@@ -3498,20 +3510,72 @@ function buildWindow(
     indexedRoots = 0;
     indexedEntries = 0;
   }
-  let liveMembers: WeakMap<object, Raw.Element[]> | undefined;
-  function collectionMembersCache(): WeakMap<object, Raw.Element[]> {
-    return (liveMembers ??= new WeakMap());
+  // Per-kind change counters. A member list records the sum of the counters it reads and is
+  // valid while that sum is unchanged, so an attribute write keeps lists that do not read it.
+  const changeEpochs = createChangeEpochs();
+  const memberDependencies: Record<MemberDependency, ChangeDependency> = {
+    structure: changeEpochs.dependency(["structure"]),
+    class: changeEpochs.dependency(["structure", "class"]),
+    name: changeEpochs.dependency(["structure"], ["name"]),
+    href: changeEpochs.dependency(["structure"], ["href"]),
+    all: changeEpochs.dependency([
+      "structure",
+      "id",
+      "class",
+      "attributePresence",
+      "anyAttributeValue",
+      "text",
+    ]),
+  };
+  /** Records a change. `"everything"` stands for a change of unknown extent, such as parser output. */
+  function noteChange(kind: ChangeKind | "everything"): void {
+    if (kind === "everything") {
+      for (const each of ["id", "class", "attributePresence", "anyAttributeValue", "text"] as const)
+        changeEpochs.bump(each);
+    } else if (kind !== "structure") return changeEpochs.bump(kind);
+    changeEpochs.bump("structure");
+    // Every member list reads child lists, so they go at once and removed nodes are not kept.
+    liveMembers = undefined;
+    tablePositions = undefined;
+  }
+  /**
+   * Records an attribute write after it happened: presence when the attribute was added or removed,
+   * and its value under the stored name, which HTML has already lowercased. A namespaced attribute
+   * bumps every name, since caches look names up without a namespace.
+   */
+  function noteAttributeChange(
+    record: Raw.Element,
+    attr: AttributeRecord,
+    oldValue: string | null,
+  ): void {
+    if (oldValue === null || !record.attrs.includes(attr)) changeEpochs.bump("attributePresence");
+    if (attr.namespace) return changeEpochs.bump("anyAttributeValue");
+    changeEpochs.bump("anyAttributeValue", attr.name);
+    if (attr.name === "id") changeEpochs.bump("id");
+    else if (attr.name === "class") changeEpochs.bump("class");
+  }
+  let liveMembers: WeakMap<object, { members: Raw.Element[]; stamp: number }> | undefined;
+  /** The member list stored under key while what it depends on is unchanged, else a new one from fill. */
+  function cachedMembers(
+    key: object,
+    dependency: MemberDependency,
+    fill: () => Raw.Element[],
+  ): Raw.Element[] {
+    const stamp = memberDependencies[dependency].stamp();
+    const known = liveMembers?.get(key);
+    if (known?.stamp === stamp) return known.members;
+    const members = fill();
+    (liveMembers ??= new WeakMap()).set(key, { members, stamp });
+    return members;
   }
   type TablePositions = {
-    revision: number;
+    stamp: number;
     members: Raw.Element[];
     positions: WeakMap<Raw.Element, number> | undefined;
   };
-  // Rows and cells per table part, for `tablePosition`; dropped with the member cache so removed rows are not kept.
+  // Rows and cells per table part, for `tablePosition`; dropped with the member lists so removed rows are not kept.
   let tablePositions: WeakMap<Raw.Element, TablePositions> | undefined;
   function invalidateQueryIndices(): void {
-    liveMembers = undefined;
-    tablePositions = undefined;
     // Mutation invalidates both derived views; index-budget eviction invalidates indices alone.
     resetQueryIndices();
     queryResults = undefined;
@@ -3523,7 +3587,10 @@ function buildWindow(
     idsChanged = true,
     stylesheetMembershipChanged = true,
     styleChanged = true,
+    // What changed, for the change counters; "recorded" when the caller already noted it.
+    changed = "everything" as ChangeKind | "everything" | "recorded",
   } = {}): void {
+    if (changed !== "recorded") noteChange(changed);
     if (styleChanged) computedStyleRevision++;
     revision++;
     if (stylesheetMembershipChanged) {
@@ -4541,6 +4608,7 @@ function buildWindow(
         children.some(containsSheetOwner),
       // Cleanup may have repopulated keys before a foreign rename; only resource-free edits preserve them.
       idsChanged: canReenter,
+      changed: "structure",
     });
     if ((children.length || removed.length) && (xpathVersions || mutationObserversActive()))
       queueMutation({ type: "childList", target, added: children.slice(), removed });
@@ -4678,6 +4746,7 @@ function buildWindow(
     if (!xpathVersions && !mutationObserversActive() && !rangeIndex()) {
       detachChild(node);
       invalidateDocumentIdsIn(node);
+      noteChange("structure");
       invalidateQueryIndices();
       updateSlotsAfterChildren(target);
       return;
@@ -4688,6 +4757,7 @@ function buildWindow(
     const next = target.childNodes[index + 1];
     detachChild(node);
     invalidateDocumentIdsIn(node);
+    noteChange("structure");
     invalidateQueryIndices();
     if (notify)
       queueMutation({
@@ -4984,7 +5054,7 @@ function buildWindow(
       if (memoizedRoots && previousOwner !== ownerRecord(target)) forgetRootCollections(member);
       const priorRealm = documentRealms.get(previousOwner) ?? token;
       if (priorRealm !== token) {
-        realmTreeOperations.get(priorRealm)?.invalidateQueryIndices();
+        realmTreeOperations.get(priorRealm)?.structureChanged();
         hasAdditionalDocuments = true;
         rememberCreationRealm({
           root: member,
@@ -5056,6 +5126,7 @@ function buildWindow(
         added.some(containsSheetOwner) ||
         removed.some(containsSheetOwner),
       idsChanged: false,
+      changed: "structure",
     });
     // Records are observable only through XPath result versions or registered observers.
     if (xpathVersions || mutationObserversActive())
@@ -5087,6 +5158,7 @@ function buildWindow(
       namesChanged: containsDocumentNames(node),
       idsChanged: false,
       stylesheetMembershipChanged: !styleBinding || containsSheetOwner(node),
+      changed: "structure",
     });
     reactions?.forEach((react) => react());
     if (formerParent) refreshCustomFormLifecycle([formerParent, node]);
@@ -5741,24 +5813,17 @@ function buildWindow(
 
   function descendantMembers(
     root: Raw.ParentNode,
+    dependency: MemberDependency,
     matches: (node: Raw.Element) => boolean,
   ): Members<Element> {
+    const fill = (): Raw.Element[] =>
+      collectQueryDescendants({ root, matches, skipPackedText, wrap: (node) => node });
+    // The list is kept by the Window owning root now, which a move between Windows changes.
     function current(): Raw.Element[] {
       const realm = owningRealm(root);
-      const cache =
-        realm === token
-          ? collectionMembersCache()
-          : realmTreeOperations.get(realm)?.collectionMembersCache();
-      const known = cache?.get(current);
-      if (known) return known;
-      const members = collectQueryDescendants({
-        root,
-        matches,
-        skipPackedText,
-        wrap: (node) => node,
-      });
-      cache?.set(current, members);
-      return members;
+      return realm === token
+        ? cachedMembers(current, dependency, fill)
+        : (realmTreeOperations.get(realm)?.cachedMembers(current, dependency, fill) ?? fill());
     }
     return {
       length: () => current().length,
@@ -5799,7 +5864,7 @@ function buildWindow(
       const isHTMLDocument = !xmlDocumentFor(root);
       return new HTMLCollection(
         token,
-        descendantMembers(root, (node) => {
+        descendantMembers(root, "structure", (node) => {
           if (name === "*") return true;
           return (
             node.tagName === (isHTMLDocument && node.namespaceURI === html.NS.HTML ? lower : name)
@@ -5822,7 +5887,7 @@ function buildWindow(
       () =>
         new HTMLCollection(
           token,
-          descendantMembers(root, (node) => {
+          descendantMembers(root, "structure", (node) => {
             if (namespace !== "*" && (node.namespaceURI || null) !== (namespace || null))
               return false;
             return localName === "*" || localName === elementLocalName(node);
@@ -5843,7 +5908,7 @@ function buildWindow(
     const lowerNames = names.map(asciiLower);
     return new HTMLCollection(
       token,
-      descendantMembers(root, (node) => {
+      descendantMembers(root, "class", (node) => {
         if (!names.length) return false;
         const classes = attribute(node, "class");
         if (!classes) return false;
@@ -5901,6 +5966,7 @@ function buildWindow(
     const next = oldValue.slice(0, offset) + value + oldValue.slice(offset + removed);
     if (tree.isTextNode(node)) node.value = next;
     else node.data = next;
+    changeEpochs.bump("text");
     const parent = node.parentNode;
     if (
       isTextData(node) &&
@@ -5910,7 +5976,7 @@ function buildWindow(
       elementLocalName(parent) === "style"
     ) {
       invalidateStyleSource(parent);
-      advanceRevision();
+      advanceRevision({ changed: "text" });
     } else if (isTextData(node) && (oldValue.length === 0) !== (next.length === 0)) {
       // :empty and relational selectors can change without any topology or attribute mutation.
       invalidateQueryIndices();
@@ -5923,7 +5989,7 @@ function buildWindow(
     const length = node.value.length;
     if (!length) {
       detachWithRecord(node);
-      advanceRevision();
+      advanceRevision({ changed: "structure" });
       return;
     }
     const index = positionOf(owner.childNodes, node) + 1;
@@ -5941,7 +6007,7 @@ function buildWindow(
       offset += sibling.value.length;
       detachWithRecord(sibling);
     }
-    advanceRevision();
+    advanceRevision({ changed: "structure" });
   }
 
   function editSiblings(
@@ -6172,6 +6238,7 @@ function buildWindow(
       !selectorOnly ||
       (record.parentNode !== null && (oldValue === null || attribute(record, name) !== oldValue));
     if (styleChanged) computedStyleRevision++;
+    noteAttributeChange(record, attr, oldValue);
     invalidateQueryIndices();
     // A detached element cannot displace a document match. Insertion invalidates its key.
     if (!namespace && name === "id" && record.parentNode) {
@@ -6202,6 +6269,7 @@ function buildWindow(
         idsChanged: false,
         stylesheetMembershipChanged: name === "type" && htmlChildNamed(record, "style"),
         styleChanged,
+        changed: "recorded",
       });
     queueMutation({
       type: "attributes",
@@ -6563,19 +6631,14 @@ function buildWindow(
     if (!list) {
       const foreign = foreignIdentity(node);
       if (foreign) return foreign.children(node, owner) as HTMLCollection;
-      // The owning realm's member cache is dropped on every child-list mutation, so a held
+      // The owning realm drops its member lists on every child-list change, so a held
       // collection neither serves a stale list nor keeps removed children alive.
+      const fill = (): Raw.Element[] => owner.childNodes.filter(tree.isElementNode);
       const current = (): Raw.Element[] => {
         const realm = owningRealm(owner);
-        const cache =
-          realm === token
-            ? collectionMembersCache()
-            : realmTreeOperations.get(realm)?.collectionMembersCache();
-        const known = cache?.get(current);
-        if (known) return known;
-        const members = owner.childNodes.filter(tree.isElementNode);
-        cache?.set(current, members);
-        return members;
+        return realm === token
+          ? cachedMembers(current, "structure", fill)
+          : (realmTreeOperations.get(realm)?.cachedMembers(current, "structure", fill) ?? fill());
       };
       list = new HTMLCollection(token, {
         length: () => current().length,
@@ -10257,8 +10320,10 @@ function buildWindow(
     get elements(): HTMLCollection {
       return new HTMLCollection(
         token,
+        // Custom element upgrades change membership; they bump every counter.
         descendantMembers(
           element(this),
+          "all",
           (node) =>
             node.namespaceURI === html.NS.HTML &&
             (listedControlNames.has(node.tagName) ||
@@ -13054,7 +13119,7 @@ function buildWindow(
 
   /**
    * `member`'s index in `parent`'s rows or cells, which `members` lists. A parent's tag fixes which
-   * list it has, so the parent alone keys the cache; any mutation of this Window voids it.
+   * list it has, so the parent alone keys the cache; any child-list change in this Window voids it.
    */
   function tablePosition(
     parent: Raw.Element,
@@ -13065,12 +13130,13 @@ function buildWindow(
     if (owningRealm(parent) !== token) return members(parent).indexOf(member);
     const caches = (tablePositions ??= new WeakMap());
     const known = caches.get(parent);
-    if (!known || known.revision !== revision) {
+    const stamp = memberDependencies.structure.stamp();
+    if (!known || known.stamp !== stamp) {
       const list = members(parent);
-      caches.set(parent, { revision, members: list, positions: undefined });
+      caches.set(parent, { stamp, members: list, positions: undefined });
       return list.indexOf(member);
     }
-    // The map is built on the second read of one revision, so mutate-then-read-once costs one scan.
+    // The map is built on the second read with unchanged child lists, so mutate-then-read-once costs one scan.
     if (!known.positions) {
       const positions = new WeakMap<Raw.Element, number>();
       known.members.forEach((node, index) => positions.set(node, index));
@@ -15741,7 +15807,7 @@ function buildWindow(
         if (hasCustomElements) reactions.push(...customDisconnectReactions([slice.node]));
         detachWithRecord(slice.node);
         disconnectResourcesIn(slice.node);
-        advanceRevision();
+        advanceRevision({ changed: "structure" });
         if (target) {
           detachedOwners.delete(slice.node);
           tree.appendChild(target, slice.node);
@@ -17550,7 +17616,9 @@ function buildWindow(
     #elementsByHTMLName(name: string): HTMLCollection {
       return new HTMLCollection(
         token,
-        descendantMembers(ownerRecord(raw(this)), (node) => htmlChildNamed(node, name)),
+        descendantMembers(ownerRecord(raw(this)), "structure", (node) =>
+          htmlChildNamed(node, name),
+        ),
       );
     }
 
@@ -17579,6 +17647,7 @@ function buildWindow(
         token,
         descendantMembers(
           ownerRecord(raw(this)),
+          "href",
           (node) => htmlChildNamed(node, "a", "area") && attribute(node, "href") !== null,
         ),
       ));
@@ -17589,6 +17658,7 @@ function buildWindow(
         token,
         descendantMembers(
           ownerRecord(raw(this)),
+          "name",
           (node) => htmlChildNamed(node, "a") && attribute(node, "name") !== null,
         ),
       ));
@@ -17943,7 +18013,7 @@ function buildWindow(
       const previousRealm = documentRealms.get(previousOwner) ?? token;
       const destinationRealm = documentRealms.get(owner) ?? token;
       if (previousRealm !== destinationRealm) {
-        realmTreeOperations.get(previousRealm)?.invalidateQueryIndices();
+        realmTreeOperations.get(previousRealm)?.structureChanged();
         rememberCreationRealm({ root: record.node, realm: record.realm, isForeignTransfer: true });
       }
       const attributeOwner = attrOwners?.get(node);
@@ -17959,7 +18029,11 @@ function buildWindow(
         remove(record.node);
       }
       setOwner(record.node, owner);
-      if (previousOwner !== owner) forgetRootCollections(record.node);
+      // The owner fixes case folding for class lists, so an adopted root's lists are rebuilt.
+      if (previousOwner !== owner) {
+        noteChange("structure");
+        forgetRootCollections(record.node);
+      }
       if (parserFormOwners) transferParserAssociationScope(previousOwner, owner);
       if (previousOwner !== owner) {
         adoptAssociatedSubtrees(record.node, previousOwner, owner);
@@ -18180,6 +18254,7 @@ function buildWindow(
         token,
         descendantMembers(
           ownerRecord(raw(this)),
+          "name",
           (node) => node.namespaceURI === html.NS.HTML && attribute(node, "name") === key,
         ),
       );
@@ -21726,7 +21801,7 @@ function buildWindow(
 
     function inserted(node: Raw.ChildNode): void {
       invalidateDocumentBaseIn(node);
-      advanceRevision({ namesChanged: containsDocumentNames(node) });
+      advanceRevision({ namesChanged: containsDocumentNames(node), changed: "structure" });
       if (hasFormLifecycleCallbacks) refreshCustomFormLifecycle([node]);
       if (tree.isElementNode(node) && customStates.get(node)?.connected && connected(node))
         updateCustomSubtree(node, true);
@@ -21745,6 +21820,7 @@ function buildWindow(
         invalidateSubtreeSummaries(recipient, composedParent);
         forgetCollections(recipient);
         adapter.adoptAttributes(recipient, attrs);
+        noteChange("everything");
       },
       setDocumentType(document, name, publicId, systemId) {
         // parse5's default setter appends directly and can rewrite an existing doctype.
@@ -21785,8 +21861,9 @@ function buildWindow(
         parent = insertionParent(parent);
         if (!isDocumentRecord(parent)) {
           adapter.insertText(parent, text);
+          noteChange("structure");
           if (invalidateStyleSource(parent))
-            advanceRevision({ namesChanged: false, idsChanged: false });
+            advanceRevision({ namesChanged: false, idsChanged: false, changed: "text" });
         }
       },
       insertTextBefore(parent, text, reference) {
@@ -21797,8 +21874,9 @@ function buildWindow(
         }
         if (!isDocumentRecord(parent) && reference.parentNode === parent) {
           adapter.insertTextBefore(parent, text, reference);
+          noteChange("structure");
           if (invalidateStyleSource(parent))
-            advanceRevision({ namesChanged: false, idsChanged: false });
+            advanceRevision({ namesChanged: false, idsChanged: false, changed: "text" });
         }
       },
     };
