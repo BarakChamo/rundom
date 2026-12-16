@@ -78,6 +78,13 @@ const lengths = [
   "-0.00938em",
   "1.4375rem",
   "1234.5px",
+  // Negative zero: cssstyle drops the sign, so the lean path must decline it.
+  "-0px",
+  "-0em",
+  "-0rem",
+  "-0%",
+  "-0vh",
+  "-0.5px",
 ];
 const lengthProperties = [
   "width",
@@ -107,6 +114,9 @@ const others = [
   "transition-duration: -1s",
   "transition-delay: -0.5s",
   "transition-delay: 0s",
+  "transition-delay: -0s",
+  "transition-delay: -0ms",
+  "transition-property: default",
   "transition-property: background-color",
   "transition-property: all",
   "transition-property: none",
@@ -122,6 +132,7 @@ const others = [
   "max-width: none",
   "margin-left: auto",
   "line-height: 1.5",
+  "line-height: -0",
   "z-index: 10",
   "z-index: -1",
   "color: #fff",
@@ -138,6 +149,8 @@ const others = [
   "padding: 1px 2px 3px 2px",
   "margin: 0 auto",
   "margin: -8px",
+  "margin: -0px 1px",
+  "margin: 1px -0%",
   "border-radius: 4px",
   "border-radius: 4px 8px",
   "border-radius: 50%",
@@ -269,6 +282,7 @@ describe("lean stylesheet declarations", () => {
     // cssstyle path (or a computed path the lean blocks do not touch) either way.
     const knownDifferences = new Set([
       "line-height: 50%",
+      "line-height: -0%",
       "transition-duration: -1s",
       "transition: opacity 200ms, transform 200ms",
     ]);

@@ -74,8 +74,8 @@ export const genericFamilies: ReadonlySet<string> = new Set([
   "ui-monospace",
   "ui-rounded",
 ]);
-// The CSS-wide keywords plus "default", which a family name cannot be.
-const reservedWords = new Set(["default", ...cssWideKeywords]);
+/** The CSS-wide keywords plus "default", which no family name or custom identifier can be. */
+export const reservedWords: ReadonlySet<string> = new Set(["default", ...cssWideKeywords]);
 const familyWord = /^-?[a-zA-Z_][\w-]*$/;
 const quotedFamily = /^(?:"([\x20\x21\x23-\x5b\x5d-\x7e]*)"|'([\x20-\x26\x28-\x5b\x5d-\x7e]*)')$/;
 

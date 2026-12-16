@@ -40,7 +40,7 @@ import { InlineDeclaration, parseInlineBlock } from "./inline-declaration.js";
 import { parseSizeDeclaration } from "./css-sizing.js";
 import { acceptsAnchors, anchorComponents } from "./css-anchor.js";
 import { hasContextlessPercentage, serializeCSSMath } from "./css-numeric.js";
-import { cssWideKeywords, directExpansion, directSpecifiedValue } from "./css-direct-values.js";
+import { directExpansion, directSpecifiedValue, reservedWords } from "./css-direct-values.js";
 import {
   createDeclarationViews,
   type DeclarationImplementation,
@@ -5171,8 +5171,10 @@ const leanKeywords = new Map<string, ReadonlySet<string>>(
   }).map(([name, words]) => [name, new Set(words.split(" "))]),
 );
 // Lengths, percentages and (where accepted) unitless numbers in the spelling cssstyle stores as is.
-const leanLength = /^-?(?:0|[1-9]\d{0,3})(?:\.\d{0,4}[1-9])?(?:px|em|rem|%|vh|vw)$/;
-const leanNumber = /^-?(?:0|[1-9]\d{0,3})(?:\.\d{0,4}[1-9])?$/;
+// Negative zero is declined: cssstyle drops its sign.
+const leanNumeral = String.raw`(?!-0(?![.\d]))-?(?:0|[1-9]\d{0,3})(?:\.\d{0,4}[1-9])?`;
+const leanLength = new RegExp(`^${leanNumeral}(?:px|em|rem|%|vh|vw)$`);
+const leanNumber = new RegExp(`^${leanNumeral}$`);
 type LeanDimension = { negative: boolean; number: boolean; keyword?: string };
 const leanDimensions = new Map<string, LeanDimension>([
   ...["width", "height", "min-width", "min-height"].map(
@@ -5193,7 +5195,7 @@ const leanDimensions = new Map<string, LeanDimension>([
     (corner) => [`border-${corner}-radius`, { negative: false, number: false }] as const,
   ),
 ]);
-const leanTime = /^-?(?:0|[1-9]\d{0,3})(?:\.\d{0,4}[1-9])?m?s$/;
+const leanTime = new RegExp(`^${leanNumeral}m?s$`);
 const leanTransitionProperty = /^[a-z][a-z-]*$/;
 
 function leanDimension(name: string, value: string): string | undefined {
@@ -5206,11 +5208,12 @@ function leanDimension(name: string, value: string): string | undefined {
 /** cssstyle's position-shorthand serialization of one to four edge values. */
 function leanEdges(values: readonly string[]): string {
   const [top, right = top, bottom = top, left = right] = values;
-  if (values.length === 3 && top === bottom) return top === right ? top! : `${top} ${right}`;
+  if (top === undefined) return "";
+  if (values.length === 3 && top === bottom) return top === right ? top : `${top} ${right}`;
   if (values.length === 3) return values.join(" ");
   if (right !== left) return `${top} ${right} ${bottom} ${left}`;
   if (top !== bottom) return `${top} ${right} ${bottom}`;
-  return top === right ? top! : `${top} ${right}`;
+  return top === right ? top : `${top} ${right}`;
 }
 
 /** The [name, value] entries the cssstyle path stores for one declaration, or undefined to decline. */
@@ -5229,7 +5232,7 @@ function leanEntries(
     (name === "transition-duration" && leanTime.test(value) && !value.startsWith("-")) ||
     (name === "transition-property" &&
       leanTransitionProperty.test(value) &&
-      !cssWideKeywords.has(value))
+      !reservedWords.has(value))
   )
     return [[name, value]];
   if (name === "color" || name === "background-color") {
@@ -5250,11 +5253,13 @@ function leanEntries(
       edges.push(edge);
     }
     const [top, right = top, bottom = top, left = right] = edges;
+    if (top === undefined || right === undefined || bottom === undefined || left === undefined)
+      return undefined;
     return [
-      [`${name}-top`, top!],
-      [`${name}-right`, right!],
-      [`${name}-bottom`, bottom!],
-      [`${name}-left`, left!],
+      [`${name}-top`, top],
+      [`${name}-right`, right],
+      [`${name}-bottom`, bottom],
+      [`${name}-left`, left],
       [name, leanEdges(edges)],
     ];
   }
@@ -5266,7 +5271,8 @@ function leanEntries(
 /** The text cssstyle stores for a declaration that stores only itself, when known without it. */
 function leanStoredValue(name: string, value: string): string | undefined {
   const entries = leanEntries(name, value);
-  return entries?.length === 1 && entries[0]![0] === name ? entries[0]![1] : undefined;
+  const first = entries?.[0];
+  return entries?.length === 1 && first?.[0] === name ? first[1] : undefined;
 }
 
 /** A block of plain declarations as cssstyle would store it, or undefined when any declaration declines. */
