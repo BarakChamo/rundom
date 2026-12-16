@@ -29,7 +29,11 @@ function cacheArtifact(name, warm) {
   warm(module.exports);
   writeFileSync(
     `dist/${name}.cache`,
-    Buffer.concat([createHash("sha256").update(source).digest(), script.createCachedData()]),
+    Buffer.concat([
+      Buffer.from(process.versions.v8 + "\n"),
+      createHash("sha256").update(source).digest(),
+      script.createCachedData(),
+    ]),
   );
 }
 // Compile initialization functions as well; the resulting cache contains code, never their mutable state.

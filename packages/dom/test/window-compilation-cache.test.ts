@@ -9,7 +9,14 @@ import { Script } from "node:vm";
 import { describe, expect, it } from "vitest";
 
 describe("Window compilation data", () => {
-  for (const mode of ["matched", "missing", "stale", "different-flags", "source-maps"] as const) {
+  for (const mode of [
+    "matched",
+    "missing",
+    "stale",
+    "different-flags",
+    "other-v8",
+    "source-maps",
+  ] as const) {
     it(`loads the current Window implementation with ${mode} compilation data`, () => {
       // Given: the emitted Window entry, an implementation and its sibling dependency.
       const directory = mkdtempSync(join(tmpdir(), "run-dom-window-cache-"));
@@ -27,6 +34,7 @@ describe("Window compilation data", () => {
           writeFileSync(
             join(directory, "window.cache"),
             Buffer.concat([
+              Buffer.from(`${mode === "other-v8" ? "0.0.0" : process.versions.v8}\n`),
               createHash("sha256").update(original).digest(),
               script.createCachedData(),
             ]),
@@ -46,9 +54,15 @@ describe("Window compilation data", () => {
           { encoding: "utf8" },
         );
 
-        // Then: current source wins, and sibling resolution and require identity are preserved.
+        // Then: current source wins, sibling resolution and require identity are preserved, and only
+        // the uncached paths reach require(): rejected data runs the script already compiled.
         expect(JSON.parse(output)).toEqual([
-          ["loaded", realpathSync(filename), mode !== "stale", mode !== "matched"],
+          [
+            "loaded",
+            realpathSync(filename),
+            mode !== "stale",
+            ["missing", "stale", "other-v8", "source-maps"].includes(mode),
+          ],
           true,
         ]);
       } finally {

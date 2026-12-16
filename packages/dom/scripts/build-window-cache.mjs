@@ -53,7 +53,11 @@ void document.body.textContent;
 primed.close();
 writeFileSync(
   "dist/window.cache",
-  Buffer.concat([createHash("sha256").update(source).digest(), script.createCachedData()]),
+  Buffer.concat([
+    Buffer.from(process.versions.v8 + "\n"),
+    createHash("sha256").update(source).digest(),
+    script.createCachedData(),
+  ]),
 );
 copyFileSync("src/window-loader.cjs", "dist/window.cjs");
 rmSync("dist/window.cjs.map", { force: true });

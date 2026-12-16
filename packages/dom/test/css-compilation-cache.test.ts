@@ -9,7 +9,14 @@ import { Script } from "node:vm";
 import { describe, expect, it } from "vitest";
 
 describe("optional CSS compilation data", () => {
-  for (const mode of ["matched", "missing", "stale", "different-flags", "non-ascii"] as const) {
+  for (const mode of [
+    "matched",
+    "missing",
+    "stale",
+    "different-flags",
+    "other-v8",
+    "non-ascii",
+  ] as const) {
     it(`executes current source with ${mode} compilation data`, () => {
       // Given: a complete CommonJS source and optional build-host compilation data.
       const directory = mkdtempSync(join(tmpdir(), "run-dom-css-cache-"));
@@ -26,6 +33,7 @@ describe("optional CSS compilation data", () => {
           writeFileSync(
             join(directory, "css-runtime.cache"),
             Buffer.concat([
+              Buffer.from(`${mode === "other-v8" ? "0.0.0" : process.versions.v8}\n`),
               createHash("sha256").update(original).digest(),
               script.createCachedData(),
             ]),
