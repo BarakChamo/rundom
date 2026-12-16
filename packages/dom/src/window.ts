@@ -2282,12 +2282,19 @@ function cloneRawNode(node: Raw.Node): Raw.Node {
     const is = customIsValues?.get(node);
     if (is !== undefined) customIsValues?.set(copy, is);
     if ("content" in node) Object.assign(copy, { content: tree.createDocumentFragment() });
-    if (startedScripts.has(node)) startedScripts.add(copy);
+    // These tables only ever hold elements with the local names checked here, so other elements
+    // skip the lookups; endsWith also admits prefixed names, which keep the same interface.
+    const tag = node.tagName;
+    if (tag.endsWith("script") && startedScripts.has(node)) startedScripts.add(copy);
     if (isInput(node)) copyCheckState(node, copy);
-    const value = controlValues.get(node);
-    if (value !== undefined) controlValues.set(copy, value);
-    const option = optionStates.get(node);
-    if (option) optionStates.set(copy, { ...option });
+    if (tag.endsWith("input") || tag.endsWith("textarea")) {
+      const value = controlValues.get(node);
+      if (value !== undefined) controlValues.set(copy, value);
+    }
+    if (tag.endsWith("option")) {
+      const option = optionStates.get(node);
+      if (option) optionStates.set(copy, { ...option });
+    }
     return copy;
   }
   if (tree.isTextNode(node)) return { nodeName: "#text", value: node.value, parentNode: null };
@@ -2322,25 +2329,34 @@ function cloneRawTree(
 ): Raw.Node {
   const copy = cloneRawNode(node);
   if (!("childNodes" in node) || !("childNodes" in copy) || (!deep && !cloneShadow)) return copy;
-  const pending: { source: Raw.ParentNode; target: Raw.ParentNode }[] = [
-    { source: node, target: copy },
-  ];
+  // Parallel stacks of sources and their copies: no pair object per parent.
+  const sources: Raw.ParentNode[] = [node];
+  const targets: Raw.ParentNode[] = [copy];
   // Each child and template content fragment is copied once from the acyclic raw tree.
-  while (pending.length) {
-    const entry = pending.pop();
-    if (!entry) break;
-    const shadow = cloneShadow?.(entry.source, entry.target);
-    if (shadow) pending.push(shadow);
-    if (entry.source === node && !deep) continue;
-    const fromContent = templateContent(entry.source);
-    const toContent = templateContent(entry.target);
-    if (fromContent && toContent) pending.push({ source: fromContent, target: toContent });
-    for (const child of entry.source.childNodes) {
+  while (sources.length) {
+    const source = sources.pop();
+    const target = targets.pop();
+    if (!source || !target) break;
+    const shadow = cloneShadow?.(source, target);
+    if (shadow) {
+      sources.push(shadow.source);
+      targets.push(shadow.target);
+    }
+    if (source === node && !deep) continue;
+    const fromContent = templateContent(source);
+    const toContent = templateContent(target);
+    if (fromContent && toContent) {
+      sources.push(fromContent);
+      targets.push(toContent);
+    }
+    for (const child of source.childNodes) {
       const cloned = cloneRawNode(child);
       if (!("parentNode" in cloned)) throw new TypeError("Expected a cloned child node");
-      tree.appendChild(entry.target, cloned);
-      if ("childNodes" in child && "childNodes" in cloned)
-        pending.push({ source: child, target: cloned });
+      tree.appendChild(target, cloned);
+      if ("childNodes" in child && "childNodes" in cloned) {
+        sources.push(child);
+        targets.push(cloned);
+      }
     }
   }
   return copy;

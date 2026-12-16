@@ -87,6 +87,28 @@ type ReplacementEffects = {
 };
 
 const maximumReplacementIds = 128;
+// Fragment contexts whose insertion mode foster-parents, drops or relocates character tokens.
+const textMovingContexts = new Set([
+  "html",
+  "head",
+  "colgroup",
+  "frameset",
+  "table",
+  "tbody",
+  "thead",
+  "tfoot",
+  "tr",
+]);
+// Tokenizer states that read `&` literally; `noscript` is absent because its state follows scripting.
+const rawTextContexts = new Set([
+  "style",
+  "script",
+  "xmp",
+  "iframe",
+  "noembed",
+  "noframes",
+  "plaintext",
+]);
 
 /** Parses ordinary replacement markup and records conservative effects before the tree is published. */
 export function parseHTMLReplacement({
@@ -105,15 +127,16 @@ export function parseHTMLReplacement({
     hasScripts: false,
   };
   const base = options.treeAdapter ?? tree;
-  // HTML RAWTEXT without tokenizer transitions produces exactly one unchanged text node.
+  const isHTMLContext = tree.isElementNode(context) && context.namespaceURI === html.NS.HTML;
+  // Markup the tokenizer emits unchanged (no tag, character reference, newline normalization or
+  // NUL handling) becomes exactly one text node wherever the context's insertion mode inserts
+  // characters as they come; the listed contexts move or drop text instead.
   if (
     (base === tree || ownedAdapters.has(base)) &&
     !options.sourceCodeLocationInfo &&
     tree.isElementNode(context) &&
-    context.namespaceURI === html.NS.HTML &&
-    context.tagName === "style" &&
-    !/[<\r]/.test(markup) &&
-    !markup.includes("\0")
+    !(isHTMLContext && textMovingContexts.has(context.tagName)) &&
+    !(isHTMLContext && rawTextContexts.has(context.tagName) ? /[<\r\0]/ : /[<&\r\0]/).test(markup)
   ) {
     const fragment = base.createDocumentFragment();
     if (markup) base.insertText(fragment, markup);
