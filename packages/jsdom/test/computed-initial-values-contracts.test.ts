@@ -150,35 +150,9 @@ const fixtures: Record<string, Fixture> = {
   ),
 };
 
-// Materialized RunDOM values that already differed from jsdom 31.0.1 before reads were deferred,
-// keyed by fixture with and without the unrelated stylesheet. RunDOM's user-agent rules are a
-// subset of jsdom's default stylesheet. Remove a name once it matches jsdom.
-const knownDivergences: Record<string, string> = {
-  "user-agent element <a id=t href=x>a</a>":
-    "-webkit-text-fill-color -webkit-text-stroke-color border-block-end-color border-block-start-color border-bottom-color border-inline-end-color border-inline-start-color border-left-color border-right-color border-top-color caret-color color column-rule-color cursor outline-color row-rule-color text-decoration-color text-decoration-line text-emphasis-color",
-  "user-agent element <button id=t>b</button>":
-    "align-content appearance box-sizing text-align-all",
-  "user-agent element <details open><summary id=t>s</summary></details>":
-    "counter-increment list-style-position list-style-type",
-  "user-agent element <dialog id=t></dialog>":
-    "background-color block-size border-block-end-style border-block-end-width border-block-start-style border-block-start-width border-bottom-style border-bottom-width border-inline-end-style border-inline-end-width border-inline-start-style border-inline-start-width border-left-style border-left-width border-right-style border-right-width border-top-style border-top-width height inline-size inset-inline-end inset-inline-start left margin-block-end margin-block-start margin-bottom margin-inline-end margin-inline-start margin-left margin-right margin-top padding-block-end padding-block-start padding-bottom padding-inline-end padding-inline-start padding-left padding-right padding-top position right width",
-  "user-agent element <h1 id=t>h</h1>":
-    "font-size font-weight margin-block-end margin-block-start margin-bottom margin-top",
-  "user-agent element <input id=t type=hidden>":
-    "align-content overflow-block overflow-inline overflow-x overflow-y",
-  "user-agent element <input id=t type=tel>":
-    "align-content appearance overflow-block overflow-inline overflow-x overflow-y",
-  "user-agent element <input id=t>":
-    "align-content appearance overflow-block overflow-inline overflow-x overflow-y",
-  "user-agent element <pre id=t></pre>": "text-wrap-mode white-space-collapse",
-  "user-agent element <select id=t><option>o</option></select>":
-    "appearance background-color box-sizing",
-  "user-agent element <svg><circle id=t /></svg>": "transform-origin",
-  "user-agent element <table><tbody><tr><td id=t>c</td></tr></tbody></table>":
-    "alignment-baseline border-spacing padding-block-end padding-block-start padding-bottom padding-inline-end padding-inline-start padding-left padding-right padding-top",
-  "user-agent element <textarea id=t></textarea>": "appearance white-space-collapse",
-  "user-agent element <ul><li id=t>l</li></ul>": "text-align-all text-align-last",
-};
+// Materialized RunDOM values that differ from jsdom 31.0.1, keyed by fixture with and without the
+// unrelated stylesheet. None remain since jsdom's default stylesheet became RunDOM's user-agent origin.
+const knownDivergences: Record<string, string> = {};
 
 function camelName(name: string): string {
   const camel = name.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());

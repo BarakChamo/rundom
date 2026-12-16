@@ -381,7 +381,8 @@ it("computes inherited SVG paint and user-agent link color", () => {
     };
 
     // When CSS values are computed, then link color and inherited paint follow the cascade
-    expect(read("span").color).toBe("rgb(0, 0, 238)");
+    // jsdom 31.0.1's sheet colors links LinkText, rgb(0, 0, 255).
+    expect(read("span").color).toBe("rgb(0, 0, 255)");
     // jsdom 31.0.1 inherits paint's `currentcolor` keyword unresolved.
     expect(read("span").getPropertyValue("stroke")).toBe("currentcolor");
     expect(read("circle").getPropertyValue("fill")).toBe("rgb(255, 0, 0)");

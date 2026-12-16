@@ -39,6 +39,15 @@ import { serializePhysicalBorder, isPhysicalBorder } from "./css-border-serializ
 import { InlineDeclaration, parseInlineBlock } from "./inline-declaration.js";
 import { parseSizeDeclaration } from "./css-sizing.js";
 import { inheritedProperties as inherited } from "./css-inherited.js";
+import {
+  matchUserAgentRules,
+  userAgentEntries,
+  userAgentSiblingKey,
+  type UserAgentMatches,
+  isUserAgentLonghand,
+  userAgentSnapshot,
+  type UserAgentSnapshot,
+} from "./css-user-agent.js";
 import { logicalCounterparts, logicalGroups, logicalPairs } from "./css-logical.js";
 import { acceptsAnchors, anchorComponents } from "./css-anchor.js";
 import { hasContextlessPercentage, serializeCSSMath } from "./css-numeric.js";
@@ -2122,7 +2131,9 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
       const children =
         property === "overflow" && !this._values.has(property)
           ? ["overflow-x", "overflow-y"]
-          : grammarLonghands(property);
+          : isUserAgentLonghand(property)
+            ? undefined
+            : grammarLonghands(property);
       if (children)
         return children.every((child) => super.getPropertyPriority(child) === "important")
           ? "important"
@@ -2249,7 +2260,9 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
         return super.getPropertyValue(property);
       const children =
         (property === "font" && this._computed) ||
-        (property === "size" && !(this instanceof CSSStyleProperties))
+        (property === "size" && !(this instanceof CSSStyleProperties)) ||
+        // A longhand of jsdom's sheet has no components; this skips loading the grammar's shorthand map.
+        isUserAgentLonghand(property)
           ? undefined
           : grammarLonghands(property);
       if (children && shorthandSources?.get(this)?.size) {
@@ -2733,6 +2746,7 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
         name !== "font" &&
         !(name === "border-image" && value.toLowerCase() === "none") &&
         (name !== "size" || this instanceof CSSStyleProperties) &&
+        !isUserAgentLonghand(name) &&
         grammarLonghands(name)
       ) {
         const shorthand = expandedDeclaration(name, value, priority === "important");
@@ -5349,6 +5363,10 @@ const leanKeywords = new Map<string, ReadonlySet<string>>(
     "text-overflow": "ellipsis clip",
     "object-fit": "contain cover fill none",
     "transition-behavior": "normal allow-discrete",
+    // Every element the user-agent sheet isolates computes this on the cascade path.
+    "unicode-bidi": "normal isolate isolate-override plaintext embed bidi-override",
+    // Form controls declare it initial, and their children inherit it.
+    "text-transform": "none",
   }).map(([name, words]) => [name, new Set(words.split(" "))]),
 );
 // Lengths, percentages and (where accepted) unitless numbers in the spelling cssstyle stores as is.
@@ -5368,6 +5386,11 @@ const leanDimensions = new Map<string, LeanDimension>([
     [`margin-${side}`, { negative: true, number: false, keyword: "auto" }] as const,
     [`padding-${side}`, { negative: false, number: false }] as const,
     [side, { negative: true, number: false, keyword: "auto" }] as const,
+  ]),
+  // Flow-relative sides: user-agent margins and paddings reach every block's cascade.
+  ...["block-start", "block-end", "inline-start", "inline-end"].flatMap((side) => [
+    [`margin-${side}`, { negative: true, number: false, keyword: "auto" }] as const,
+    [`padding-${side}`, { negative: false, number: false }] as const,
   ]),
   ["font-size", { negative: false, number: false }],
   ["letter-spacing", { negative: true, number: false }],
@@ -6111,128 +6134,6 @@ function parseSheet(
   if (nesting && container?.type === "Rule") readContents(container.block, rules, nesting);
   else ast.children.forEach((node) => readRule(node, rules));
   return { text, rules, errors };
-}
-
-const blockElements = new Set(
-  "address article aside blockquote body center dd details dialog dir div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr html legend listing main menu nav ol p plaintext pre search section ul xmp".split(
-    " ",
-  ),
-);
-const uaBlockMargins = new Set("blockquote figure listing p plaintext pre xmp".split(" "));
-// Longhands a user-agent snapshot may store beyond margins, borders, color and display.
-const userAgentWrites = ["unicode-bidi", "background-color"];
-const uaIsolates = new Set(
-  "address blockquote center div figure figcaption footer form header hr legend listing main p plaintext pre summary xmp article aside h1 h2 h3 h4 h5 h6 hgroup nav search section table caption colgroup col thead tbody tfoot tr td th dir dd dl dt menu ol ul li bdi output".split(
-    " ",
-  ),
-);
-const nonRenderedElements = new Set(
-  "area base basefont datalist head link meta noembed noframes param rp script style template title".split(
-    " ",
-  ),
-);
-const tableDisplay = new Map([
-  ["table", "table"],
-  ["caption", "table-caption"],
-  ["colgroup", "table-column-group"],
-  ["col", "table-column"],
-  ["thead", "table-header-group"],
-  ["tbody", "table-row-group"],
-  ["tfoot", "table-footer-group"],
-  ["tr", "table-row"],
-  ["td", "table-cell"],
-  ["th", "table-cell"],
-]);
-
-function defaultDisplay(tag: string): string {
-  if (nonRenderedElements.has(tag)) return "none";
-  if (blockElements.has(tag)) return "block";
-  if (tag === "li" || tag === "summary") return "list-item";
-  // jsdom's default stylesheet: "input, button", "marquee" and "select" are inline-block.
-  if (tag === "input" || tag === "button" || tag === "select" || tag === "marquee")
-    return "inline-block";
-  return tableDisplay.get(tag) ?? "inline";
-}
-
-function userAgentStyle(element: Raw.Element) {
-  const isHTML = element.namespaceURI === html.NS.HTML;
-  const isSVG = element.namespaceURI === html.NS.SVG;
-  const tag = element.tagName;
-  const link = (tag === "a" && (isHTML || isSVG)) || (isHTML && tag === "area");
-  let userAgentColor =
-    link &&
-    element.attrs.some(
-      (attr) =>
-        attr.name === "href" &&
-        (!attr.namespace || (isSVG && attr.namespace === "http://www.w3.org/1999/xlink")),
-    )
-      ? "rgb(0, 0, 238)"
-      : undefined;
-  let userAgentDisplay: string | undefined;
-  let userAgentContentVisibility: string | undefined;
-  let needsDirection = false;
-  let button = false,
-    field = false,
-    hiddenInput = false;
-  if (isHTML) {
-    let hidden: string | undefined, type: string | undefined, direction: string | undefined;
-    let open = false;
-    for (const attr of element.attrs) {
-      if (attr.namespace) continue;
-      if (attr.name === "hidden") hidden = attr.value;
-      else if (attr.name === "type") type = attr.value;
-      else if (attr.name === "open") open = true;
-      else if (attr.name === "dir") direction = attr.value.toLowerCase();
-    }
-    const inputType = type?.toLowerCase() ?? "text";
-    button =
-      tag === "button" || (tag === "input" && /^(?:submit|reset|button|color)$/.test(inputType));
-    field =
-      tag === "textarea" ||
-      (tag === "input" &&
-        !/^(?:hidden|range|checkbox|radio|file|image|submit|reset|button|color)$/.test(inputType));
-    if (button || field) userAgentColor = button ? "ButtonText" : "FieldText";
-    const untilFound = tag !== "embed" && hidden?.toLowerCase() === "until-found";
-    hiddenInput = tag === "input" && inputType === "hidden";
-    userAgentDisplay =
-      hiddenInput ||
-      (tag !== "embed" && hidden !== undefined && !untilFound) ||
-      (tag === "dialog" && !open)
-        ? "none"
-        : defaultDisplay(tag);
-    userAgentContentVisibility = untilFound ? "hidden" : "visible";
-    needsDirection =
-      direction === "ltr" ||
-      direction === "rtl" ||
-      direction === "auto" ||
-      tag === "bdi" ||
-      (tag === "input" && inputType === "tel");
-  }
-  return {
-    isHTML,
-    tag,
-    button,
-    field,
-    hiddenInput,
-    userAgentColor,
-    userAgentDisplay,
-    userAgentContentVisibility,
-    needsDirection,
-    userAgentListStyle: isHTML ? listMarker(element) : undefined,
-  };
-}
-
-const listTags = new Set(["dir", "menu", "ol", "ul"]);
-/** jsdom's user-agent list-style-type for a list: decimal for ol, else disc, circle, square by list depth. */
-function listMarker(element: Raw.Element): string | undefined {
-  if (!listTags.has(element.tagName)) return undefined;
-  if (element.tagName === "ol") return "decimal";
-  let depth = 0;
-  for (let parent = element.parentNode; parent && tree.isElementNode(parent) && depth < 2;) {
-    if (parent.namespaceURI === html.NS.HTML && listTags.has(parent.tagName)) depth++;
-    parent = parent.parentNode;
-  }
-  return depth === 0 ? "disc" : depth === 1 ? "circle" : "square";
 }
 
 function resolveCSSURLs(value: string, base: string): string {
@@ -7783,6 +7684,8 @@ export function createStyles(input: {
     base?: string | undefined;
     shorthand?: string;
     previous?: Winner | undefined;
+    literal?: string;
+    em?: number;
   };
   // An inherited custom property without a local declaration is already a computed value.
   type ComputedWinner = Winner | string;
@@ -7921,6 +7824,10 @@ export function createStyles(input: {
     value: string;
     important: boolean;
     order: number | undefined;
+    /** A user-agent value already computed by the table. */
+    literal?: string;
+    /** A user-agent length in em of the element's own font size. */
+    em?: number;
   };
   const privateRuleEntries = new WeakMap<DeclarationImplementation, readonly CascadeEntry[]>();
   const themeBlocks = new WeakMap<readonly CascadeEntry[], CustomBlock>();
@@ -7969,7 +7876,28 @@ export function createStyles(input: {
     proximity: number;
     layerIndex: number | undefined;
     entries: readonly CascadeEntry[];
+    userAgent?: true;
   };
+  // One shared input per user-agent rule and specificity, so frame reuse compares identities.
+  const userAgentInputs = new Map<number, CascadeInput>();
+  function userAgentInput(rule: number, specificity: number): CascadeInput {
+    const key = rule * 2 ** 32 + specificity;
+    let known = userAgentInputs.get(key);
+    if (!known) {
+      const entries = userAgentEntries(rule).map((entry) => ({ ...entry, order: undefined }));
+      known = {
+        weight: specificity,
+        hostContext: false,
+        base: undefined,
+        proximity: Infinity,
+        layerIndex: undefined,
+        entries,
+        userAgent: true,
+      };
+      userAgentInputs.set(key, known);
+    }
+    return known;
+  }
   type FrameRevision = {
     tree: number;
     linked: number;
@@ -7986,15 +7914,10 @@ export function createStyles(input: {
     reuse?: FrameRevision;
     winners: ReadonlyMap<string, ComputedWinner>;
     inputs: readonly CascadeInput[] | undefined;
-    userAgentDirection: string | undefined;
     formattingContainer?: true;
     userAgentFocus?: true;
-    userAgentHiddenInput: boolean;
     parent: WeakRef<ComputedFrame> | undefined;
     documentChild: boolean;
-    userAgentColor: string | undefined;
-    userAgentDisplay: string | undefined;
-    userAgentContentVisibility: string | undefined;
     fontSize: number;
     rootFontSize: number;
     color: string;
@@ -8361,81 +8284,115 @@ export function createStyles(input: {
   }
 
   let userAgentSnapshots: WeakMap<Raw.Element, () => PublicDeclaration> | undefined;
+  let userAgentStates: WeakMap<Raw.Element, UserAgentSnapshot | null> | undefined;
+  let userAgentSiblings: WeakMap<Raw.ParentNode, Map<string, UserAgentSnapshot | null>> | undefined;
   let userAgentRevision: number | undefined;
   let userAgentSnapshotCount = 0;
 
-  function userAgentSnapshot(
+  function siblingSnapshots(
+    element: Raw.Element,
+  ): Map<string, UserAgentSnapshot | null> | undefined {
+    const parent = element.parentNode;
+    if (!parent) return;
+    const siblings = (userAgentSiblings ??= new WeakMap());
+    let known = siblings.get(parent);
+    if (!known) siblings.set(parent, (known = new Map()));
+    return known;
+  }
+
+  let userAgentMatchRevision: number | undefined;
+  let userAgentMatchSiblings: WeakMap<Raw.ParentNode, Map<string, UserAgentMatches>> | undefined;
+
+  /** The user-agent matches of `element`, shared with its like siblings within one document revision. */
+  function sharedUserAgentMatches(
+    element: Raw.Element,
+    root: Raw.ParentNode | undefined,
+  ): UserAgentMatches {
+    const revision = root === input.document ? input.styleRevision(root) : undefined;
+    const parent = element.parentNode;
+    const key = revision === undefined || !parent ? undefined : userAgentSiblingKey(element, input);
+    if (key === undefined || !parent) return matchUserAgentRules(element, input);
+    if (userAgentMatchRevision !== revision) {
+      userAgentMatchSiblings = undefined;
+      userAgentMatchRevision = revision;
+    }
+    const siblings = (userAgentMatchSiblings ??= new WeakMap());
+    let known = siblings.get(parent);
+    if (!known) siblings.set(parent, (known = new Map()));
+    const shared = known.get(key);
+    if (shared) return shared;
+    const matches = matchUserAgentRules(element, input);
+    if (!matches.direction && !matches.positional) known.set(key, matches);
+    return matches;
+  }
+
+  /** The table's snapshot of `node`, computed top-down from its nearest known ancestor. */
+  function userAgentState(node: Raw.Element): UserAgentSnapshot | null {
+    const states = (userAgentStates ??= new WeakMap());
+    const chain: Raw.Element[] = [];
+    let known: UserAgentSnapshot | null | undefined;
+    for (let element: Raw.Element | undefined = node; element;) {
+      known = states.get(element);
+      if (known !== undefined) break;
+      chain.push(element);
+      const parent: Raw.ParentNode | null = element.parentNode;
+      element = parent && tree.isElementNode(parent) ? parent : undefined;
+    }
+    let state = known;
+    for (const element of chain.reverse()) {
+      // An unanswerable ancestor leaves its descendants unanswerable.
+      state =
+        state === null ||
+        input.shadowRoot(element) ||
+        (inlineStyles?.get(element)?.style._length ?? 0) !== 0 ||
+        element.attrs.some((attr) => !attr.namespace && attr.name === "style" && attr.value)
+          ? null
+          : (userAgentSnapshot(element, input, state, siblingSnapshots(element)) ?? null);
+      states.set(element, state);
+    }
+    return state ?? null;
+  }
+
+  function userAgentSnapshotView(
     node: Raw.Element,
     revision: number | undefined,
   ): PublicDeclaration | undefined {
+    // Focus changes advance no revision; the focus ring is read on every call.
     if (adopted.get(input.document)?.values.length || input.statePseudos["focus-visible"]?.(node))
       return;
     if (userAgentRevision !== revision || userAgentSnapshotCount >= 128) {
       userAgentSnapshots = undefined;
+      userAgentStates = undefined;
+      userAgentSiblings = undefined;
       userAgentRevision = revision;
       userAgentSnapshotCount = 0;
     }
     const previous = userAgentSnapshots?.get(node);
     if (previous) return previous();
-    let foreground: string | undefined;
-    let marker: string | undefined;
-    const target = userAgentStyle(node);
-    for (let element: Raw.Element | undefined = node; element;) {
-      if (
-        input.shadowRoot(element) ||
-        (inlineStyles?.get(element)?.style._length ?? 0) !== 0 ||
-        element.attrs.some((attr) => !attr.namespace && attr.name === "style" && attr.value)
-      )
-        return;
-      const defaults = element === node ? target : userAgentStyle(element);
-      if (defaults.needsDirection) return;
-      // The nearest list's marker is inherited, as list-style-type is.
-      marker ??= defaults.userAgentListStyle;
-      // The nearest UA foreground wins in the absence of authored inheritance.
-      if (foreground === undefined) {
-        if (defaults.isHTML && defaults.tag === "mark") foreground = initialColor;
-        else if (defaults.userAgentColor)
-          foreground = systemColor(defaults.userAgentColor, "normal") ?? defaults.userAgentColor;
-      }
-      const parent: Raw.ParentNode | null = element.parentNode;
-      element = parent && tree.isElementNode(parent) ? parent : undefined;
+    const state = userAgentState(node);
+    if (revision === undefined) {
+      userAgentStates = undefined;
+      userAgentSiblings = undefined;
     }
-    const { userAgentDisplay, userAgentContentVisibility, button, field, isHTML, tag } = target;
+    if (!state || state.declines) return;
+    const { values } = state;
     const publish = views().deferredPublisher(
       (name) =>
-        name === "display"
-          ? (userAgentDisplay ?? "inline")
+        values.get(name) ??
+        (name === "display"
+          ? "inline"
           : name === "visibility"
             ? "visible"
-            : name === "content-visibility"
-              ? (userAgentContentVisibility ?? "visible")
-              : name === "list-style-type" && marker
-                ? marker
-                : declarationInterface().unsetValue(name, userAgentWrites),
+            : name === "color"
+              ? initialColor
+              : // The table lists every margin a rule changes, physical and flow-relative alike.
+                /^margin-(?:top|right|bottom|left|(?:block|inline)-(?:start|end))$/.test(name)
+                ? "0px"
+                : declarationInterface().unsetValue(name, values.keys())),
       () => {
         const style = declaration();
-        if (isHTML && uaIsolates.has(tag)) style._setProperty("unicode-bidi", "isolate", "");
-        if (isHTML && uaBlockMargins.has(tag)) {
-          for (const side of ["top", "bottom", "block-start", "block-end"])
-            style._setProperty("margin-" + side, initialFontSize + "px", "");
-        }
-        if (isHTML && tag === "mark")
-          style._setProperty("background-color", "rgb(255, 255, 0)", "");
-        if (button || field)
-          style._setProperty(
-            "background-color",
-            systemColor(button ? "ButtonFace" : "Field", "normal") ?? "",
-            "",
-          );
-        const border = button && systemColor("ButtonBorder", "normal");
-        if (border)
-          for (const side of borderSides) style._setProperty(`border-${side}-color`, border, "");
-        if (userAgentDisplay !== undefined) style._setProperty("display", userAgentDisplay, "");
-        if (userAgentContentVisibility !== undefined)
-          style._setProperty("content-visibility", userAgentContentVisibility, "");
-        if (border) for (const name of logicalBorderColors) style._setProperty(name, border, "");
-        style._setProperty("color", foreground ?? initialColor, "");
-        if (marker) style._setProperty("list-style-type", marker, "");
+        for (const [name, value] of values) style._setProperty(name, value, "");
+        if (!values.has("color")) style._setProperty("color", initialColor, "");
         style._global = declarationGlobals;
         style._computed = true;
         style._readonly = true;
@@ -8661,7 +8618,7 @@ export function createStyles(input: {
       input.styleRevision(root) === revision &&
       linkedSheetRevision === linked;
     if (!available.length && !scriptRegistrations && stableCollection && !input.isXML) {
-      const snapshot = userAgentSnapshot(node, revision);
+      const snapshot = userAgentSnapshotView(node, revision);
       if (snapshot) return snapshot;
     }
     let proof: FrameRevision | undefined;
@@ -8852,8 +8809,6 @@ export function createStyles(input: {
     color: string;
     colorScheme: string;
     target: boolean;
-    userAgentDisplay: string | undefined;
-    userAgentContentVisibility: string | undefined;
   };
 
   // A child usually needs only inherited values. Keep a complete read available
@@ -8885,8 +8840,6 @@ export function createStyles(input: {
       color,
       colorScheme,
       target,
-      userAgentDisplay,
-      userAgentContentVisibility,
     } = values;
     const { resolveValue, expandPending } = resolver;
     const { custom, specifiedFontSize } = values;
@@ -8922,26 +8875,18 @@ export function createStyles(input: {
         result._setProperty(name, winner, "");
         continue;
       }
-      if (name === "color") continue;
-      const { value: specified, base, shorthand, context } = winner;
-      const isCustomProperty = name.startsWith("--");
-      if (context === -1 || context === Infinity) {
-        // User-agent lengths in em (block margins) compute against the element's font size.
-        const em = /^(\d*\.?\d+)em$/.exec(specified);
-        result._setProperty(
-          name,
-          !isCustomProperty &&
-            name.endsWith("-color") &&
-            !(name === "outline-color" && specified === "auto") &&
-            !(usedColorProperties.has(name) && /currentcolor/i.test(specified))
-            ? resolveColor(specified, { currentColor: color, colorScheme })
-            : em
-              ? `${Number((Number(em[1]) * fontSize).toPrecision(12))}px`
-              : specified,
-          "",
-        );
+      if (winner.literal !== undefined) {
+        result._setProperty(name, winner.literal, "");
         continue;
       }
+      if (winner.em !== undefined) {
+        // jsdom serializes computed lengths with six significant digits.
+        result._setProperty(name, `${Number((winner.em * fontSize).toPrecision(6))}px`, "");
+        continue;
+      }
+      if (name === "color") continue;
+      const { value: specified, base, shorthand } = winner;
+      const isCustomProperty = name.startsWith("--");
       if (name === "font-size" && computedFontSize !== undefined) {
         result._setProperty(name, `${Number(fontSize.toPrecision(6))}px`, "");
         continue;
@@ -9009,12 +8954,13 @@ export function createStyles(input: {
           continue;
         }
       }
-      const initialValue =
-        computedInitialValues.get(name) ??
-        (!isCustomProperty && /^(?:initial|inherit|unset)$/i.test(value)
-          ? longhandDefinition(name)?.initial
-          : undefined);
-      if (initialValue !== undefined) {
+      // Only whether the longhand has an initial value matters; every user-agent longhand has one.
+      const knownLonghand =
+        computedInitialValues.has(name) ||
+        (!isCustomProperty &&
+          /^(?:initial|inherit|unset)$/i.test(value) &&
+          (isUserAgentLonghand(name) || longhandDefinition(name)?.initial !== undefined));
+      if (knownLonghand) {
         const keyword = value.toLowerCase();
         if (keyword === "initial") continue;
         if (keyword === "inherit" || keyword === "unset") {
@@ -9029,17 +8975,11 @@ export function createStyles(input: {
         }
       }
       if (value === "revert") {
-        const userAgentValue =
-          name === "display"
-            ? userAgentDisplay
-            : name === "content-visibility"
-              ? userAgentContentVisibility
-              : undefined;
         const inheritedValue =
           inherited.has(name) || isCustomProperty
             ? (projected?.values.get(name) ?? prior?.getPropertyValue(name))
             : undefined;
-        const fallback = userAgentValue || inheritedValue || (name === "font-size" ? "16px" : "");
+        const fallback = inheritedValue || (name === "font-size" ? "16px" : "");
         if (fallback) setComputedProperty(result, name, fallback);
         continue;
       }
@@ -9154,8 +9094,9 @@ export function createStyles(input: {
       const percentage = lineHeight.endsWith("%");
       const multiplier = Number(percentage ? lineHeight.slice(0, -1) : lineHeight);
       if (Number.isFinite(multiplier)) {
+        // jsdom serializes computed numbers with six significant digits.
         const pixels =
-          Number(((fontSize * multiplier) / (percentage ? 100 : 1)).toPrecision(12)) + "px";
+          Number(((fontSize * multiplier) / (percentage ? 100 : 1)).toPrecision(6)) + "px";
         if (percentage) result._setProperty("line-height", pixels, "");
         else unitlessLineHeights.set(result, pixels);
       }
@@ -9397,12 +9338,8 @@ export function createStyles(input: {
               : (computedInitialValues.get(name) ?? longhandDefinition(name)?.initial ?? "");
           if (typeof winner !== "string") {
             if (winner.shorthand || variableSyntax.test(winner.value)) return;
-            if (
-              winner.context === -1 ||
-              winner.context === Infinity ||
-              literalComputedValues.get(name)?.has(winner.value)
-            )
-              return winner.value;
+            if (winner.literal !== undefined) return winner.literal;
+            if (literalComputedValues.get(name)?.has(winner.value)) return winner.value;
           }
           const style = resolveDeclaration(
             winners,
@@ -9684,38 +9621,17 @@ export function createStyles(input: {
       let siblingAdopted = false;
       const inputs: CascadeInput[] = [];
       let themeEntries: readonly CascadeEntry[] | undefined;
-      const {
-        isHTML,
-        tag,
-        button,
-        field,
-        hiddenInput,
-        userAgentColor,
-        userAgentDisplay,
-        userAgentContentVisibility,
-        needsDirection,
-        userAgentListStyle,
-      } = activePseudo
-        ? {
-            isHTML: false,
-            tag: "",
-            button: false,
-            field: false,
-            hiddenInput: false,
-            userAgentColor: undefined,
-            userAgentDisplay: /^(?:inline-)?(?:flex|grid)$/.test(
-              prior?.getPropertyValue("display") ?? "",
-            )
-              ? "block"
-              : undefined,
-            userAgentContentVisibility: undefined,
-            needsDirection: false,
-            userAgentListStyle: undefined,
-          }
-        : userAgentStyle(element);
-      const userAgentFocus =
-        !activePseudo && input.statePseudos["focus-visible"]?.(element) === true;
-      const userAgentDirection = needsDirection ? input.directionality(element) : undefined;
+      const userAgent = activePseudo
+        ? matchUserAgentRules(element, input, activePseudo)
+        : sharedUserAgentMatches(element, root);
+      // A pseudo-element of a flex or grid container is blockified.
+      const pseudoDisplay =
+        activePseudo && /^(?:inline-)?(?:flex|grid)$/.test(prior?.getPropertyValue("display") ?? "")
+          ? "block"
+          : undefined;
+      const userAgentFocus = !activePseudo && userAgent.focus;
+      for (const { rule, specificity } of userAgent.rules)
+        inputs.push(userAgentInput(rule, specificity));
       function sameEnvironment(cached: ComputedFrame): boolean {
         if (
           (cached.substitution && !cached.staticSubstitution) ||
@@ -9743,26 +9659,21 @@ export function createStyles(input: {
             ? sameFamily(previous.parent?.deref(), parentFrame)
             : previous.parent === undefined) &&
           previous.documentChild === documentChild &&
-          previous.userAgentColor === userAgentColor &&
-          previous.userAgentDisplay === userAgentDisplay &&
-          previous.userAgentContentVisibility === userAgentContentVisibility &&
-          !!previous.userAgentFocus === userAgentFocus &&
-          previous.userAgentDirection === userAgentDirection &&
-          previous.userAgentHiddenInput === hiddenInput
+          !!previous.userAgentFocus === userAgentFocus
         );
       }
       let sameContext = !!previous && sameContextAs(previous);
       // An element without its own frame may adopt the frame of a sibling with the same shape
-      // (every userAgentStyle input) under the same parent frame when its freshly matched
-      // inputs are equal. Adoption never certifies: the frame's proof belongs to its owner.
+      // under the same parent frame when its freshly matched inputs, user-agent rules included,
+      // are equal. Adoption never certifies: the frame's proof belongs to its owner.
       const shape =
         previous || activePseudo || !parentFrame
           ? undefined
-          : `${element.namespaceURI ?? ""} ${element.tagName} ${role} ${button} ${field}`;
+          : `${element.namespaceURI ?? ""} ${element.tagName} ${role}`;
       // Automatic direction and shadow styling retain the complete path. Inline declarations
       // can certify: every change to them rewrites the style attribute, which advances the
       // style revision, and their URL bases are fixed when declared.
-      if (reusableEligible && (userAgentDirection !== undefined || input.shadowRoot(element)))
+      if (reusableEligible && (userAgent.direction || input.shadowRoot(element)))
         reusableEligible = false;
       let borderColorBlock = 0;
       let collectLosers = false,
@@ -10257,6 +10168,8 @@ export function createStyles(input: {
             order,
             shorthand,
             base: propertyBase,
+            literal,
+            em,
           } of source.entries) {
             position++;
             // Normal declarations prefer the outer scope. Important declarations prefer the inner scope.
@@ -10264,17 +10177,22 @@ export function createStyles(input: {
               source.outerDepth && source.outerDepth > 0
                 ? source.outerDepth / (2 * (source.outerDepth + 1))
                 : 0;
-            const context = important
-              ? hostContext
-                ? source.outerDepth === -1
-                  ? 2.75
-                  : 3
-                : 2 - offset
-              : hostContext
-                ? source.outerDepth === -1
-                  ? 0.25
-                  : 0
-                : 1 + offset;
+            // User-agent declarations: normal below every author origin, important above.
+            const context = source.userAgent
+              ? important
+                ? Infinity
+                : -1
+              : important
+                ? hostContext
+                  ? source.outerDepth === -1
+                    ? 2.75
+                    : 3
+                  : 2 - offset
+                : hostContext
+                  ? source.outerDepth === -1
+                    ? 0.25
+                    : 0
+                  : 1 + offset;
             if (value.length === 11 && value.toLowerCase() === "revert-rule") continue;
             if (
               (value.length === 6 || value.length === 12) &&
@@ -10282,7 +10200,7 @@ export function createStyles(input: {
             )
               hasRollback = true;
 
-            if (!environmentSubstitution) {
+            if (!environmentSubstitution && literal === undefined && em === undefined) {
               const evaluated =
                 contextualLonghand.test(name) ||
                 (value.includes("(") && usesTypedValueGrammar(name, value));
@@ -10312,6 +10230,8 @@ export function createStyles(input: {
               value,
               base: propertyBase ?? base,
             };
+            if (literal !== undefined) winner.literal = literal;
+            if (em !== undefined) winner.em = em;
             const layer = important ? importantLayer : layerIndex;
             if (layer !== undefined) winner.layer = layer;
             if (unmodifiedLayer !== undefined) winner.layerIndex = unmodifiedLayer;
@@ -10376,51 +10296,7 @@ export function createStyles(input: {
         };
         if (activePseudo === "::before" || activePseudo === "::after")
           winners.set("content", { context: -1, weight: 0, value: "none" });
-        if (userAgentFocus) {
-          winners.set("outline-style", { context: -1, weight: 0, value: "auto" });
-          winners.set("outline-color", { context: -1, weight: 0, value: "auto" });
-        }
-        if (isHTML && uaIsolates.has(tag))
-          winners.set("unicode-bidi", { context: -1, weight: 0, value: "isolate" });
-        if (isHTML && uaBlockMargins.has(tag)) {
-          for (const side of ["block-start", "block-end"])
-            winners.set("margin-" + side, { context: -1, weight: 0, value: "1em" });
-        }
-        if (userAgentListStyle)
-          winners.set("list-style-type", { context: -1, weight: 0, value: userAgentListStyle });
-        if (userAgentColor) winners.set("color", { context: -1, weight: 0, value: userAgentColor });
-        if (isHTML && tag === "mark") {
-          winners.set("background-color", { context: -1, weight: 0, value: "rgb(255, 255, 0)" });
-          winners.set("color", { context: -1, weight: 0, value: "black" });
-        }
-        if (button || field) {
-          winners.set("background-color", {
-            context: -1,
-            weight: 0,
-            value: button ? "ButtonFace" : "Field",
-          });
-          if (button)
-            for (const side of ["top", "right", "bottom", "left"])
-              winners.set(`border-${side}-color`, {
-                context: -1,
-                weight: 0,
-                value: "ButtonBorder",
-              });
-        }
-        if (userAgentDirection !== undefined)
-          winners.set("direction", { context: -1, weight: 0, value: userAgentDirection });
-        if (userAgentDisplay !== undefined)
-          winners.set("display", {
-            context: hiddenInput ? Infinity : -1,
-            weight: 0,
-            value: userAgentDisplay,
-          });
-        if (userAgentContentVisibility !== undefined)
-          winners.set("content-visibility", {
-            context: -1,
-            weight: 0,
-            value: userAgentContentVisibility,
-          });
+        if (pseudoDisplay) winners.set("display", { context: -1, weight: 0, value: pseudoDisplay });
         const block = themeEntries && themeBlocks.get(themeEntries);
         // Only a single contribution may own each projected name. Its first name
         // marks the original insertion position while ordinary winners are resolved.
@@ -10707,7 +10583,8 @@ export function createStyles(input: {
             !!input.isXML,
             baseURL,
             registrations,
-            inputs,
+            // css-substitution supplies the user-agent origin itself.
+            inputs.filter((source) => !source.userAgent),
             hasVariableShorthand
               ? new Map(
                   [...winners].flatMap(([name, winner]) =>
@@ -10755,10 +10632,7 @@ export function createStyles(input: {
               ),
           );
         }
-        const colorKeyword = resolvedColor?.toLowerCase();
-        if (userAgentColor && (colorKeyword === "revert" || colorKeyword === "revert-layer"))
-          color = resolveColor(userAgentColor, { currentColor: color, colorScheme });
-        else if (substitution && specifiedColor && usesTypedValueGrammar("color", specifiedColor))
+        if (substitution && specifiedColor && usesTypedValueGrammar("color", specifiedColor))
           color = substitution.read("color");
         else
           color = computedTextColor(
@@ -10787,7 +10661,7 @@ export function createStyles(input: {
           if (value === "inherit") return prior?.getPropertyValue(name) || fallback;
           return value && !/^(?:initial|unset|revert(?:-layer)?)$/.test(value) ? value : fallback;
         };
-        const display = layoutValue("display", userAgentDisplay ?? "inline");
+        const display = layoutValue("display", "inline");
         const rootBox = documentChild && !activePseudo;
         let transformedDisplay: string | undefined;
         if (display === "contents") {
@@ -10819,8 +10693,6 @@ export function createStyles(input: {
           color,
           colorScheme,
           target: role === "target",
-          userAgentDisplay,
-          userAgentContentVisibility,
         };
         // An independent projection captures its parent values, so chains retain no parent.
         const independent =
@@ -10951,15 +10823,10 @@ export function createStyles(input: {
           ...(siblingColor ? { siblingColor } : {}),
           ...(registrations ? { registered: true } : {}),
           inputs: retainInputs ? inputs : undefined,
-          userAgentDirection,
           ...(userAgentFocus ? { userAgentFocus: true as const } : {}),
-          userAgentHiddenInput: hiddenInput,
           winners: computedWinners,
           parent: parentFrame && new WeakRef(parentFrame),
           documentChild,
-          userAgentColor,
-          userAgentDisplay,
-          userAgentContentVisibility,
           fontSize,
           rootFontSize,
           color,
