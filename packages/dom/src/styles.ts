@@ -829,6 +829,26 @@ const computedInitialValues = new Map([
   ...[...boxLonghands].map((name): [string, string] => [name, "0px"]),
 ]);
 
+/**
+ * The computed value of a longhand that no declaration stores, or undefined when it reads
+ * the foreground color or, for a border width, the border style.
+ */
+function unsetComputedValue(property: string): string | undefined {
+  const initial =
+    computedInitialValues.get(property) ?? longhandDefinition(property)?.initial ?? "";
+  if (
+    (initial === "currentcolor" && property !== "box-shadow-color") ||
+    (initial === "auto" && property === "caret-color")
+  )
+    return undefined;
+  if (property === "animation-duration" && initial === "auto") return "0s";
+  if (property.endsWith("-width") && initial === "medium")
+    return property.startsWith("border-") ? undefined : "3px";
+  if (property.endsWith("-color") && (initial === "white" || initial === "black"))
+    return initial === "white" ? "rgb(255, 255, 255)" : "rgb(0, 0, 0)";
+  return initial;
+}
+
 function splitOutline(value: string): ReadonlyMap<string, string> | undefined {
   const keyword = value.toLowerCase();
   if (/^(?:initial|inherit|unset|revert(?:-layer)?)$/.test(keyword))
@@ -1340,6 +1360,53 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
 
   function canonicalProperty(name: string): string {
     return propertyDefinitions.get(name)?.legacyAliasOf ?? name;
+  }
+  // Every longhand a stored shorthand or alias can write while a declaration materializes.
+  const writtenLonghands = new Map<string, ReadonlySet<string>>();
+  function writes(source: string): ReadonlySet<string> {
+    const known = writtenLonghands.get(source);
+    if (known) return known;
+    const found = new Set([canonicalProperty(source)]);
+    const pending = [source];
+    // Both tables are finite and acyclic.
+    while (pending.length) {
+      const next = pending.pop() ?? "";
+      for (const child of [
+        ...shorthandLonghands(next, propertyDefinitions),
+        ...(grammarLonghands(next) ?? []),
+      ]) {
+        if (found.has(child)) continue;
+        found.add(child);
+        pending.push(child);
+      }
+    }
+    writtenLonghands.set(source, found);
+    return found;
+  }
+  /**
+   * The computed value of `name` when none of the `declared` winners can write it and it reads
+   * no other property; undefined sends the read to the materialized declaration. Margins pair
+   * physical and flow-relative sides, and border longhands read each other or the foreground.
+   */
+  function unsetValue(name: string, declared: Iterable<string>): string | undefined {
+    if (
+      inherited.has(name) ||
+      name === "color" ||
+      name.startsWith("margin-") ||
+      !propertyDefinitions.has(name) ||
+      plainNameKind(name) & (plainShorthand | plainGeneral)
+    )
+      return undefined;
+    for (const source of declared) {
+      if (source === name || source === "all") return undefined;
+      if (
+        !source.startsWith("--") &&
+        plainNameKind(source) & (plainShorthand | plainGeneral) &&
+        writes(source).has(name)
+      )
+        return undefined;
+    }
+    return unsetComputedValue(name);
   }
   // jsdom shorthands whose cssstyle metadata lists no longhands.
   const metadataLonghandless = new Set(
@@ -2338,24 +2405,14 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
           : currentColor;
       }
       if (value) return value;
-      const initial =
-        computedInitialValues.get(property) ?? longhandDefinition(property)?.initial ?? "";
-      if (
-        (initial === "currentcolor" && property !== "box-shadow-color") ||
-        (initial === "auto" && property === "caret-color")
-      )
-        return completedForegrounds.get(this) ?? super.getPropertyValue("color");
-      if (property === "animation-duration" && initial === "auto") return "0s";
-      if (property.endsWith("-width") && initial === "medium") {
-        if (property.startsWith("border-")) {
-          const style = super.getPropertyValue(property.slice(0, -5) + "style");
-          if (!style || style === "none" || style === "hidden") return "0px";
-        }
-        return "3px";
+      const unset = unsetComputedValue(property);
+      if (unset !== undefined) return unset;
+      // unsetComputedValue declines only border widths and foreground-colored longhands.
+      if (property.endsWith("-width")) {
+        const style = super.getPropertyValue(property.slice(0, -5) + "style");
+        return !style || style === "none" || style === "hidden" ? "0px" : "3px";
       }
-      if (property.endsWith("-color") && (initial === "white" || initial === "black"))
-        return initial === "white" ? "rgb(255, 255, 255)" : "rgb(0, 0, 0)";
-      return initial;
+      return completedForegrounds.get(this) ?? super.getPropertyValue("color");
     }
     #setOutlineLonghand(name: string, value: string, priority: string): void {
       const normalized = priority.toLowerCase();
@@ -2896,7 +2953,7 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
       computedContexts.get(source) ?? createComputedPublisher(source, inherited, foreground);
     return publish();
   }
-  return { CSSStyleDeclaration, CSSStyleProperties, computedContext, computedView };
+  return { CSSStyleDeclaration, CSSStyleProperties, computedContext, computedView, unsetValue };
 }
 
 function sheetIndex(key: PropertyKey): number | undefined {
@@ -5932,6 +5989,8 @@ const blockElements = new Set(
   ),
 );
 const uaBlockMargins = new Set("blockquote figure listing p plaintext pre xmp".split(" "));
+// Longhands a user-agent snapshot may store beyond margins, borders, color and display.
+const userAgentWrites = ["unicode-bidi", "background-color"];
 const uaIsolates = new Set(
   "address blockquote center div figure figcaption footer form header hr legend listing main p plaintext pre summary xmp article aside h1 h2 h3 h4 h5 h6 hgroup nav search section table caption colgroup col thead tbody tfoot tr td th dir dd dl dt menu ol ul li bdi output".split(
     " ",
@@ -8225,7 +8284,7 @@ export function createStyles(input: {
             ? "visible"
             : name === "content-visibility"
               ? (userAgentContentVisibility ?? "visible")
-              : undefined,
+              : declarationInterface().unsetValue(name, userAgentWrites),
       () => {
         const style = declaration();
         if (isHTML && uaIsolates.has(tag)) style._setProperty("unicode-bidi", "isolate", "");
@@ -9173,7 +9232,9 @@ export function createStyles(input: {
           )
             return "visible";
           const custom = name.startsWith("--");
-          if ((!custom && !independentProperties.has(name)) || winners.has("all")) return;
+          if (winners.has("all")) return;
+          if (!custom && !independentProperties.has(name))
+            return declarationInterface().unsetValue(name, winners.keys());
           const known = reads?.get(name);
           if (known !== undefined) return known;
           const winner = winners.get(name);
