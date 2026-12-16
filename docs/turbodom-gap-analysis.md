@@ -96,6 +96,7 @@ Found in the December 2026 review and closed on branch `plan/jsdom-parity-and-sc
 | `querySelectorAll('li:nth-child(odd)')` after an edit          | 45 ms   | 0.28 ms | 0.25 ms      | `selector-position-contracts`         |
 | Text edit, then one computed-style read                        | 1.8 µs  | 0.23 µs | 2.2 µs       | `scoped-style-invalidation-contracts` |
 | Append a `<style>`, read, remove (whole loop)                  | 37 ms   | 17 ms   | 20 ms        | `computed-read-path-contracts`        |
+| Id change, then `getElementById` (512 operations)              | 24.6 ms | 0.23 ms | 0.59 ms      | `derived-lookup-contracts`            |
 | Read one style property of every element under an author sheet | 65 ms   | 37 ms   | 20.5 ms      | open                                  |
 | First style read in a fresh Window with an author sheet        | 112 µs  | 112 µs  | 50 µs        | open                                  |
 
@@ -107,6 +108,8 @@ The last two rows are still behind jsdom. Reading every element once is spread a
 - A cheaper computed-style frame, or a larger frame budget than 128: closes the read-every-element row above.
 - User-agent rule matching for fresh elements: 200 style-reading Windows measured about 12% more instructions after jsdom's default stylesheet became the user-agent origin.
 - `form.elements`, `table.rows`, `select.options`, `datalist.options` and `map.areas` still rebuild on `class`, `id` and `name` writes; they are keyed on `revision`, not on the change counters.
+- A class write followed by `getElementsByClassName` or `querySelector('.x')` is linear per operation, as in jsdom; incremental class buckets would close it.
+- `querySelector('#id')` after an id write is still linear in quirks mode and on non-document roots.
 - `of S` positional selectors and stepped positional selectors inside `:has` are still linear per call.
 - Per-file start cost: profile a fresh Vitest worker. Undici is loaded by Vitest itself before RunDOM (measured on issue #5), so the remaining cost is most likely module loading, about 560M instructions per worker; not yet measured.
 - Inline write pipeline: one validation per write, incremental `style` attribute reflection.

@@ -3,6 +3,7 @@
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";
+import { expectLinear } from "./scaling.js";
 
 const require = createRequire(import.meta.url);
 const reference: { JSDOM: typeof JSDOM } = require("jsdom");
@@ -478,4 +479,393 @@ describe("HTMLFormElement.elements named lookups", () => {
       window.close();
     }
   });
+});
+
+/** Labels elements by first sight, and lists by their members, so equal histories label equally. */
+function labeller(): (value: unknown) => unknown {
+  const serials = new WeakMap<object, string>();
+  let next = 0;
+  const label = (value: unknown): unknown => {
+    if (value === null || value === undefined || typeof value !== "object") return value ?? null;
+    if (!("localName" in value) && "length" in value)
+      return Array.from(value as ArrayLike<unknown>, label);
+    let serial = serials.get(value);
+    if (serial === undefined) {
+      serial = `${String(Reflect.get(value, "localName"))}${next++}`;
+      serials.set(value, serial);
+    }
+    return serial;
+  };
+  return label;
+}
+
+// No fixture element starts with id q.
+const idPool = ["a", "b", "c", "x", "y", "q"];
+
+/**
+ * Every id-keyed answer under `root`: `getElementById`, `#id`, named access on `window` for the
+ * main document, label controls, and form and list associations.
+ */
+function idView(label: (value: unknown) => unknown): (window: Window, root: ParentNode) => unknown {
+  return (window, root) => {
+    const isMain = root === window.document;
+    const reads = idPool.map((id) => [
+      "getElementById" in root ? label(root.getElementById(id)) : null,
+      label(root.querySelector(`#${id}`)),
+      isMain ? label(Reflect.get(window, id)) : null,
+    ]);
+    const controls = Array.from(root.querySelectorAll("label, input"), (node) => {
+      if (node instanceof window.HTMLLabelElement) return label(node.control);
+      if (node instanceof window.HTMLInputElement) return [label(node.form), label(node.list)];
+      return null;
+    });
+    const empty = "getElementById" in root ? label(root.getElementById("")) : null;
+    return { reads, controls, empty };
+  };
+}
+
+// Padding puts the ids past the first 64 nodes, so RunDOM builds its document id index.
+const idMarkup =
+  `${"<p></p>".repeat(80)}<div id=x><span id=a>1</span><span id=a>2</span></div>` +
+  `<form id=b></form><label id=l for=a>L</label><input id=i form=b list=c>` +
+  `<datalist id=c></datalist><map name=m id=y></map><img usemap=#y>`;
+// A doctype selects no-quirks mode, where RunDOM may answer `#id` from its id index.
+const idModes = { "no-quirks": `<!doctype html>${idMarkup}`, quirks: idMarkup };
+
+/** An element created in `document` with `id`. */
+function withId(document: Document, tag: string, id: string): Element {
+  const element = document.createElement(tag);
+  element.id = id;
+  return element;
+}
+
+describe("Document.getElementById and other id lookups after id changes", () => {
+  for (const [mode, markup] of Object.entries(idModes)) {
+    it(`should resolve duplicates to the first in tree order through removal, moves and renames like jsdom (${mode})`, () => {
+      expectSameAsJsdom(markup, ({ window, document, byId, record }) => {
+        // Given: two elements with id a, a form, a list and a label naming a.
+        const view = idView(labeller());
+        record(view);
+        const first = byId("a");
+        const second = first.nextElementSibling;
+        if (!second) throw new Error("Expected the second a");
+        const label = byId("l");
+        // Two writes with no lookup between: the second must not claim a key awaiting repair.
+        first.id = "q";
+        label.id = "a";
+        record(view);
+        label.id = "l";
+        first.id = "a";
+        record(view);
+        // When: the first holder is removed, put back, moved after, renamed, emptied and dropped.
+        // Then: every lookup names the first remaining holder in tree order, as jsdom does.
+        first.remove();
+        record(view);
+        second.before(first);
+        record(view);
+        bodyOf(document).append(first);
+        record(view);
+        second.id = "c";
+        record(view);
+        first.id = "";
+        record(view);
+        first.removeAttribute("id");
+        record(view);
+        second.toggleAttribute("id");
+        record(view);
+        const detached = withId(document, "input", "a");
+        detached.id = "y";
+        const child = detached.appendChild(withId(document, "i", "a"));
+        child.id = "q";
+        record(view);
+        bodyOf(document).prepend(detached);
+        record(view);
+        detached.setAttributeNS(null, "id", "c");
+        byId("x").setAttributeNS("urn:x", "p:id", "b");
+        record(view);
+        const attr = document.createAttribute("id");
+        attr.value = "x";
+        second.setAttributeNode(attr);
+        record(view);
+        attr.value = "b";
+        record(view);
+        byId("i").setAttribute("list", "a");
+        byId("l").setAttribute("for", "c");
+        record(view);
+      });
+    });
+  }
+
+  it("should follow elements moved between documents and Windows like jsdom", () => {
+    expectSameAsJsdom(idModes["no-quirks"], ({ Constructor, document, byId, record }) => {
+      // Given: the id fixture, another document and another Window built from the same markup.
+      const view = idView(labeller());
+      record(view);
+      const other = document.implementation.createHTMLDocument("other");
+      // When: holders move out, change id there, come back, and arrive from the other Window.
+      // Then: both documents answer like jsdom after each step.
+      bodyOf(other).append(other.adoptNode(byId("a")), other.importNode(byId("b"), true));
+      record(view);
+      record(view, other);
+      const moved = other.getElementById("a");
+      if (!moved) throw new Error("Expected the adopted element");
+      moved.id = "q";
+      record(view);
+      moved.id = "b";
+      record(view, other);
+      bodyOf(document).prepend(moved);
+      record(view);
+      record(view, other);
+      const foreign = new Constructor(idModes["no-quirks"]).window;
+      try {
+        const label = foreign.document.getElementById("c");
+        if (!label) throw new Error("Expected the foreign datalist");
+        byId("x").before(label);
+        record(view);
+        label.id = "a";
+        record(view);
+        foreign.document.body?.prepend(label);
+        record(view);
+        record(view, foreign.document);
+      } finally {
+        foreign.close();
+      }
+      bodyOf(document).append(byId("x").cloneNode(true));
+      record(view);
+    });
+  });
+
+  it("should keep shadow trees, fragments and templates apart from the document like jsdom", () => {
+    expectSameAsJsdom(idModes["no-quirks"], ({ window, document, byId, record }) => {
+      // Given: a shadow root, a fragment and a template, each holding ids the document also has.
+      const view = idView(labeller());
+      const host = document.createElement("section");
+      bodyOf(document).prepend(host);
+      const shadow = host.attachShadow({ mode: "open" });
+      shadow.innerHTML = `<span id=a></span><label for=x></label><input id=x list=b><b id=b></b>`;
+      record(view);
+      record(view, shadow);
+      // When: ids change inside the shadow tree and elements cross its boundary and the fragment's.
+      // Then: each root answers only from its own tree, like jsdom.
+      const inner = shadow.getElementById("a");
+      if (!inner) throw new Error("Expected the shadow span");
+      inner.id = "q";
+      record(view);
+      inner.id = "y";
+      record(view, shadow);
+      shadow.prepend(byId("a"));
+      record(view);
+      record(view, shadow);
+      bodyOf(document).append(inner);
+      record(view);
+      const fragment = document.createDocumentFragment();
+      fragment.append(withId(document, "i", "c"), byId("x"));
+      record(view, fragment);
+      record(view);
+      const late = fragment.querySelector("#c");
+      if (late) late.id = "b";
+      record(view, fragment);
+      bodyOf(document).prepend(fragment);
+      record(view);
+      const template = document.createElement("template");
+      if (!(template instanceof window.HTMLTemplateElement)) throw new Error("Expected a template");
+      template.innerHTML = `<p id=a></p><p id=y></p>`;
+      bodyOf(document).prepend(template);
+      record(view);
+      record(view, template.content);
+    });
+  });
+});
+
+const idSnippets = [
+  `<span id=a></span><span id=b></span>`,
+  `<label for=c>L</label><input id=c form=b list=x>`,
+  `<datalist id=x></datalist><form id=b></form>`,
+  `<i id=y><i id=a></i></i>`,
+  "",
+];
+const idTags = ["span", "input", "label", "form", "datalist"];
+const idValues = [...idPool, "", "A"];
+
+/** Every element under `root`, in tree order. */
+const elementsIn = (root: ParentNode): Element[] =>
+  Array.from(root.querySelectorAll("*")).filter((node): node is Element => node !== undefined);
+
+/** One random id step: an id write by any route, a structure edit, or a move between trees. */
+function randomIdStep(
+  scene: Scene,
+  next: (limit: number) => number,
+  roots: readonly ParentNode[],
+  held: readonly Element[],
+): void {
+  const pick = <T>(items: readonly T[]): T => {
+    const item = items[next(items.length)];
+    if (item === undefined) throw new Error("Expected a non-empty choice");
+    return item;
+  };
+  const all = roots.flatMap(elementsIn);
+  const local = elementsIn(bodyOf(scene.document));
+  const target =
+    local.length && next(3) ? pick(local) : all.length && next(2) ? pick(all) : pick(held);
+  const document = target.ownerDocument ?? scene.document;
+  const id = pick(idValues);
+  switch (next(13)) {
+    case 0:
+    case 1:
+      target.setAttribute("id", id);
+      break;
+    case 2:
+      target.id = id;
+      break;
+    case 3:
+      target.removeAttribute("id");
+      break;
+    case 4:
+      target.toggleAttribute("id");
+      break;
+    case 5:
+      // An unprefixed namespaced id would meet RunDOM's older `id` setter difference: it writes the
+      // first attribute with qualified name id, where jsdom writes the null-namespace one.
+      if (next(2)) target.setAttributeNS(null, "id", id);
+      else target.setAttributeNS("urn:x", "p:id", id);
+      break;
+    case 6: {
+      const created = withId(document, pick(idTags), id);
+      if (next(2)) target.append(created);
+      else target.before(created);
+      break;
+    }
+    case 7:
+      target.remove();
+      break;
+    case 8: {
+      const parent = pick([...roots, ...all, ...held]);
+      if (!target.contains(parent)) parent.insertBefore(target, next(2) ? parent.firstChild : null);
+      break;
+    }
+    case 9:
+      target.innerHTML = pick(idSnippets);
+      break;
+    case 10:
+      target.replaceWith(withId(document, pick(idTags), id));
+      break;
+    case 11: {
+      const attr = target.getAttributeNode("id");
+      if (attr) attr.value = id;
+      break;
+    }
+    default:
+      // Refills a document that random removals have emptied, else duplicates a subtree.
+      if (local.length < 20)
+        bodyOf(scene.document).insertAdjacentHTML("beforeend", idSnippets.join(""));
+      else target.after(target.cloneNode(true));
+  }
+}
+
+describe("Document.getElementById under random id mutation", () => {
+  it("should match jsdom after every one of 3,000 random id mutations", () => {
+    // Given: a document, a shadow root, another document and another Window, plus detached elements.
+    // When: random id writes, structure edits and moves between those trees run.
+    // Then: after each step every id lookup in the document and the shadow root equals jsdom's.
+    const run = (Constructor: typeof JSDOM): unknown[] => {
+      const steps: unknown[] = [];
+      trace(Constructor, idModes["no-quirks"], (scene) => {
+        const next = random(0x1d5);
+        const view = idView(labeller());
+        // The host sits outside body, so no step disconnects it: RunDOM and jsdom already differ on
+        // the form owner of a control in a disconnected shadow tree.
+        const host = scene.document.createElement("section");
+        bodyOf(scene.document).after(host);
+        const shadow = host.attachShadow({ mode: "open" });
+        shadow.innerHTML = idSnippets.join("");
+        const other = scene.document.implementation.createHTMLDocument("other");
+        bodyOf(other).innerHTML = idSnippets.join("");
+        const foreign = new scene.Constructor(idModes["no-quirks"]).window;
+        try {
+          const roots = [bodyOf(scene.document), shadow, bodyOf(other), bodyOf(foreign.document)];
+          const held = ["span", "input", "i"].map((tag) => withId(scene.document, tag, "a"));
+          for (let step = 0; step < 3_000; step++) {
+            let error = "";
+            try {
+              randomIdStep(scene, next, roots, held);
+            } catch (cause) {
+              error = cause instanceof Error ? cause.name : String(cause);
+            }
+            steps.push([error, view(scene.window, scene.document), view(scene.window, shadow)]);
+          }
+        } finally {
+          foreign.close();
+        }
+      });
+      return steps;
+    };
+    const ours = run(JSDOM);
+    const theirs = run(reference.JSDOM);
+    const first = ours.findIndex(
+      (step, index) => JSON.stringify(step) !== JSON.stringify(theirs[index]),
+    );
+    expect(first === -1 ? null : [first, ours[first]]).toEqual(
+      first === -1 ? null : [first, theirs[first]],
+    );
+    expect(ours.length).toBe(theirs.length);
+  }, 120_000);
+});
+
+/** A seeded generator, so both implementations take the same random path. */
+function random(seed: number): (limit: number) => number {
+  // mulberry32: unlike a plain LCG, its low bits do not cycle with a short period.
+  let state = seed >>> 0;
+  return (limit) => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let mixed = Math.imul(state ^ (state >>> 15), state | 1);
+    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
+    return ((mixed ^ (mixed >>> 14)) >>> 0) % limit;
+  };
+}
+
+interface RowFixture {
+  readonly window: Window;
+  readonly rows: readonly Element[];
+}
+
+/** A no-quirks document of `size` list rows, each with its own id. */
+const rowsOf = (size: number): RowFixture => {
+  let markup = "<!doctype html><ul>";
+  for (let index = 0; index < size; index++) markup += `<li id=row${index}></li>`;
+  const { window } = new JSDOM(`${markup}</ul>`);
+  return { window, rows: elementsIn(window.document).filter((node) => node.localName === "li") };
+};
+
+// Fresh ids across calibration repeats, so every write is a change to an unused id.
+let renamed = 0;
+
+/** Gives one row a fresh id per row, then counts the rows `find` returns for that id. */
+function renameThenFind({ rows }: RowFixture, find: (id: string) => Element | null): number {
+  let found = 0;
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[(index * 4093) % rows.length];
+    if (!row) continue;
+    const id = `unique${renamed++}`;
+    row.id = id;
+    if (find(id) === row) found++;
+  }
+  return found;
+}
+
+describe("id change then lookup scaling", () => {
+  // Each case: given n rows with ids, when one row's id changes to an unused value before each of
+  // n lookups, then time grows linearly, which holds only while no lookup walks the document.
+  expectLinear(
+    "changes a row's id, then finds it with getElementById",
+    rowsOf,
+    (fixture) => renameThenFind(fixture, (id) => fixture.window.document.getElementById(id)),
+    ({ window }) => window.close(),
+  );
+
+  expectLinear(
+    "changes a row's id, then finds it with querySelector('#id')",
+    rowsOf,
+    (fixture) => renameThenFind(fixture, (id) => fixture.window.document.querySelector(`#${id}`)),
+    ({ window }) => window.close(),
+  );
 });

@@ -36,7 +36,9 @@ Wide lists, 4,096 items, warm-batch median in ms (512 operations per batch):
 | `style-inheritance`      | 13.7   | 11.0  | failed screen |
 | `style-read`             | 0.24   | 0.59  | 0.16          |
 
-Before this branch the plan recorded `children-index` at 276× jsdom, `live-collection-repeat` at 178×, `label-control` at 120×, `id-write-lookup` at 40× and sibling walks at 11 to 12× at this size. All are now at or ahead of jsdom except `id-write-lookup`, which is still about 42× behind and is being fixed separately.
+Before this branch the plan recorded `children-index` at 276× jsdom, `live-collection-repeat` at 178×, `label-control` at 120×, `id-write-lookup` at 40× and sibling walks at 11 to 12× at this size. All are now at or ahead of jsdom except `id-write-lookup`, which was still about 42× behind in this run.
+
+That case was fixed in the next commit and re-measured in cohort `.cache/performance-lab-yc4Aip` (five trials, shared host). `id-write-lookup` warm-batch median: 0.30 ms at 256 items and 0.23 ms at 4,096, against jsdom's 0.47 and 0.59 and TurboDOM's 1.13 and 19.6. With that, RunDOM's warm-batch median is at or ahead of jsdom's in 49 of 53 scenarios.
 
 ## Qualified material-gap batch — 2026-11-08
 

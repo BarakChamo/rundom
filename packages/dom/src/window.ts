@@ -3999,7 +3999,15 @@ function buildWindow(
     const state = owningRealm(root) === token && queryIndices?.get(root);
     const index = state && state.kind === "ready" ? state.index : undefined;
     const hints = index && queryCandidateHints(text);
-    const candidates = hints && index ? index.select(hints) : undefined;
+    // In no-quirks mode `#x` on the Window's document can only match its first holder of id x,
+    // which the id index keeps across the id writes that drop the query index.
+    const id =
+      root === source && source.mode !== html.DOCUMENT_MODE.QUIRKS
+        ? /^#([a-zA-Z_][\w-]*)$/.exec(text)?.[1]
+        : undefined;
+    const holder = id && documentElementWithID(id);
+    let candidates = hints && index ? index.select(hints) : undefined;
+    if (id) candidates = holder ? [holder] : [];
     const simple = !candidates && skipPackedText && simpleSubjectAttribute(text);
     const match = candidates
       ? candidates.find(matches)
@@ -6301,7 +6309,12 @@ function buildWindow(
     // A detached element cannot displace a document match. Insertion invalidates its key.
     if (!namespace && name === "id" && record.parentNode) {
       invalidateDocumentId(oldValue);
-      invalidateDocumentId(attr.value);
+      // An indexed id that is absent has no holder, or awaits repair on its next lookup either
+      // way, so the renamed element in the document's ordinary tree becomes its first holder.
+      const id = ownIdAttribute(record);
+      if (id && documentIdIndex && !documentIdIndex.has(id) && treeRoot(record) === source)
+        documentIdIndex.set(id, record);
+      else invalidateDocumentId(attr.value);
     }
     if (!namespace && name === "href" && htmlChildNamed(record, "base"))
       cachedDocumentBase = undefined;
@@ -15379,8 +15392,9 @@ function buildWindow(
     // A removed/renamed member must not stay strongly reachable while its key awaits repair.
     documentIdIndex.delete(id);
     (dirtyDocumentIds ??= new Set()).add(id);
-    // High-cardinality edit batches fall back to ordinary index admission, with bounded key retention.
-    if (dirtyDocumentIds.size > 128) {
+    // High-cardinality edit batches fall back to ordinary index admission. Pending keys stay
+    // within the index's own size, so a rebuild is paid at most once per that many edits.
+    if (dirtyDocumentIds.size > Math.max(128, documentIdIndex.size)) {
       resetDocumentIds();
     }
   }
