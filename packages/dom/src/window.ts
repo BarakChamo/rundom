@@ -1562,6 +1562,88 @@ function treeParent(node: Raw.Node, composed: boolean): Raw.ParentNode | null {
   );
 }
 
+/** The getElementsBy* collections one root has returned, keyed by query kind and argument. */
+interface CollectionMemo {
+  /** The root's node document when the entries were made; adoption voids them, as in jsdom. */
+  owner: Raw.Node;
+  /** The first entry, kept inline because most roots are queried with one argument. */
+  key: string | undefined;
+  collection: object | undefined;
+  /** Every further entry, allocated on a second distinct argument. */
+  more: Map<string, object> | undefined;
+}
+// Module-level so every Window's mutation primitives clear entries for adopted and foreign roots.
+// Weak keys: an entry lives only while its root does. Mirrors jsdom's per-node memoized queries.
+// A cleared memo stays in place empty, so a mutation and lookup cycle adds no weak entry.
+const collectionMemos = new WeakMap<Raw.Node, CollectionMemo>();
+// Memos that may be non-empty. Collected roots never decrement it; that only costs a walk.
+let memoizedRoots = 0;
+// shortcut: jsdom keeps every distinct argument until a mutation; past this many per root the
+// further entries are dropped together, so their next calls return new (still correct) collections.
+const maxMemoizedCollections = 1024;
+
+/**
+ * Drops the memoized collections of node and its inclusive ancestors, as jsdom's
+ * `_invalidateCaches` does after a child-list or attribute change. Shadow roots end the walk.
+ */
+function forgetCollections(node: Raw.Node | null): void {
+  // The walk ends once no memo can remain non-empty.
+  for (let current = node; current && memoizedRoots; current = treeParent(current, false))
+    forgetRootCollections(current);
+}
+
+/**
+ * Drops the memoized collections of one root, as jsdom does for a node changing document. Its
+ * descendants' entries are voided lazily by their owner check, so an adoption costs no walk.
+ */
+function forgetRootCollections(node: Raw.Node): void {
+  const memo = collectionMemos.get(node);
+  if (memo?.key !== undefined) emptyMemo(memo);
+}
+
+/** Empties a non-empty memo in place. */
+function emptyMemo(memo: CollectionMemo): void {
+  memo.key = memo.collection = memo.more = undefined;
+  memoizedRoots--;
+}
+
+/** The collection memo's root returned for key under owner, voiding entries made under another. */
+function memoizedCollectionFor(
+  memo: CollectionMemo,
+  owner: Raw.Node,
+  key: string,
+): object | undefined {
+  if (memo.key === undefined) return undefined;
+  if (memo.owner !== owner) {
+    emptyMemo(memo);
+    return undefined;
+  }
+  return memo.key === key ? memo.collection : memo.more?.get(key);
+}
+
+/** Remembers root's collection for key under owner, after a lookup for key found nothing. */
+function rememberCollection(
+  memo: CollectionMemo | undefined,
+  root: Raw.Node,
+  owner: Raw.Node,
+  key: string,
+  collection: object,
+): void {
+  if (!memo) {
+    memoizedRoots++;
+    collectionMemos.set(root, { owner, key, collection, more: undefined });
+  } else if (memo.key === undefined) {
+    memoizedRoots++;
+    memo.owner = owner;
+    memo.key = key;
+    memo.collection = collection;
+  } else {
+    const more = (memo.more ??= new Map());
+    if (more.size >= maxMemoizedCollections) more.clear();
+    more.set(key, collection);
+  }
+}
+
 function treeRoot(node: Raw.Node, composed = false): Raw.Node {
   let root = node;
   for (let owner = treeParent(root, composed); owner; owner = treeParent(root, composed)) {
@@ -4382,6 +4464,7 @@ function buildWindow(
       disconnect(child);
     }
     invalidateSubtreeSummaries(target, composedParent);
+    forgetCollections(target);
     removed.forEach(invalidateDocumentBaseIn);
     children.forEach(invalidateDocumentBaseIn);
     target.childNodes = children;
@@ -4543,6 +4626,7 @@ function buildWindow(
   function detachWithRecord(node: Raw.ChildNode, notify = true): void {
     const target = node.parentNode;
     if (!target) return;
+    forgetCollections(target);
     invalidateDocumentBaseIn(node);
     if (invalidateStyleSource(target)) {
       stylesheetDiscoveryRevision++;
@@ -4862,6 +4946,7 @@ function buildWindow(
     for (const member of added) {
       const previousOwner = ownerRecord(member);
       if (parserFormOwners) transferParserAssociationScope(previousOwner, ownerRecord(target));
+      if (memoizedRoots && previousOwner !== ownerRecord(target)) forgetRootCollections(member);
       const priorRealm = documentRealms.get(previousOwner) ?? token;
       if (priorRealm !== token) {
         realmTreeOperations.get(priorRealm)?.invalidateQueryIndices();
@@ -4900,6 +4985,7 @@ function buildWindow(
         : target.childNodes.length;
     const previous = target.childNodes[index - 1];
     invalidateSubtreeSummaries(target, composedParent);
+    forgetCollections(target);
     added.forEach(invalidateDocumentBaseIn);
     rangeIndex()?.inserted(target, index, added.length);
     if (before && "parentNode" in before) {
@@ -5653,19 +5739,39 @@ function buildWindow(
     return value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
   }
 
+  /**
+   * The collection root last returned for key, or a new one from create. Like jsdom, the key is the
+   * converted argument as given, and child-list or attribute changes in root's subtree clear it.
+   */
+  function memoizedCollection(
+    root: Raw.ParentNode,
+    key: string,
+    create: () => HTMLCollection,
+  ): HTMLCollection {
+    const owner = ownerRecord(root);
+    const memo = collectionMemos.get(root);
+    const known = memo && memoizedCollectionFor(memo, owner, key);
+    if (known instanceof HTMLCollection) return known;
+    const collection = create();
+    rememberCollection(memo, root, owner, key, collection);
+    return collection;
+  }
+
   function elementsByTag(root: Raw.ParentNode, name: string): HTMLCollection {
-    const lower = asciiLower(name);
-    // The collection's matching rule is chosen at creation, even if its live root is adopted.
-    const isHTMLDocument = !xmlDocumentFor(root);
-    return new HTMLCollection(
-      token,
-      descendantMembers(root, (node) => {
-        if (name === "*") return true;
-        return (
-          node.tagName === (isHTMLDocument && node.namespaceURI === html.NS.HTML ? lower : name)
-        );
-      }),
-    );
+    return memoizedCollection(root, `t${name}`, () => {
+      const lower = asciiLower(name);
+      // The collection's matching rule is chosen at creation, even if its live root is adopted.
+      const isHTMLDocument = !xmlDocumentFor(root);
+      return new HTMLCollection(
+        token,
+        descendantMembers(root, (node) => {
+          if (name === "*") return true;
+          return (
+            node.tagName === (isHTMLDocument && node.namespaceURI === html.NS.HTML ? lower : name)
+          );
+        }),
+      );
+    });
   }
 
   function elementsByNamespace(
@@ -5673,16 +5779,28 @@ function buildWindow(
     namespace: string | null,
     localName: string,
   ): HTMLCollection {
-    return new HTMLCollection(
-      token,
-      descendantMembers(root, (node) => {
-        if (namespace !== "*" && (node.namespaceURI || null) !== (namespace || null)) return false;
-        return localName === "*" || localName === elementLocalName(node);
-      }),
+    // The empty namespace is null; the length prefix keeps namespace and local name apart.
+    const space = namespace || "";
+    return memoizedCollection(
+      root,
+      `n${space.length}:${space}${localName}`,
+      () =>
+        new HTMLCollection(
+          token,
+          descendantMembers(root, (node) => {
+            if (namespace !== "*" && (node.namespaceURI || null) !== (namespace || null))
+              return false;
+            return localName === "*" || localName === elementLocalName(node);
+          }),
+        ),
     );
   }
 
   function elementsByClass(root: Raw.ParentNode, value: string): HTMLCollection {
+    return memoizedCollection(root, `c${value}`, () => classCollection(root, value));
+  }
+
+  function classCollection(root: Raw.ParentNode, value: string): HTMLCollection {
     const fold = () =>
       !xmlDocumentFor(root) && ownerRecord(root).mode === html.DOCUMENT_MODE.QUIRKS;
     const classTokens = (text: string) => text.split(/[\t\n\f\r ]+/).filter(Boolean);
@@ -6008,6 +6126,7 @@ function buildWindow(
         if (focused && !focusable(focused, window)) focusViewport();
       });
     }
+    forgetCollections(record);
     const { name, namespace } = attr;
     // These attributes affect the cascade through selector matching. An unattached
     // root is outside document-frame reuse, and equal values leave selectors unchanged.
@@ -7705,7 +7824,10 @@ function buildWindow(
     } finally {
       definition.construction.pop();
       constructingCustomElements.delete(record);
-      if (definition.formAssociated) advanceRevision();
+      if (definition.formAssociated) {
+        forgetCollections(record);
+        advanceRevision();
+      }
     }
     customStates.set(record, definition);
     if (definition.formOwnerChanged || definition.formDisabled) {
@@ -9011,7 +9133,10 @@ function buildWindow(
       definition.construction[definition.construction.length - 1] = null;
       Object.setPrototypeOf(handle, prototype);
       constructingCustomElements.set(element(handle), definition);
-      if (definition.formAssociated) advanceRevision();
+      if (definition.formAssociated) {
+        forgetCollections(element(handle));
+        advanceRevision();
+      }
       return handle as T;
     }
     const handle = createElementRecord(definition.localName, html.NS.HTML, null, definition.is);
@@ -17747,6 +17872,7 @@ function buildWindow(
         remove(record.node);
       }
       setOwner(record.node, owner);
+      if (previousOwner !== owner) forgetRootCollections(record.node);
       if (parserFormOwners) transferParserAssociationScope(previousOwner, owner);
       if (previousOwner !== owner) {
         adoptAssociatedSubtrees(record.node, previousOwner, owner);
@@ -21525,6 +21651,7 @@ function buildWindow(
       adoptAttributes(recipient, attrs) {
         // A recorded subtree certifies captured inline styles; parser-added attributes void it.
         invalidateSubtreeSummaries(recipient, composedParent);
+        forgetCollections(recipient);
         adapter.adoptAttributes(recipient, attrs);
       },
       setDocumentType(document, name, publicId, systemId) {
@@ -21546,6 +21673,7 @@ function buildWindow(
         parent = insertionParent(parent);
         if (!canInsert(parent, node)) return;
         invalidateSubtreeSummaries(parent, composedParent);
+        forgetCollections(parent);
         adapter.appendChild(parent, node);
         inserted(node);
       },
@@ -21557,6 +21685,7 @@ function buildWindow(
         }
         if (reference.parentNode !== parent || !canInsert(parent, node)) return;
         invalidateSubtreeSummaries(parent, composedParent);
+        forgetCollections(parent);
         adapter.insertBefore(parent, node, reference);
         inserted(node);
       },

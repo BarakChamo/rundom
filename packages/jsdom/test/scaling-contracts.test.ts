@@ -48,6 +48,14 @@ const listOf = (size: number): ListFixture => {
   return { window, list };
 };
 
+/** Builds a `<ul>` of `size` `<li class=x>` children in its own Window. */
+const classListOf = (size: number): ListFixture => {
+  const { window } = new JSDOM(`<ul>${"<li class=x></li>".repeat(size)}</ul>`);
+  const list = window.document.querySelector("ul");
+  if (!list) throw new Error("Expected the list fixture");
+  return { window, list };
+};
+
 const closeList = ({ window }: { readonly window: JSDOM["window"] }): void => window.close();
 
 interface TextFixture {
@@ -91,6 +99,30 @@ const withSpares = (size: number): SparesFixture => {
 
 describe("DOM operation scaling", () => {
   // Each case: given a list of n items, when the operation runs at two sizes, then time grows linearly.
+  expectLinear(
+    "counts getElementsByTagName matches once per item with no mutation between calls",
+    listOf,
+    ({ list }) => {
+      let total = 0;
+      for (let index = 0; index < list.childElementCount; index++)
+        total += list.getElementsByTagName("li").length;
+      return total;
+    },
+    closeList,
+  );
+
+  expectLinear(
+    "counts getElementsByClassName matches once per item with no mutation between calls",
+    classListOf,
+    ({ list }) => {
+      let total = 0;
+      for (let index = 0; index < list.childElementCount; index++)
+        total += list.getElementsByClassName("x").length;
+      return total;
+    },
+    closeList,
+  );
+
   expectLinear(
     "indexes every child through a held childNodes list",
     listOf,
