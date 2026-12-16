@@ -78,6 +78,8 @@ function matches(settings: Registration, change: Change, ancestor: boolean): boo
 }
 
 type RegisteredObserver = {
+  /** Process-wide construction rank; delivery runs in this order, across Windows, as jsdom does. */
+  id: number;
   transients: Map<Raw.Node, Set<Registration>>;
   enqueue: (change: Change, includeOldValue: boolean) => void;
   deliver: () => void;
@@ -89,6 +91,7 @@ const scheduled = new Set<RegisteredObserver>();
 const afterObservers = new Map<object, () => void>();
 let pending = false;
 let registrationCount = 0;
+let observerCount = 0;
 
 const registrationCleanup = new FinalizationRegistry<{
   targets: Set<WeakRef<Raw.Node>>;
@@ -212,6 +215,7 @@ export function createMutationObservers<Node, Nodes>(context: {
         throw new TypeError("Expected a mutation observer callback");
       const targets = new Set<WeakRef<Raw.Node>>();
       const state: State = {
+        id: observerCount++,
         targets,
         records: [],
         transients: new Map(),
@@ -317,6 +321,7 @@ export function retainRemovedSubtree(root: Raw.Node, previousParent: Raw.Node): 
 function deliver(): void {
   pending = false;
   const batch = Array.from(scheduled);
+  if (batch.length > 1) batch.sort((left, right) => left.id - right.id);
   const callbacks = [...afterObservers.values()];
   scheduled.clear();
   afterObservers.clear();
