@@ -31,7 +31,6 @@
   "dependencies": {
     "@asamuzakjp/css-color": "7.1.3",
     "@exodus/bytes": "1.16.0",
-    "@run-dom/html-parser": "workspace:*",
     "bidi-js": "1.1.0",
     "css-select": "7.0.0",
     "css-tree": "3.2.1",

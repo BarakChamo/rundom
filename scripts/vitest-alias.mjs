@@ -10,7 +10,7 @@ const project = mkdtempSync(join(tmpdir(), "rundom-vitest-"));
 const run = (command, args, cwd) => execFileSync(command, args, { cwd, stdio: "inherit" });
 console.log(`Packed alias fixture: ${project}`);
 run("bun", ["run", "build", "--filter=@run-dom/jsdom"], root);
-for (const name of ["html-parser", "dom", "jsdom"]) {
+for (const name of ["dom", "jsdom"]) {
   run(
     "bun",
     ["pm", "pack", "--filename", join(project, `${name}.tgz`), "--quiet"],
@@ -24,7 +24,6 @@ writeFileSync(
     type: "module",
     dependencies: {
       "@run-dom/dom": "file:./dom.tgz",
-      "@run-dom/html-parser": "file:./html-parser.tgz",
       jsdom: "file:./jsdom.tgz",
       vitest: "5.1.0",
       react: "19.3.1",
@@ -35,7 +34,6 @@ writeFileSync(
     },
     overrides: {
       "@run-dom/dom": "file:./dom.tgz",
-      "@run-dom/html-parser": "file:./html-parser.tgz",
     },
   }),
 );
@@ -51,11 +49,6 @@ copyFileSync(
   new URL("./fixtures/vitest-react-stress.test.mjs", import.meta.url),
   join(project, "react-stress.test.mjs"),
 );
-if (process.env.RUN_DOM_HTML_PARSER === "rust")
-  copyFileSync(
-    new URL("./fixtures/vitest-native.test.mjs", import.meta.url),
-    join(project, "native.test.mjs"),
-  );
 run("bun", ["install", "--ignore-scripts"], project);
 const isolation = join(project, "producer-isolation.mjs");
 copyFileSync(new URL("./fixtures/producer-isolation.mjs", import.meta.url), isolation);

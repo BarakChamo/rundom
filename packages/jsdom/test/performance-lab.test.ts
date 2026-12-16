@@ -38,7 +38,7 @@ it("defaults every per-document construction scenario to eight operations per ba
 });
 
 it("rejects unbounded dimensions and unknown runtime selection", () => {
-  // Given/When/Then: command data cannot silently change the bounded workload or parser selection.
+  // Given/When/Then: command data cannot silently change the bounded workload or provider selection.
   expect(dimensionsSchema.safeParse({ operations: 0 }).success).toBe(false);
   expect(dimensionsSchema.safeParse({ windows: 65 }).success).toBe(false);
   expect(requestSchema.safeParse({ provider: "fast", scenario: "control" }).success).toBe(false);

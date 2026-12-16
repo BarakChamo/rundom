@@ -8,12 +8,12 @@ Rule 14.4 caps a plan at about five slices, so this is a programme of nine small
 
 As of 2026-12-16, on local branch `plan/jsdom-parity-and-scaling` (not pushed). `git log` on that branch is the record; this list is a summary.
 
-- **Landed:** A0.1, A0.2, A0.3, A0.4, A1.1, A1.2, A1.3, A3.1, B1.1, B1.2, B1.3, B1.4, B1.5, B2.1, B2.2, B2.5 (inheritance, logical pairs, shadow margins), B2.6 (important longhands, overflow, aliases, currentcolor), B3.4, B3.5, B4.2, B4.3. A2.1, A2.2, A2.3, B3.6, the B4.6 fix and the positional-selector slice are also landed.
+- **Landed:** A0.1, A0.2, A0.3, A0.4, A1.1, A1.2, A1.3, A3.1, B1.1, B1.2, B1.3, B1.4, B1.5, B2.1, B2.2, B2.5 (inheritance, logical pairs, shadow margins), B2.6 (important longhands, overflow, aliases, currentcolor), B3.4, B3.5, B4.2, B4.3. A2.1, A2.2, A2.3, B3.6, the B4.6 fix and the positional-selector slice are also landed. The Rust parser track was removed on 2026-12-16; `bun run check` now passes as a whole with no known failures.
 - **Measured and rejected:** B3.2 (WeakMaps are not what gets closed Windows promoted; per-Window classes are; see the project guide). B3.3 (warming the code cache costs every process about 1 ms and 0.9 MiB to save about 4 ms in those that read computed style; see the project guide).
 - **Next in Lane W, one at a time:** A3.2 to A3.5, B3.1, B4.1, B4.4, B4.5. A2.4 only if a styled fixture shows a loss. **Next in Lane S:** B2.7 (new, decided 2026-12-16: cascade jsdom's default stylesheet as a real user-agent origin to close the remaining 111 pinned pairs), then B2.4, B2.3.
 - **Investigated, no code:** B4.6 and B5.1; see "Findings since the plan was written".
 - **Not started:** A1.0 (optional extraction).
-- **Never run for any slice:** `bun run conformance:api candidate` (needs `.cache/jsdom-reference`), `bun run check` as a whole, the lab CLI end to end, anything with the Rust addon.
+- **Never run for any slice:** `bun run conformance:api candidate` (needs `.cache/jsdom-reference`), `bun run check` as a whole, the lab CLI end to end.
 - **Scaling gate under load:** one traversal case measured 4.0 to 4.4 alone but crossed the limit of 8 in about one full-suite run in three while other agents were running. The helper now re-measures a failing verdict up to three times; four full-suite runs after that were clean.
 - **Left for later slices:** the scaling gate reuses its fixture, so it does not cover a first walk over a new list. `findIndex` lookups in `insertionPlan` and the Range code still scan. Front insertion and removal on very large lists pay for array shifting. Forced-GC figures in `performance-lab-results.md` and `focus-cascade-and-material-ui-rss.md` predate A0.4 and are not re-measured.
 
@@ -72,7 +72,7 @@ Other measured facts:
 - **Measure:** `bun run benchmark:lab` on the scenario the slice names, alone on the machine, never overlapping a build or test run. Report before and after.
 - **Forbidden:** non-null `!` on nullable values, `any`, new dependencies, edits outside the slice's write set, weakening or deleting a test, committing red.
 - **Differential reference:** real jsdom is at `packages/jsdom/node_modules/jsdom`.
-- **Known baseline:** without the native addon built, seven native-parser tests fail (`native-parse-reuse.test.ts`, `native-parser-contracts.test.ts`). On Node 26, `css-declaration-view.test.ts > publishes fresh computed views whose reflection shows only supported indices` also failed; confirm on Node 24 before treating it as a regression.
+- **Known baseline:** the seven native-parser test failures and the 14 `native-parser.ts` type errors are gone with the Rust track (removed 2026-12-16); both packages typecheck clean. On Node 26, `css-declaration-view.test.ts > publishes fresh computed views whose reflection shows only supported indices` also failed; confirm on Node 24 before treating it as a regression.
 - **Done means:** the red test is green, the gate passes, the lab number is reported, and the slice's project-guide paragraph is written.
 
 ## Parallelization
@@ -288,5 +288,5 @@ Stand-in workloads on a shared macOS host; the real Material UI replay was not a
 
 ## Open questions
 
-- Should the Rust parser track be removed? It is slower on first use by the docs' own figure and carries a transport layer and seven tests.
+- Decided and done (2026-12-16): the Rust parser track is removed. It was slower on first use by the docs' own figure and carried a transport layer and seven addon-only tests.
 - Should synchronous XHR keep its 25-second cap (`synchronous-http-worker.ts` L46)? jsdom 31.0.1 caps it at 120 seconds (`SYNC_WORKER_TIMEOUT_MS`). Against a server that answers after 27 seconds, jsdom returned 200 and RunDOM threw `NetworkError`.

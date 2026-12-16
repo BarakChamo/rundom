@@ -49,7 +49,6 @@ const providers = [
     dependencies: {
       jsdom: "file:../jsdom.tgz",
       "@run-dom/dom": "file:../dom.tgz",
-      "@run-dom/html-parser": "file:../html-parser.tgz",
     },
   },
   { name: "jsdom", environment: "jsdom", dependencies: { jsdom: "31.0.1" } },
@@ -63,7 +62,7 @@ const prepare = (command, args, cwd) =>
   execFileSync(command, args, { cwd, stdio: ["ignore", 2, 2] });
 
 prepare("bun", ["run", "build", "--filter=@run-dom/jsdom"], root);
-for (const name of ["html-parser", "dom", "jsdom"]) {
+for (const name of ["dom", "jsdom"]) {
   prepare(
     "bun",
     ["pm", "pack", "--filename", join(directory, `${name}.tgz`), "--quiet"],
@@ -88,7 +87,6 @@ for (const provider of providers) {
           ? {
               overrides: {
                 "@run-dom/dom": "file:../dom.tgz",
-                "@run-dom/html-parser": "file:../html-parser.tgz",
               },
             }
           : {}),
@@ -268,12 +266,8 @@ const report = {
   ...(stressFixture ? { stressFixtureSHA256: hash(stressFixture), testsPerTrial: testCount } : {}),
   driverSHA256: hash(readFileSync(fileURLToPath(import.meta.url))),
   conditions: "shared-host",
-  parserSelection: process.env.RUN_DOM_HTML_PARSER || "default",
   artifactSHA256: Object.fromEntries(
-    ["html-parser.tgz", "dom.tgz", "jsdom.tgz"].map((name) => [
-      name,
-      hash(readFileSync(join(directory, name))),
-    ]),
+    ["dom.tgz", "jsdom.tgz"].map((name) => [name, hash(readFileSync(join(directory, name)))]),
   ),
   lockSHA256: Object.fromEntries(
     providers.map((provider) => [

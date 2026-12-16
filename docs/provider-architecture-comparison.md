@@ -1,5 +1,7 @@
 # Happy DOM and TurboDOM architecture comparison
 
+2026-12-16: the Rust/native HTML parser track (crates, `@run-dom/html-parser`, `RUN_DOM_HTML_PARSER=rust`) was removed. Native-track content below is historical.
+
 The comparison uses the packages installed in the frozen performance cohort, Happy DOM 21.0.4 and TurboDOM 0.7.1. RunDOM uses its default TypeScript parser. The full matrix ran on Node 24.20.0 and Apple M4. This follow-up adds 30 checked CPU profiles, 12 checked sampled-allocation profiles, and a three-provider probe of identity, mutation, reflection and teardown. Profile times attribute work within a run. The uninstrumented matrix supplies the performance comparisons. Allocation samples describe transient churn, while peak RSS includes JavaScript, native memory, buffers and allocator behavior. [Full timing and memory matrix](../.cache/antd-cascade-followup/final/lab-report.md) · [New CPU profiles](../.cache/performance-lab-GqdMhH/cpu-O5yC6k/analysis.md) · [New allocation profiles](../.cache/performance-lab-GqdMhH/allocation-RrC56b/analysis.md) · [Behavior probe](../.cache/provider-architecture-followup/contracts.jsonl)
 
 | Checked operation                                                         |                 RunDOM |               Happy DOM |               TurboDOM |

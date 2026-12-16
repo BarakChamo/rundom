@@ -55,10 +55,7 @@ export async function loadProvider(
   cohort: string,
   dimensions: Dimensions,
 ): Promise<Factory> {
-  if (provider === "run-dom-rust") process.env.RUN_DOM_HTML_PARSER = "rust";
-  else delete process.env.RUN_DOM_HTML_PARSER;
-  const consumer = provider === "run-dom-rust" ? "run-dom" : provider;
-  const require = createRequire(join(cohort, consumer, "package.json"));
+  const require = createRequire(join(cohort, provider, "package.json"));
   const options =
     dimensions.scriptMode === "vitest"
       ? { runScripts: "dangerously", pretendToBeVisual: true, url: "http://localhost:3000" }
@@ -82,7 +79,7 @@ export async function loadProvider(
     if (dimensions.scriptMode !== "default")
       throw new Error("TurboDOM script realm parity is not qualified");
     const { createEnvironment } = turboSchema.parse(
-      await import(pathToFileURL(join(cohort, consumer, "load-runtime.mjs")).href).then((module) =>
+      await import(pathToFileURL(join(cohort, provider, "load-runtime.mjs")).href).then((module) =>
         module.loadRuntime(),
       ),
     );

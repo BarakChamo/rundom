@@ -1,5 +1,7 @@
 # Qualification status
 
+2026-12-16: the Rust/native HTML parser track (crates, `@run-dom/html-parser`, `RUN_DOM_HTML_PARSER=rust`) was removed. Native-track content below is historical.
+
 ## Material-gap optimization checkpoint — 2026-11-08
 
 Frozen `deMMKD` passes 1,532 owned facade tests in each parser configuration, 11 DOM tests, 46 TypeScript parser tests, 634 API checks per backend, strict independently packed types and all four packed Vitest pools per backend. Real native replay preserves 3,464 actual kernel calls, 3,267 passes, 3,219 reference passes, 48 improvements, 197 shared failures and 206 fragment exclusions, with no matched or boundary regressions.
@@ -28,7 +30,7 @@ Ownership diagnostics use three rotated fresh guarded processes per case, retain
 
 Source checkpoint: `.cache/qualification/query-owned-final-source.tar.gz`; hashes, frozen 25-file runtime comparison and evidence pointers: `.cache/qualification/query-owned-final-manifest.json`. Timings, rejected alternatives, memory and remaining performance gaps are recorded in performance-lab-results.md and optimization-opportunities.md. The subsequent CSS capability-splitting experiment is a separate candidate and does not inherit this checkpoint's qualification automatically.
 
-RunDOM is still being reconstructed. Passing a selected upstream suite does not establish complete jsdom compatibility, Web Platform Test coverage, or readiness to replace Vitest’s default environment. The default facade uses TypeScript trees; an opt-in Rust HTML parser feeds the same tree through a validated native transport.
+RunDOM is still being reconstructed. Passing a selected upstream suite does not establish complete jsdom compatibility, Web Platform Test coverage, or readiness to replace Vitest’s default environment. The facade parses HTML with TypeScript over parse5.
 
 ## Current ID/traversal checkpoint — 2026-11-07
 

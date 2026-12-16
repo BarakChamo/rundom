@@ -1,8 +1,6 @@
 // Keeps one provider per worker isolate for independent-document throughput experiments.
 import { parentPort, workerData } from "node:worker_threads";
 import { z } from "zod";
-import { createRequire } from "node:module";
-import { join } from "node:path";
 import { dimensionsSchema, providerSchema, scenarioSchema } from "./contracts.ts";
 import { loadProvider } from "./providers.ts";
 import { prepareScenario } from "./scenarios.ts";
@@ -22,20 +20,8 @@ const messageSchema = z.object({
   id: z.number().int().nonnegative(),
   count: z.number().int().positive().max(100000),
 });
-const statisticsSchema = z.object({ nativeCalls: z.number().int().nonnegative() });
-const native =
-  request.provider === "run-dom-rust"
-    ? z
-        .object({
-          getParserStatistics: z.custom<() => unknown>((value) => typeof value === "function"),
-        })
-        .parse(createRequire(join(request.cohort, "run-dom/package.json"))("@run-dom/html-parser"))
-    : undefined;
-const nativeCalls = () =>
-  native ? statisticsSchema.parse(native.getParserStatistics()).nativeCalls : 0;
 port.on("message", async (message: unknown) => {
   const { id, count } = messageSchema.parse(message);
-  const beforeNative = nativeCalls();
   // Negative warmup ordinals and disjoint task ranges keep unique HTML unique across
   // prepared workloads and workers, without moving parse work outside measured tasks.
   const offset = id < request.lanes ? -(id + 1) * count : (id - request.lanes) * count;
@@ -55,6 +41,6 @@ port.on("message", async (message: unknown) => {
   } finally {
     await prepared.close();
   }
-  port.postMessage({ id, wallMs, nativeCalls: nativeCalls() - beforeNative, verified: true });
+  port.postMessage({ id, wallMs, verified: true });
 });
 port.postMessage({ ready: true });

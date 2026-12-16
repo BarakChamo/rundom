@@ -1,5 +1,7 @@
 # Lazy canonical copies of private parse templates
 
+2026-12-16: the Rust/native HTML parser track (crates, `@run-dom/html-parser`, `RUN_DOM_HTML_PARSER=rust`) was removed. Native-track content below is historical.
+
 Status: rejected for default use after 1,152 fixed/follow-up paired timing trials. All prototypes and diagnostics are archived; the lazy backend and its diagnostic export are removed from production. Conservative initial name/radio discovery is retained as a separate candidate. GcYJcS remains the last fully qualified checkpoint.
 
 ## Boundary and purpose

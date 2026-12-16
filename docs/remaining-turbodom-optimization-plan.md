@@ -1,5 +1,7 @@
 # Material TurboDOM gaps
 
+2026-12-16: the Rust/native HTML parser track (crates, `@run-dom/html-parser`, `RUN_DOM_HTML_PARSER=rust`) was removed. Native-track content below is historical.
+
 Optimize only accepted positive deficits above 5 ms in existing canonical batches. Do not inflate operation counts or combine unlike workloads into an overall ratio. Cases below the threshold, failed competitor screens and already-winning workloads are correctness/cost-shifting controls, not optimization projects.
 
 ## Qualified checkpoint

@@ -9,7 +9,7 @@ Download the [RunDOM v0.0.1 bundle](https://github.com/BarakChamo/rundom/release
 ```sh
 mkdir -p vendor/run-dom
 tar -xzf /path/to/run-dom-0.0.1.tar.gz -C vendor/run-dom
-npm install --save-dev jsdom@file:./vendor/run-dom/jsdom.tgz ./vendor/run-dom/dom.tgz ./vendor/run-dom/html-parser.tgz
+npm install --save-dev jsdom@file:./vendor/run-dom/jsdom.tgz ./vendor/run-dom/dom.tgz
 ```
 
 ```js
@@ -39,22 +39,19 @@ The [full benchmark report](docs/real-project-benchmarks-direct-css.md) gives th
 | Command                             | Use                                                                                         |
 | ----------------------------------- | ------------------------------------------------------------------------------------------- |
 | `bun install --frozen-lockfile`     | Install locked workspace dependencies.                                                      |
-| `bun run check`                     | Check formatting, build both tracks, typecheck, lint, and run local tests.                  |
-| `bun run build`                     | Build the Node facade and Rust crate.                                                       |
-| `bun run test`                      | Run local contracts through the built facade and Rust crate.                                |
+| `bun run check`                     | Check formatting, build, typecheck, lint, and run local tests.                              |
+| `bun run build`                     | Build the Node facade.                                                                      |
+| `bun run test`                      | Run local contracts through the built facade.                                               |
 | `bun run conformance:api candidate` | Run the pinned upstream API suite against the facade.                                       |
 | `bun run conformance:types`         | Compile and execute clean packed TypeScript consumers in ESM/CommonJS; check bundler types. |
 | `bun run conformance:vitest`        | Install a packed jsdom alias and check binary and React workflows in all four Vitest pools. |
 | `bun run benchmark`                 | Run the checked startup and warm DOM smoke benchmark in fresh Node processes.               |
 | `bun run benchmark:framework`       | Compare eight checked React workflows on all three providers in all four Vitest pools.      |
 | `bun run format`                    | Format TypeScript, configuration, and Markdown.                                             |
-| `cargo fmt --all`                   | Format Rust.                                                                                |
 
-The facade implements HTML and XML documents, Window realms, events, selectors and CSSOM, forms, shadow DOM and custom elements, frames, and resource loading. Compatibility qualification is in progress. Upstream API tests, legacy suites, Web Platform Tests, and runner integration are separate gates. The Rust track supplies an explicitly selected inactive HTML parsing kernel over the canonical Rust topology. TypeScript remains the default parser; native coverage, fallbacks and current packaging limits are documented in [the parser package](packages/html-parser/README.md). See the [project guide](docs/project-guide.md) for the workspace map and qualification criteria.
+The facade implements HTML and XML documents, Window realms, events, selectors and CSSOM, forms, shadow DOM and custom elements, frames, and resource loading. Compatibility qualification is in progress. Upstream API tests, legacy suites, Web Platform Tests, and runner integration are separate gates. HTML parsing is TypeScript over parse5. See the [project guide](docs/project-guide.md) for the workspace map and qualification criteria.
 
 [Qualification status](docs/qualification.md) records measured compatibility scope, performance limits, and the next subsystem boundary.
-
-Set `RUN_DOM_HTML_PARSER=rust` before loading the facade to exercise eligible inactive document parsing. `bun run conformance:native` compares the native kernel with pinned parser trees. Native speed and general release portability remain under qualification.
 
 The [performance laboratory](docs/performance-lab.md) provides `bun run benchmark:lab prepare`, then `run`, `compare`, `profile`, `memory` and `parallel` against a frozen cohort. It covers checked reads/writes/queries/events/styles, first and repeated operations, multiple windows, CPU/allocation attribution and lifetime checkpoints.
 

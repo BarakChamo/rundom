@@ -161,7 +161,7 @@ export async function runLaboratory(args: readonly string[]): Promise<void> {
       const providers = z
         .array(providerSchema)
         .min(1)
-        .parse((values.providers ?? "run-dom,run-dom-rust,jsdom,happy-dom,turbo-dom").split(","));
+        .parse((values.providers ?? "run-dom,jsdom,happy-dom,turbo-dom").split(","));
       const scenarios = z
         .array(scenarioSchema)
         .min(1)
@@ -242,7 +242,7 @@ export async function runLaboratory(args: readonly string[]): Promise<void> {
               const child = spawnSync(process.execPath, args, {
                 encoding: "utf8",
                 timeout: timeoutMs,
-                env: { ...process.env, NODE_OPTIONS: "", RUN_DOM_HTML_PARSER: "" },
+                env: { ...process.env, NODE_OPTIONS: "" },
                 maxBuffer: 4 * 1024 ** 2,
               });
               const processMs = performance.now() - start;
@@ -325,7 +325,7 @@ export async function runLaboratory(args: readonly string[]): Promise<void> {
           const start = performance.now();
           const child = spawn(process.execPath, args, {
             cwd: cohortPath,
-            env: { ...process.env, NODE_OPTIONS: "", RUN_DOM_HTML_PARSER: "" },
+            env: { ...process.env, NODE_OPTIONS: "" },
             stdio: ["ignore", "pipe", "pipe"],
           });
           let stdout = "",

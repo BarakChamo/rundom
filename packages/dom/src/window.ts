@@ -71,7 +71,6 @@ import {
   simpleTypeMatcher,
 } from "./selectors.js";
 import { forgetSelectorSignature } from "./selector-signature.js";
-import { parseNativeInactiveHTML } from "./native-parser.js";
 import { parseLiteralDocument } from "./inactive-parser.js";
 import { firstStrongDirection } from "./text-direction.js";
 import { parseDocumentURL } from "./document-url.js";
@@ -653,10 +652,10 @@ function parseInactiveHTML(
   options: ParserOptions<Raw.DefaultTreeAdapterMap>,
   ready: Extract<ParseTemplate, { kind: "ready" }> | undefined,
 ): Raw.Document {
-  return parseNativeInactiveHTML(markup, options) ?? parseRecurringHTML(markup, options, ready);
+  return parseRecurringHTML(markup, options, ready);
 }
 
-// Shared by Window construction and inert public parsers; the native kernel stays Window-only.
+// Shared by Window construction and inert public parsers.
 function parseRecurringHTML(
   markup: string,
   options: ParserOptions<Raw.DefaultTreeAdapterMap>,

@@ -17,19 +17,6 @@
       "README.md",
       "AGENTS.md",
       "tenets.json"
-    ],
-    "rust": [
-      "crates/**",
-      "*.rs",
-      "**/*.rs",
-      "Cargo.toml",
-      "Cargo.lock",
-      "rust-toolchain",
-      "rust-toolchain.toml",
-      "docs/**",
-      "README.md",
-      "AGENTS.md",
-      "tenets.json"
     ]
   }
 }

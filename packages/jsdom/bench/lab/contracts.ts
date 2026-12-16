@@ -1,13 +1,7 @@
 // Defines bounded performance experiments and validates persisted cohort/worker evidence.
 import { z } from "zod";
 
-export const providerSchema = z.enum([
-  "run-dom",
-  "run-dom-rust",
-  "jsdom",
-  "happy-dom",
-  "turbo-dom",
-]);
+export const providerSchema = z.enum(["run-dom", "jsdom", "happy-dom", "turbo-dom"]);
 export const scenarioSchema = z.enum([
   "control",
   "windows-create-close",
@@ -150,9 +144,6 @@ export const resultSchema = z.object({
   batchesMs: z.array(z.number().nonnegative()),
   memory: z.array(z.object({ checkpoint: z.string(), values: memorySchema })),
   gc: z.array(z.object({ kind: z.number(), startMs: z.number(), durationMs: z.number() })),
-  parser: z
-    .object({ nativeCalls: z.number(), fallbacks: z.record(z.string(), z.number()) })
-    .optional(),
   templateCopies: z
     .object({
       copies: z.number().int().nonnegative(),

@@ -1,5 +1,7 @@
 # Material-gap optimization sweep
 
+2026-12-16: the Rust/native HTML parser track (crates, `@run-dom/html-parser`, `RUN_DOM_HTML_PARSER=rust`) was removed. Native-track content below is historical.
+
 Only existing canonical workloads with accepted RunDOM–TurboDOM deficits above 5 ms are optimization targets. Smaller/failed/previously winning cases are correctness or cost-shifting controls. Baseline source/runtime is sealed deMMKD (`.cache/qualification/material-gap-sealed-manifest.json`). No source changes are present at the start of this sweep.
 
 ## Completion contract

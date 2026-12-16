@@ -162,15 +162,8 @@ await checkpoint("references-released");
 await setImmediate();
 observer?.disconnect();
 session?.disconnect();
-const parser =
-  provider === "run-dom-rust"
-    ? require(
-        createRequire(join(cohort, "run-dom/package.json")).resolve("@run-dom/html-parser"),
-      ).getParserStatistics()
-    : undefined;
-
 let templateCopies: unknown;
-if (provider === "run-dom" || provider === "run-dom-rust") {
+if (provider === "run-dom") {
   const runtime: unknown = createRequire(join(cohort, "run-dom/package.json"))("@run-dom/dom");
   if (
     typeof runtime === "object" &&
@@ -190,7 +183,6 @@ const result = resultSchema.parse({
   batchesMs,
   memory,
   gc,
-  ...(parser ? { parser } : {}),
   ...(templateCopies === undefined ? {} : { templateCopies }),
   ...(mode === "memory" ? { codeCache: Object.keys(codeCache).length ? codeCache : null } : {}),
   modules: mode === "timing" ? [] : Object.keys(require.cache),

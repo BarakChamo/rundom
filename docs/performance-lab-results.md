@@ -1,5 +1,7 @@
 # Performance evidence and next batch
 
+2026-12-16: the Rust/native HTML parser track (crates, `@run-dom/html-parser`, `RUN_DOM_HTML_PARSER=rust`) was removed. Native-track content below is historical.
+
 ## Qualified material-gap batch — 2026-11-08
 
 Frozen `deMMKD`, compared with qualified `d7Ap7o`, retains opaque native ownership/identity stores, allocation-free leaf text reads, and separately bounded recurring TypeScript templates and validated native arenas. No public API or parser default changes. The definitive matrix accepts 513 workload timing trials; the real React/Vitest comparison adds 72 passing trials across four pools. All are shared-host exploratory measurements, not an overall certified ratio. Each table row is its own matched report in milliseconds per existing canonical batch.
