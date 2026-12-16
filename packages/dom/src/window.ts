@@ -3475,8 +3475,16 @@ function buildWindow(
   function collectionMembersCache(): WeakMap<object, Raw.Element[]> {
     return (liveMembers ??= new WeakMap());
   }
+  type TablePositions = {
+    revision: number;
+    members: Raw.Element[];
+    positions: WeakMap<Raw.Element, number> | undefined;
+  };
+  // Rows and cells per table part, for `tablePosition`; dropped with the member cache so removed rows are not kept.
+  let tablePositions: WeakMap<Raw.Element, TablePositions> | undefined;
   function invalidateQueryIndices(): void {
     liveMembers = undefined;
+    tablePositions = undefined;
     // Mutation invalidates both derived views; index-budget eviction invalidates indices alone.
     resetQueryIndices();
     queryResults = undefined;
@@ -9398,6 +9406,7 @@ function buildWindow(
   }
 
   function firstElementWithID(root: Raw.Node, id: string): Raw.Element | null {
+    if (root === source) return documentElementWithID(id);
     if (tree.isElementNode(root) && attribute(root, "id") === id) return root;
     if (!("childNodes" in root)) return null;
     for (const candidate of descendants(root)) {
@@ -10148,20 +10157,32 @@ function buildWindow(
         }
         return records;
       }
+      let namedSource: Raw.Element[] | undefined;
+      let named = new Map<string, Raw.Element[]>();
+      /** The controls whose id or name is `name`, in tree order, from one map per member list. */
+      function namedRecords(name: string): Raw.Element[] {
+        const next = current();
+        if (namedSource !== next) {
+          named = new Map();
+          const add = (key: string | null, node: Raw.Element): void => {
+            if (!key) return;
+            const list = named.get(key);
+            if (list) list.push(node);
+            else named.set(key, [node]);
+          };
+          for (const node of next) {
+            const id = attribute(node, "id");
+            const nameValue = attribute(node, "name");
+            add(id, node);
+            if (nameValue !== id) add(nameValue, node);
+          }
+          namedSource = next;
+        }
+        return named.get(name) ?? [];
+      }
       function lookup(name: string): Element | RadioNodeList | undefined {
         if (!name) return undefined;
-        let source: Raw.Element[] | undefined;
-        let matches: Raw.Element[] = [];
-        function matching(): Raw.Element[] {
-          const next = current();
-          if (source !== next) {
-            matches = next.filter(
-              (node) => attribute(node, "id") === name || attribute(node, "name") === name,
-            );
-            source = next;
-          }
-          return matches;
-        }
+        const matching = (): Raw.Element[] => namedRecords(name);
         const initial = matching();
         if (initial.length <= 1) return initial[0] && wrapElement(initial[0]);
         return new RadioNodeList(token, {
@@ -10286,6 +10307,13 @@ function buildWindow(
   function formProperties(target: Node, form: Raw.Element): Node {
     const pastNames = new Map<string, WeakRef<Element>>();
     const groups = new Map<string, WeakRef<RadioNodeList>>();
+    let images: { revision: number; list: Raw.Element[] } | undefined;
+    // Named property reads run before every built-in one, so the image scan is kept per revision.
+    function currentImages(): Iterable<Raw.Element> {
+      if (owningRealm(form) !== token) return formImages(form);
+      if (images?.revision !== revision) images = { revision, list: [...formImages(form)] };
+      return images.list;
+    }
 
     function isIndex(key: string): boolean {
       return /^(0|[1-9]\d*)$/.test(key) && Number(key) < 0xffffffff;
@@ -10298,7 +10326,7 @@ function buildWindow(
       if (!key) return undefined;
       let value = elements.namedItem(key);
       if (!value) {
-        for (const image of formImages(form)) {
+        for (const image of currentImages()) {
           if (attribute(image, "id") !== key && attribute(image, "name") !== key) continue;
           value = wrapElement(image);
           break;
@@ -10346,7 +10374,7 @@ function buildWindow(
             if (!isIndex(name) && !Object.hasOwn(target, name)) keys.add(name);
           }
         }
-        for (const image of formImages(form)) {
+        for (const image of currentImages()) {
           for (const name of collectionNames(wrapElement(image)))
             if (!isIndex(name) && !Object.hasOwn(target, name)) keys.add(name);
         }
@@ -12997,6 +13025,35 @@ function buildWindow(
     return parent.childNodes.filter((node) => htmlChildNamed(node, ...names));
   }
 
+  /**
+   * `member`'s index in `parent`'s rows or cells, which `members` lists. A parent's tag fixes which
+   * list it has, so the parent alone keys the cache; any mutation of this Window voids it.
+   */
+  function tablePosition(
+    parent: Raw.Element,
+    member: Raw.Element,
+    members: (parent: Raw.Element) => Raw.Element[],
+  ): number {
+    // Foreign trees do not advance this Window's revision, so they are never cached.
+    if (owningRealm(parent) !== token) return members(parent).indexOf(member);
+    const caches = (tablePositions ??= new WeakMap());
+    const known = caches.get(parent);
+    if (!known || known.revision !== revision) {
+      const list = members(parent);
+      caches.set(parent, { revision, members: list, positions: undefined });
+      return list.indexOf(member);
+    }
+    // The map is built on the second read of one revision, so mutate-then-read-once costs one scan.
+    if (!known.positions) {
+      const positions = new WeakMap<Raw.Element, number>();
+      known.members.forEach((node, index) => positions.set(node, index));
+      known.positions = positions;
+    }
+    return known.positions.get(member) ?? -1;
+  }
+  const tableCells = (row: Raw.Element): Raw.Element[] => directTableParts(row, "td", "th");
+  const sectionRows = (section: Raw.Element): Raw.Element[] => directTableParts(section, "tr");
+
   class HTMLTableCaptionElement extends HTMLElement {
     constructor(
       key: symbol | undefined = undefined,
@@ -13162,9 +13219,7 @@ function buildWindow(
     get cellIndex(): number {
       const node = element(this);
       const parent = node.parentNode;
-      return parent && htmlChildNamed(parent, "tr")
-        ? directTableParts(parent, "td", "th").indexOf(node)
-        : -1;
+      return parent && htmlChildNamed(parent, "tr") ? tablePosition(parent, node, tableCells) : -1;
     }
   }
 
@@ -13220,15 +13275,15 @@ function buildWindow(
       const parent = node.parentNode;
       const table =
         parent && htmlChildNamed(parent, "thead", "tbody", "tfoot") ? parent.parentNode : parent;
-      return table && htmlChildNamed(table, "table") ? tableRows(table).indexOf(node) : -1;
+      return table && htmlChildNamed(table, "table") ? tablePosition(table, node, tableRows) : -1;
     }
     get sectionRowIndex(): number {
       const node = element(this);
       const parent = node.parentNode;
       if (!parent) return -1;
-      if (htmlChildNamed(parent, "table")) return tableRows(parent).indexOf(node);
+      if (htmlChildNamed(parent, "table")) return tablePosition(parent, node, tableRows);
       return htmlChildNamed(parent, "thead", "tbody", "tfoot")
-        ? directTableParts(parent, "tr").indexOf(node)
+        ? tablePosition(parent, node, sectionRows)
         : -1;
     }
     insertCell(index = -1): HTMLTableCellElement {
@@ -15189,14 +15244,20 @@ function buildWindow(
     }
   }
   function findDocumentElementById(id: string): Element | null {
+    const match = documentElementWithID(id);
+    return match ? wrapElement(match) : null;
+  }
+  /** The first element in the Window's own document with `id`, in tree order, through the id index. */
+  function documentElementWithID(id: string): Raw.Element | null {
     if (!id) return null;
     if (!documentIdIndex) {
       if (earlyDocumentId?.id === id && earlyDocumentId.revision === revision) {
         const known = earlyDocumentId.node.deref();
-        if (known) return wrapElement(known);
+        if (known) return known;
       }
       // A few lookups can be cheaper than scanning and indexing the entire document.
-      if (++documentIdLookups < 4) return findElementById(source, id);
+      if (++documentIdLookups < 4)
+        return firstAttributeInOrdinaryTree({ root: source, name: id, skipPackedText }) ?? null;
       const early = firstAttributeInOrdinaryTree({
         root: source,
         name: id,
@@ -15205,7 +15266,7 @@ function buildWindow(
       });
       if (early) {
         earlyDocumentId = { id, node: new WeakRef(early), revision };
-        return wrapElement(early);
+        return early;
       }
       earlyDocumentId = undefined;
       const index = new Map<string, Raw.Element>();
@@ -15225,13 +15286,12 @@ function buildWindow(
       documentIdIndex = index;
     }
     if (dirtyDocumentIds?.delete(id)) {
-      const match = findElementById(source, id);
-      if (match) documentIdIndex.set(id, element(match));
+      const match = firstAttributeInOrdinaryTree({ root: source, name: id, skipPackedText });
+      if (match) documentIdIndex.set(id, match);
       else documentIdIndex.delete(id);
-      return match;
+      return match ?? null;
     }
-    const match = documentIdIndex.get(id);
-    return match ? wrapElement(match) : null;
+    return documentIdIndex.get(id) ?? null;
   }
 
   class DocumentFragment extends Node {

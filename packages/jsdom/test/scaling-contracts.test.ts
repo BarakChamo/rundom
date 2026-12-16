@@ -97,6 +97,42 @@ const withSpares = (size: number): SparesFixture => {
   return { ...fixture, spares };
 };
 
+interface ElementsFixture {
+  readonly window: JSDOM["window"];
+  readonly elements: readonly Element[];
+}
+
+/** Builds a Window from `markup` and collects the elements `selector` matches. */
+const elementsOf =
+  (markup: (size: number) => string, selector: string) =>
+  (size: number): ElementsFixture => {
+    const { window } = new JSDOM(markup(size));
+    const elements = Array.from(window.document.querySelectorAll(selector)).filter(
+      (node): node is Element => node instanceof window.Element,
+    );
+    return { window, elements };
+  };
+
+/** A form of `size` labels, each pointing by id at the input after it. */
+const labelledInputs = (size: number): string =>
+  `<form>${range(size)
+    .map((index) => `<label for=i${index}>x</label><input id=i${index}>`)
+    .join("")}</form>`;
+
+/** A table body of `size` rows, each holding two cells, separated by whitespace text. */
+const tableRowsMarkup = (size: number): string =>
+  `<table><tbody>${"<tr><td>a</td> <td>b</td></tr>\n".repeat(size)}</tbody></table>`;
+
+/** One table row of `size` cells separated by whitespace text. */
+const tableCellsMarkup = (size: number): string =>
+  `<table><tr>${"<td>a</td>\n".repeat(size)}</tr></table>`;
+
+/** A form of `size` named inputs. */
+const namedInputsMarkup = (size: number): string =>
+  `<form>${range(size)
+    .map((index) => `<input name=n${index}>`)
+    .join("")}</form>`;
+
 describe("DOM operation scaling", () => {
   // Each case: given a list of n items, when the operation runs at two sizes, then time grows linearly.
   expectLinear(
@@ -286,6 +322,56 @@ describe("DOM operation scaling", () => {
       after.remove();
       before.remove();
       return list.childNodes.length;
+    },
+    closeList,
+  );
+
+  expectLinear(
+    "reads control and form of every label that names its control by id",
+    elementsOf(labelledInputs, "label"),
+    ({ window, elements }) => {
+      let found = 0;
+      for (const label of elements)
+        if (label instanceof window.HTMLLabelElement && label.control && label.form) found++;
+      return found;
+    },
+    closeList,
+  );
+
+  expectLinear(
+    "reads rowIndex and sectionRowIndex of every row",
+    elementsOf(tableRowsMarkup, "tr"),
+    ({ window, elements }) => {
+      let total = 0;
+      for (const row of elements)
+        if (row instanceof window.HTMLTableRowElement) total += row.rowIndex + row.sectionRowIndex;
+      return total;
+    },
+    closeList,
+  );
+
+  expectLinear(
+    "reads cellIndex of every cell in one row",
+    elementsOf(tableCellsMarkup, "td"),
+    ({ window, elements }) => {
+      let total = 0;
+      for (const cell of elements)
+        if (cell instanceof window.HTMLTableCellElement) total += cell.cellIndex;
+      return total;
+    },
+    closeList,
+  );
+
+  expectLinear(
+    "reads form.elements.length and a named control once per input",
+    elementsOf(namedInputsMarkup, "form"),
+    ({ window, elements }) => {
+      const [form] = elements;
+      if (!(form instanceof window.HTMLFormElement)) throw new Error("Expected the form fixture");
+      let found = 0;
+      for (let index = 0; index < form.length; index++)
+        if (form.elements.length && form.elements.namedItem(`n${index}`)) found++;
+      return found;
     },
     closeList,
   );
