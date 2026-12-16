@@ -20,6 +20,7 @@ import { checkedness, inputType, isInput } from "./input-state.js";
 import { hasCustomState } from "./custom-state.js";
 import { elementLocalName, xmlSpecial } from "./xml.js";
 import { positionOf } from "./child-position.js";
+import type { ChangeDependency } from "./change-epochs.js";
 import type { Options } from "css-select";
 import type { CssNode } from "css-tree";
 
@@ -1078,11 +1079,69 @@ function defaultChecked(node: Raw.Element): boolean {
   );
 }
 
+/** Element ordinals (1-based) among a parent's element children, overall and per namespace and local name. */
+interface SiblingOrdinals {
+  readonly ordinals: Map<Raw.Element, number>;
+  readonly total: number;
+  typed?: { readonly ordinals: Map<Raw.Element, number>; readonly totals: Map<string, number> };
+}
+// Valid while the owning Window's structure stamp is unchanged: a stamp change replaces every
+// parent's entry at once, so removed children are kept only until that Window's next stepped query.
+// `null` marks a parent asked once since the change; only a second question builds the table, so
+// one match after each edit still costs a walk rather than a whole-list build.
+const siblingOrdinals = new WeakMap<
+  ChangeDependency,
+  { stamp: number; parents: WeakMap<Raw.ParentNode, SiblingOrdinals | null> }
+>();
+
+function typeKey(node: Raw.Element): string {
+  return `${node.namespaceURI}\0${elementLocalName(node)}`;
+}
+
+function ordinalsOf(
+  parent: Raw.ParentNode,
+  structure: ChangeDependency,
+  typed: boolean,
+): SiblingOrdinals | undefined {
+  const stamp = structure.stamp();
+  let cache = siblingOrdinals.get(structure);
+  if (cache?.stamp !== stamp) {
+    cache = { stamp, parents: new WeakMap() };
+    siblingOrdinals.set(structure, cache);
+  }
+  let known = cache.parents.get(parent);
+  if (known === undefined) {
+    cache.parents.set(parent, null);
+    return undefined;
+  }
+  if (!known) {
+    const ordinals = new Map<Raw.Element, number>();
+    // Child lists are finite arrays.
+    for (const child of parent.childNodes)
+      if (tree.isElementNode(child)) ordinals.set(child, ordinals.size + 1);
+    known = { ordinals, total: ordinals.size };
+    cache.parents.set(parent, known);
+  }
+  if (typed && !known.typed) {
+    const ordinals = new Map<Raw.Element, number>();
+    const totals = new Map<string, number>();
+    for (const child of known.ordinals.keys()) {
+      const key = typeKey(child);
+      const ordinal = (totals.get(key) ?? 0) + 1;
+      totals.set(key, ordinal);
+      ordinals.set(child, ordinal);
+    }
+    known.typed = { ordinals, totals };
+  }
+  return known;
+}
+
 /** Compiles a direct parse with the same predicates the general adapter would register. */
 function compileDirect(
   selector: DirectSelector,
   isXML: boolean,
   statePseudos: Record<string, (element: Raw.Element, level?: number) => boolean>,
+  structure: ((node: Raw.Node) => ChangeDependency | undefined) | undefined,
 ): ((element: Raw.Element) => boolean) | undefined {
   type Predicate = (element: Raw.Element) => boolean;
   let supported = true;
@@ -1093,8 +1152,6 @@ function compileDirect(
   }
   // Counts matching element siblings before (or after, when `last`) node, stopping at `limit`.
   // Walking outward from the node lets first/last/only and bounded An+B (A <= 0) stop early.
-  // shortcut: An+B with A > 0 still walks to the list end; an O(1) index needs a child-list
-  // revision from window.ts, because no bounded probe of the array can prove its prefix unchanged.
   function before(node: Raw.Element, last: boolean, typed: boolean, limit: number): number {
     const siblings = node.parentNode ? node.parentNode.childNodes : [node];
     const at = positionOf(siblings, node);
@@ -1115,11 +1172,25 @@ function compileDirect(
     }
     return count;
   }
+  // An+B with A > 0 reads cached ordinals for lists longer than a direct scan's cutoff, since
+  // no bounded walk can decide it; without a structure stamp it walks to the list end.
+  function counted(node: Raw.Element, last: boolean, typed: boolean): number {
+    const parent = node.parentNode;
+    const dependency = parent && parent.childNodes.length > 16 ? structure?.(parent) : undefined;
+    if (!parent || !dependency) return before(node, last, typed, Infinity);
+    const known = ordinalsOf(parent, dependency, typed);
+    const table = typed ? known?.typed : known;
+    const ordinal = table?.ordinals.get(node);
+    if (!table || ordinal === undefined) return before(node, last, typed, Infinity);
+    const total = "total" in table ? table.total : (table.totals.get(typeKey(node)) ?? 0);
+    return last ? total - ordinal : ordinal - 1;
+  }
   function nth(a: number, b: number, last: boolean, typed: boolean): Predicate {
     // With A <= 0 only positions up to B can match, so B earlier siblings already decide.
-    const limit = a > 0 ? Infinity : Math.max(b, 0);
+    const limit = Math.max(b, 0);
     return (node) => {
-      const offset = before(node, last, typed, limit) + 1 - b;
+      const offset =
+        (a > 0 ? counted(node, last, typed) : before(node, last, typed, limit)) + 1 - b;
       return a === 0 ? offset === 0 : offset / a >= 0 && offset % a === 0;
     };
   }
@@ -1219,6 +1290,11 @@ export function compileSelector(input: {
   namespaces?: ReadonlyMap<string, string> | undefined;
   DOMException?: typeof globalThis.DOMException;
   statePseudos: Record<string, (element: Raw.Element, level?: number) => boolean>;
+  /**
+   * The structure counter of the Window owning a parent node. With it, `:nth-*(An+B)` with A > 0
+   * caches sibling ordinals per parent; without it every such match walks the sibling list.
+   */
+  structure?: (node: Raw.Node) => ChangeDependency | undefined;
 }): (element: Raw.Element) => boolean {
   // ASCII compound-free class and ID selectors need no grammar or state adapter.
   // A default namespace still constrains these selectors in author stylesheets.
@@ -1230,7 +1306,8 @@ export function compileSelector(input: {
       compileSimpleCompound(input.selector, input.isXML) ||
       compileSimpleSubject(input.selector);
     const direct = parseDirectSelector(input.selector);
-    const compiled = fast || (direct && compileDirect(direct, input.isXML, input.statePseudos));
+    const compiled =
+      fast || (direct && compileDirect(direct, input.isXML, input.statePseudos, input.structure));
     if (compiled) return withSignatureFilter(direct, compiled);
   }
   const { _compileUnsafe: compile }: typeof import("css-select") =

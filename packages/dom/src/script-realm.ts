@@ -27,18 +27,15 @@ export function reportCallbackException(
   fallback(cause);
 }
 
-/** Builds a VM global with the supplied Window's own bindings and prototype. */
-export function createScriptRealm<Window extends object>(
-  window: Window,
-  report: ErrorReporter,
-): Window & Context {
+/** Builds an empty VM global with the Window prototype, for the Window's bindings to be constructed onto. */
+export function createScriptRealm(prototype: object, report: ErrorReporter): Context {
   const context = createContext(constants.DONT_CONTEXTIFY);
   const intrinsicFunction: FunctionConstructor = Reflect.get(context, "Function");
   callbackRealms.set(intrinsicFunction.prototype, report);
   const intrinsicObject: ObjectConstructor = Reflect.get(context, "Object");
   callbackRealms.set(intrinsicObject.prototype, report);
-  Object.setPrototypeOf(context, Object.getPrototypeOf(window));
-  return Object.assign(context, window);
+  Object.setPrototypeOf(context, prototype);
+  return context;
 }
 
 /** Executes classic script source in its Window with document-relative diagnostic offsets. */

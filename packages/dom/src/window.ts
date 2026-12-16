@@ -1212,6 +1212,8 @@ const realmTreeOperations = new WeakMap<
     revision: () => number;
     /** Records that a node left this Window for another, which changes its child lists. */
     structureChanged: () => void;
+    /** This Window's child-list counter, which positional selectors check their cached ordinals against. */
+    structure: () => ChangeDependency;
     cachedMembers: (
       key: object,
       dependency: MemberDependency,
@@ -3395,6 +3397,7 @@ function buildWindow(
     },
     revision: () => revision,
     structureChanged: () => noteChange("structure"),
+    structure: () => memberDependencies.structure,
     cachedMembers,
     observeXPathVersion,
     baseURL,
@@ -3876,6 +3879,13 @@ function buildWindow(
     return compileSelectorPredicate(selector, isXML, scope);
   }
 
+  function selectorStructure(node: Raw.Node): ChangeDependency | undefined {
+    const realm = owningRealm(node);
+    return realm === token
+      ? memberDependencies.structure
+      : realmTreeOperations.get(realm)?.structure();
+  }
+
   function compileSelectorPredicate(
     selector: string,
     isXML: boolean,
@@ -3912,6 +3922,7 @@ function buildWindow(
         isXML,
         statePseudos,
         DOMException,
+        structure: selectorStructure,
         ...(dependsOnScope && scope ? { scope } : {}),
       });
     // Untrusted selectors cannot grow retained strings without a fixed bound.
@@ -19884,7 +19895,15 @@ function buildWindow(
     if (stoppingLoad) options.frameClosed?.();
   }
 
-  class WindowMembers extends EventTarget {
+  // Returns the VM global from `new` when given one, so WindowMembers' fields are defined on it
+  // directly instead of on a holder copied over afterwards.
+  class WindowTarget extends EventTarget {
+    constructor(global?: WindowTarget) {
+      if (global) return global;
+      super();
+    }
+  }
+  class WindowMembers extends WindowTarget {
     // Window receives hundreds of descriptors after these fields. Start in
     // dictionary mode so V8 does not build a long chain of property transitions.
     #bindings = WindowMembers.#prepareBindings(this);
@@ -20625,10 +20644,11 @@ function buildWindow(
   )?.value;
   // Allocate with the public prototype from the outset. Switching a populated
   // member holder's prototype makes subsequent global descriptor installation costly.
-  const bindings = construct(WindowMembers, [], Window) as WindowMembers;
   const context =
-    options.runScripts === undefined ? null : createScriptRealm(bindings, reportRuntimeError);
-  const window: Window = context ?? bindings;
+    options.runScripts === undefined
+      ? null
+      : createScriptRealm(Window.prototype, reportRuntimeError);
+  const window: Window = construct(WindowMembers, context ? [context] : [], Window) as Window;
   Object.setPrototypeOf(
     DOMException.prototype,
     (context ? Reflect.get(context, "Error") : Error).prototype,

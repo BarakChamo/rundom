@@ -10,6 +10,7 @@ const reference: { JSDOM: typeof JSDOM } = require("jsdom");
 type Window = JSDOM["window"];
 type Node = InstanceType<Window["Node"]>;
 type Element = InstanceType<Window["Element"]>;
+type Document = InstanceType<Window["Document"]>;
 
 interface ListFixture {
   readonly window: Window;
@@ -74,6 +75,35 @@ describe("Element.matches positional pseudo-classes", () => {
     close,
   );
   expectLinear("matches('li + li') over every child", list, countMatches("li + li"), close);
+  // Stepped forms read positions the Window caches per parent until its next structure change.
+  expectLinear(
+    "matches(':nth-child(2n+1)') over every child",
+    list,
+    countMatches(":nth-child(2n+1)"),
+    close,
+  );
+  expectLinear(
+    "matches(':nth-last-child(2n+1)') over every child",
+    list,
+    countMatches(":nth-last-child(2n+1)"),
+    close,
+  );
+  expectLinear(
+    "matches(':nth-of-type(2n+1)') over mixed tags",
+    list,
+    countMatches(":nth-of-type(2n+1)"),
+    close,
+  );
+  expectLinear(
+    "querySelectorAll('li:nth-child(odd)') on a fresh list",
+    list,
+    ({ window }) => {
+      // A child-list edit drops the query result cache, so each run matches anew.
+      window.document.body?.append("");
+      return window.document.querySelectorAll("li:nth-child(odd)").length;
+    },
+    close,
+  );
 });
 
 /** A deterministic 32-bit generator, so both implementations replay one edit script. */
@@ -104,6 +134,18 @@ const SELECTORS = [
   "li + li",
   "p ~ li",
   "li:nth-child(2n of li)",
+  ":nth-child(3n+2)",
+  ":nth-last-child(2n+1)",
+  ":nth-of-type(3n)",
+  ":nth-last-of-type(2n+1)",
+  ":nth-child(-2n+5)",
+  "li:nth-of-type(even):not(:nth-last-child(3n+1))",
+  ":nth-child(odd) + :nth-child(even)",
+  ":nth-child(-n+3 of li)",
+  ":nth-last-child(odd of li, span)",
+  ":nth-child(even of .x)",
+  "*|*:nth-of-type(2n+1)",
+  "*|li:nth-last-of-type(odd)",
 ];
 
 const STYLE = `
@@ -126,18 +168,25 @@ const STYLED = [
   "padding-top",
 ] as const;
 const TAGS = ["li", "li", "p", "span"] as const;
+const SVG = "http://www.w3.org/2000/svg";
 
 /** Replays a seeded edit script, returning one observation of every positional query per step. */
 function replay(Constructor: typeof JSDOM, seed: number, steps: number): string[] {
   const { window } = new Constructor(`<style>${STYLE}</style><div id=a></div><div id=b></div>`);
+  // Moves into a second document and a second Window adopt nodes across documents and Windows.
+  const other = new Constructor("<div id=d></div>").window;
   try {
     const { document } = window;
     const next = random(seed);
-    const parents = ["a", "b"].map((id) => {
-      const parent = document.getElementById(id);
+    const byId = (owner: Document, id: string): Element => {
+      const parent = owner.getElementById(id);
       if (!parent) throw new Error(`Expected #${id}`);
       return parent;
-    });
+    };
+    const styled = [byId(document, "a"), byId(document, "b")];
+    const second = document.implementation.createHTMLDocument("");
+    second.body?.append(Object.assign(second.createElement("div"), { id: "c" }));
+    const parents = [...styled, byId(second, "c"), byId(other.document, "d")];
     const pick = <T>(values: readonly T[]): T | undefined => values[next(values.length)];
     const anyParent = (): Element => {
       const parent = pick(parents);
@@ -146,15 +195,22 @@ function replay(Constructor: typeof JSDOM, seed: number, steps: number): string[
     };
     const childOf = (parent: Element): Node | null => pick(nodesOf(parent)) ?? null;
     const fresh = (): Node => {
-      const kind = next(6);
+      const kind = next(9);
       if (kind === 4) return document.createTextNode(next(3) ? "t" : "");
       if (kind === 5) return document.createComment("c");
-      return document.createElement(pick(TAGS) ?? "li");
+      // Same local names in other namespaces, so typed positions must compare namespaces.
+      if (kind === 6) return document.createElementNS(SVG, "li");
+      if (kind === 7) return document.createElementNS("urn:x", "x:li");
+      const element = document.createElement(pick(TAGS) ?? "li");
+      if (kind === 8) element.className = "x";
+      return element;
     };
     const markup = (): string => {
       let html = "";
       for (let count = next(24); count > 0; count--)
-        html += [`<li></li>`, `<p></p>`, `x`, `<!--c-->`, `<span>s</span>`][next(5)];
+        html += [`<li></li>`, `<p></p>`, `x`, `<!--c-->`, `<span>s</span>`, `<li class=x></li>`][
+          next(6)
+        ];
       return html;
     };
     const edits: ((parent: Element) => void)[] = [
@@ -188,7 +244,7 @@ function replay(Constructor: typeof JSDOM, seed: number, steps: number): string[
       (parent) => parent.normalize(),
       (parent) => {
         const count = parent.childNodes.length;
-        const range = document.createRange();
+        const range = (parent.ownerDocument ?? document).createRange();
         const start = next(count + 1);
         range.setStart(parent, start);
         range.setEnd(parent, Math.min(count, start + next(4)));
@@ -211,7 +267,7 @@ function replay(Constructor: typeof JSDOM, seed: number, steps: number): string[
           parts.push(items.map((item) => (item.closest(selector) ? 1 : 0)).join(""));
         }
         // Computed style is the slowest observation, so it runs on a stride.
-        if (step % 8 === 0)
+        if (step % 8 === 0 && styled.includes(parent))
           for (const item of items) {
             const style = window.getComputedStyle(item);
             parts.push(STYLED.map((name) => style.getPropertyValue(name)).join(" "));
@@ -231,6 +287,7 @@ function replay(Constructor: typeof JSDOM, seed: number, steps: number): string[
     return observations;
   } finally {
     window.close();
+    other.close();
   }
 }
 
@@ -238,8 +295,9 @@ describe("positional selectors under random child-list edits", () => {
   it.each([1, 2, 3])(
     "match jsdom after every edit of script %i",
     (seed) => {
-      // Given: one seeded script of insert, remove, move, replace, innerHTML, replaceChildren,
-      // textContent, normalize and Range edits, replayed on both implementations.
+      // Given: one seeded script of insert, remove, move (also into another document and another
+      // Window), replace, innerHTML, replaceChildren, textContent, normalize and Range edits over
+      // children in three namespaces, replayed on both implementations.
       const steps = 500;
       // When: every positional query is observed after each edit.
       const actual = replay(JSDOM, seed, steps);
