@@ -6,6 +6,14 @@ import type { CookieJar } from "tough-cookie";
 
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
 const maxRedirects = 20;
+// https://fetch.spec.whatwg.org/#bad-port (the list jsdom 31.0.1 copies)
+const badPorts = new Set([
+  0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102,
+  103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465,
+  512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993,
+  995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668,
+  6669, 6679, 6697, 10080,
+]);
 const standardHeaderNames: Readonly<Record<string, string>> = {
   accept: "Accept",
   "accept-language": "Accept-Language",
@@ -467,6 +475,10 @@ export async function fetchResource(input: {
   bodyDecoded?: boolean;
 }> {
   let url = new URL(input.url);
+  // Like jsdom 31.0.1, only the request URL is checked, before the preflight and interceptors.
+  // An elided default port is "", not port 0.
+  if (url.port !== "" && badPorts.has(Number(url.port)))
+    throw new TypeError(`URL uses a disallowed port: ${url.port}`);
   const referringURL = input.referrer ?? input.xhr?.referrer;
   const referrer = referringURL === undefined ? undefined : new URL(referringURL).href;
   const lifetime = new AbortController();
@@ -475,6 +487,7 @@ export async function fetchResource(input: {
   const { xhr } = input;
   const policy = xhr?.fetchPolicy;
   let corsTainted = false;
+  const startedCrossOrigin = xhr !== undefined && url.origin !== xhr.origin;
   let effectiveOrigin = xhr?.origin;
   let authentication = xhr?.authentication;
   let opaqueTainted = false;
@@ -625,6 +638,16 @@ export async function fetchResource(input: {
       const next = URL.parse(location, url.href);
       if (!next || (next.protocol !== "http:" && next.protocol !== "https:"))
         throw new TypeError(`Invalid redirect URL: ${location}`);
+      // jsdom 31.0.1's condition: a cross-origin response redirecting to userinfo, when the request
+      // started cross-origin or the target is cross-origin to the document.
+      if (
+        xhr &&
+        policy?.mode !== "no-cors" &&
+        url.origin !== xhr.origin &&
+        (startedCrossOrigin || next.origin !== xhr.origin) &&
+        (next.username || next.password)
+      )
+        throw new TypeError("Userinfo forbidden in cors redirect");
       if (!location.includes("#")) next.hash = url.hash;
       if (xhr && next.origin !== url.origin) {
         if (url.origin !== xhr.origin) effectiveOrigin = "null";

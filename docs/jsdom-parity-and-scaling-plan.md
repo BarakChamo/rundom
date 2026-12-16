@@ -248,4 +248,4 @@ Measured on Node 24.22.3 through the new lab scenarios and a direct probe, singl
 ## Open questions
 
 - Should the Rust parser track be removed? It is slower on first use by the docs' own figure and carries a transport layer and seven tests.
-- Should synchronous XHR keep its 25-second cap (`synchronous-http-worker.ts` L46)? Whether jsdom has one was not verified.
+- Should synchronous XHR keep its 25-second cap (`synchronous-http-worker.ts` L46)? jsdom 31.0.1 caps it at 120 seconds (`SYNC_WORKER_TIMEOUT_MS`). Against a server that answers after 27 seconds, jsdom returned 200 and RunDOM threw `NetworkError`.

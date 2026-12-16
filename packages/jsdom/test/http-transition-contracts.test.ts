@@ -1,12 +1,17 @@
-// Checks redirect-origin state, HTTP authentication and request metadata at real local HTTP boundaries.
+// Checks redirect-origin state, HTTP authentication, request metadata, bad ports and credential
+// redirects at real local HTTP boundaries.
 import { createRequire } from "node:module";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { once } from "node:events";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { JSDOM, VirtualConsole } from "@run-dom/jsdom";
+import { JSDOM, VirtualConsole, requestInterceptor } from "@run-dom/jsdom";
 const require = createRequire(import.meta.url);
-const reference: { JSDOM: typeof JSDOM; VirtualConsole: typeof VirtualConsole } = require("jsdom");
+const reference: {
+  JSDOM: typeof JSDOM;
+  VirtualConsole: typeof VirtualConsole;
+  requestInterceptor: typeof requestInterceptor;
+} = require("jsdom");
 type XHR = InstanceType<JSDOM["window"]["XMLHttpRequest"]>;
 async function completed(request: XHR): Promise<void> {
   await new Promise<void>((resolve) => {
@@ -14,14 +19,21 @@ async function completed(request: XHR): Promise<void> {
     request.send();
   });
 }
-async function serve(handler: (request: IncomingMessage, response: ServerResponse) => void) {
+async function serve(
+  handler: (request: IncomingMessage, response: ServerResponse) => void,
+  port = 0,
+) {
   const server = createServer(handler);
-  server.listen(0, "127.0.0.1");
+  let connections = 0;
+  server.on("connection", () => connections++);
+  server.listen(port, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Expected HTTP address");
   return {
     origin: `http://127.0.0.1:${address.port}`,
+    port: address.port,
+    connections: () => connections,
     async close() {
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) =>
@@ -31,10 +43,105 @@ async function serve(handler: (request: IncomingMessage, response: ServerRespons
   };
 }
 
-describe.each([
-  { name: "RunDOM", Constructor: JSDOM, Console: VirtualConsole },
-  { name: "jsdom", Constructor: reference.JSDOM, Console: reference.VirtualConsole },
-])("$name HTTP transitions", ({ Constructor, Console }) => {
+// Fetch "bad port" members that an unprivileged local test can usually bind, tried in order.
+const badPortCandidates = [6665, 6666, 6667, 6668, 6669, 6000];
+async function serveBadPort(handler: (request: IncomingMessage, response: ServerResponse) => void) {
+  for (const port of badPortCandidates) {
+    try {
+      return await serve(handler, port);
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error)) throw error;
+    }
+  }
+  return undefined;
+}
+const noBadPort = "no Fetch bad port could be bound on 127.0.0.1";
+const allowAll = (_request: IncomingMessage, response: ServerResponse) => {
+  response.setHeader("Access-Control-Allow-Origin", "*");
+  response.setHeader("Access-Control-Allow-Headers", "*");
+  response.end("reached");
+};
+
+// Synchronous XHR blocks this thread, so its servers run in a Worker.
+async function serveInWorker() {
+  const { Worker } = await import("node:worker_threads");
+  const worker = new Worker(
+    `
+    const { parentPort } = require("node:worker_threads");
+    const http = require("node:http");
+    let badConnections = 0;
+    let targetHits = 0;
+    const allow = (response) => response.setHeader("Access-Control-Allow-Origin", "*");
+    const target = http.createServer((request, response) => { targetHits++; allow(response); response.end("reached"); });
+    const redirect = http.createServer((request, response) => {
+      allow(response);
+      response.writeHead(302, { Location: "http://u:p@127.0.0.1:" + target.address().port + "/x" }).end();
+    });
+    const bad = http.createServer((request, response) => { allow(response); response.end("reached"); });
+    bad.on("connection", () => badConnections++);
+    const listen = (server, port) => new Promise((resolve) => {
+      server.once("error", () => resolve(undefined));
+      server.listen(port, "127.0.0.1", () => resolve(server.address().port));
+    });
+    (async () => {
+      await listen(target, 0);
+      const redirectPort = await listen(redirect, 0);
+      let badPort;
+      for (const port of ${JSON.stringify(badPortCandidates)}) if ((badPort = await listen(bad, port))) break;
+      parentPort.postMessage({ badPort, redirectPort });
+    })();
+    parentPort.on("message", () => parentPort.postMessage({ badConnections, targetHits }));
+  `,
+    { eval: true },
+  );
+  const [{ badPort, redirectPort }] = await once(worker, "message");
+  return {
+    badPort: typeof badPort === "number" ? badPort : undefined,
+    redirectPort: Number(redirectPort),
+    async counts(): Promise<{ badConnections: number; targetHits: number }> {
+      worker.postMessage("counts");
+      const [counts] = await once(worker, "message");
+      return counts;
+    },
+    close: () => worker.terminate(),
+  };
+}
+
+type Listenable = {
+  addEventListener: (type: string, listener: () => void, options: { once: boolean }) => void;
+};
+function settled(element: Listenable): Promise<string> {
+  return new Promise((resolve) => {
+    element.addEventListener("load", () => resolve("load"), { once: true });
+    element.addEventListener("error", () => resolve("error"), { once: true });
+  });
+}
+async function outcome(request: XHR) {
+  const events: string[] = [];
+  for (const type of ["error", "load", "loadend"])
+    request.addEventListener(type, () => events.push(type));
+  await completed(request);
+  return { status: request.status, readyState: request.readyState, events };
+}
+const networkError = { status: 0, readyState: 4, events: ["error", "loadend"] };
+const loaded = { status: 200, readyState: 4, events: ["load", "loadend"] };
+
+const providers = [
+  {
+    name: "RunDOM",
+    Constructor: JSDOM,
+    Console: VirtualConsole,
+    intercept: requestInterceptor,
+  },
+  {
+    name: "jsdom",
+    Constructor: reference.JSDOM,
+    Console: reference.VirtualConsole,
+    intercept: reference.requestInterceptor,
+  },
+];
+
+describe.each(providers)("$name HTTP transitions", ({ Constructor, Console }) => {
   it.each(["*", "null", "document"])(
     "retains an opaque CORS origin on a remote-to-local redirect with allow %s",
     async (allow) => {
@@ -463,6 +570,328 @@ describe.each([
       }
     } finally {
       w.close();
+    }
+  });
+});
+
+// jsdom 31.0.1 refuses a Fetch bad port on the request URL only, before user interceptors run.
+describe.each(providers)("$name bad ports", ({ Constructor, Console, intercept }) => {
+  it.for(["simple", "preflighted"])(
+    "fails a %s XHR to a bad port as a network error without connecting",
+    async (kind, { skip }) => {
+      // Given: a server listens on a Fetch bad port, cross-origin to the document.
+      const bad = await serveBadPort(allowAll);
+      if (!bad) return skip(noBadPort);
+      const { window: w } = new Constructor("", {
+        url: "http://document.example/",
+        virtualConsole: new Console(),
+      });
+      try {
+        const request = new w.XMLHttpRequest();
+        request.open("GET", `${bad.origin}/x`);
+        if (kind === "preflighted") request.setRequestHeader("X-Custom", "1");
+        // When/Then: neither the preflight nor the request reaches the port.
+        expect(await outcome(request)).toEqual(networkError);
+        expect(bad.connections()).toBe(0);
+      } finally {
+        w.close();
+        await bad.close();
+      }
+    },
+  );
+
+  it("throws NetworkError from a synchronous XHR to a bad port without connecting", async ({
+    skip,
+  }) => {
+    // Given: a server on a bad port in another thread, so the blocked caller cannot deadlock it.
+    const server = await serveInWorker();
+    try {
+      if (server.badPort === undefined) return skip(noBadPort);
+      const { window: w } = new Constructor("", { url: "http://document.example/" });
+      try {
+        const request = new w.XMLHttpRequest();
+        request.open("GET", `http://127.0.0.1:${server.badPort}/x`, false);
+        // When/Then: send() throws the network error and the port sees no connection.
+        expect(() => request.send()).toThrowError(
+          expect.objectContaining({ name: "NetworkError" }),
+        );
+        expect([request.status, request.readyState]).toEqual([0, 4]);
+        expect((await server.counts()).badConnections).toBe(0);
+      } finally {
+        w.close();
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
+  it.for(["script", "stylesheet", "iframe"])(
+    "fires error for a %s subresource on a bad port without connecting",
+    async (kind, { skip }) => {
+      // Given: a document that loads subresources requests one from a bad port.
+      const bad = await serveBadPort(allowAll);
+      if (!bad) return skip(noBadPort);
+      const { window: w } = new Constructor("", {
+        url: "http://document.example/",
+        resources: "usable",
+        runScripts: "dangerously",
+        virtualConsole: new Console(),
+      });
+      try {
+        const element = w.document.createElement(kind === "stylesheet" ? "link" : kind);
+        if (element instanceof w.HTMLLinkElement) {
+          element.rel = "stylesheet";
+          element.href = `${bad.origin}/style.css`;
+        } else element.setAttribute("src", `${bad.origin}/resource`);
+        const result = settled(element);
+        const { body } = w.document;
+        if (!body) throw new Error("Expected body");
+        body.append(element);
+        // When/Then: the element reports failure and the port sees no connection.
+        expect(await result).toBe("error");
+        expect(bad.connections()).toBe(0);
+      } finally {
+        w.close();
+        await bad.close();
+      }
+    },
+  );
+
+  it("rejects fromURL for a bad port without connecting", async ({ skip }) => {
+    // Given: the main document URL names a bad port.
+    const bad = await serveBadPort(allowAll);
+    if (!bad) return skip(noBadPort);
+    try {
+      // When/Then: navigation is refused before any request.
+      await expect(Constructor.fromURL(`${bad.origin}/`)).rejects.toThrow(
+        `URL uses a disallowed port: ${bad.port}`,
+      );
+      expect(bad.connections()).toBe(0);
+    } finally {
+      await bad.close();
+    }
+  });
+
+  it("fails a WebSocket to a bad port with error and close 1006 without connecting", async ({
+    skip,
+  }) => {
+    // Given: a WebSocket URL names a bad port.
+    const bad = await serveBadPort(allowAll);
+    if (!bad) return skip(noBadPort);
+    const { window: w } = new Constructor("", { url: "http://document.example/" });
+    try {
+      const events: string[] = [];
+      // When: construction succeeds, then the connection fails asynchronously.
+      const socket = new w.WebSocket(`ws://127.0.0.1:${bad.port}/`);
+      await new Promise<void>((resolve) => {
+        socket.onerror = () => events.push("error");
+        socket.onclose = (event) => {
+          events.push(`close:${event.code}`);
+          resolve();
+        };
+      });
+      // Then: the failure is observable and the port sees no connection.
+      expect(events).toEqual(["error", "close:1006"]);
+      expect(bad.connections()).toBe(0);
+    } finally {
+      w.close();
+      await bad.close();
+    }
+  });
+
+  it("refuses a bad port before user interceptors, but not an elided default port", async () => {
+    // Given: an interceptor that would answer every request.
+    const seen: string[] = [];
+    const { window: w } = new Constructor("", {
+      url: "http://document.example/",
+      virtualConsole: new Console(),
+      resources: {
+        interceptors: [
+          intercept((request) => {
+            seen.push(request.url);
+            return new Response("intercepted", { headers: { "Access-Control-Allow-Origin": "*" } });
+          }),
+        ],
+      },
+    });
+    try {
+      const outcomes = [];
+      for (const url of ["http://127.0.0.1:6665/", "http://127.0.0.1:0/", "http://127.0.0.1:80/"]) {
+        const request = new w.XMLHttpRequest();
+        request.open("GET", url);
+        outcomes.push(await outcome(request));
+      }
+      // When/Then: explicit bad ports fail unseen; ":80" is the elided default, not port 0.
+      expect(outcomes).toEqual([networkError, networkError, loaded]);
+      expect(seen).toEqual(["http://127.0.0.1/"]);
+    } finally {
+      w.close();
+    }
+  });
+
+  it("follows a redirect to a bad port, since only the request URL is checked", async ({
+    skip,
+  }) => {
+    // Given: an allowed port redirects to a bad one.
+    const bad = await serveBadPort(allowAll);
+    if (!bad) return skip(noBadPort);
+    const badOrigin = bad.origin;
+    const start = await serve((_request, response) =>
+      response
+        .writeHead(302, { "Access-Control-Allow-Origin": "*", Location: `${badOrigin}/after` })
+        .end(),
+    );
+    const { window: w } = new Constructor("", { url: start.origin });
+    try {
+      const request = new w.XMLHttpRequest();
+      request.open("GET", `${start.origin}/start`);
+      // When/Then: jsdom 31.0.1 applies the check once, so the redirect hop connects.
+      expect(await outcome(request)).toEqual(loaded);
+      expect(bad.connections()).toBe(1);
+    } finally {
+      w.close();
+      await start.close();
+      await bad.close();
+    }
+  });
+});
+
+// Fetch HTTP-redirect fetch: a CORS-tainted redirect target may not carry credentials.
+describe.each(providers)("$name credential redirects", ({ Constructor, Console }) => {
+  async function servers() {
+    const target = await serve(allowAll);
+    const remote = await serve((request, response) => {
+      const host = (origin: string) => origin.slice("http://".length);
+      const location: Record<string, string> = {
+        "/userinfo": `http://u:p@${host(target.origin)}/x`,
+        "/username": `http://u@${host(target.origin)}/x`,
+        "/password": `http://:p@${host(target.origin)}/x`,
+        "/same-remote": `http://u:p@${host(remote.origin)}/reached`,
+        "/home-userinfo": `http://u:p@${host(local.origin)}/final`,
+        "/back": `${local.origin}/home`,
+      };
+      const next = location[request.url ?? ""];
+      response.setHeader("Access-Control-Allow-Origin", "*");
+      if (next) response.writeHead(302, { Location: next }).end();
+      else response.end(request.url === "/reached" ? "unexpected" : "remote");
+    });
+    const local = await serve((request, response) => {
+      const host = (origin: string) => origin.slice("http://".length);
+      const location: Record<string, string> = {
+        "/same-origin": `http://u:p@${host(local.origin)}/final`,
+        "/to-remote": `http://u:p@${host(target.origin)}/x`,
+        "/hop1": `${remote.origin}/userinfo`,
+        "/via-remote": `${remote.origin}/home-userinfo`,
+        "/via-remote-back": `${remote.origin}/back`,
+        "/home": `http://u:p@${host(local.origin)}/final`,
+      };
+      const next = location[request.url ?? ""];
+      response.setHeader("Access-Control-Allow-Origin", "*");
+      if (next) response.writeHead(302, { Location: next }).end();
+      else response.end("local");
+    });
+    return {
+      target,
+      remote,
+      local,
+      async close() {
+        await target.close();
+        await remote.close();
+        await local.close();
+      },
+    };
+  }
+
+  it.each([
+    ["a cross-origin response", "remote", "/userinfo"],
+    ["a cross-origin response to a username only", "remote", "/username"],
+    ["a cross-origin response to a password only", "remote", "/password"],
+    ["a cross-origin response to its own origin", "remote", "/same-remote"],
+    ["a chain tainted on hop 1", "local", "/hop1"],
+  ] as const)("fails when %s redirects to a URL with credentials", async (_case, server, path) => {
+    // Given: a CORS-tainted request is redirected to a target carrying userinfo.
+    const all = await servers();
+    const { window: w } = new Constructor("", {
+      url: `${all.local.origin}/document`,
+      virtualConsole: new Console(),
+    });
+    try {
+      const request = new w.XMLHttpRequest();
+      request.open("GET", `${all[server].origin}${path}`);
+      // When/Then: the redirect is a network error and the target is never requested.
+      expect(await outcome(request)).toEqual(networkError);
+      expect(all.target.connections()).toBe(0);
+      expect(request.responseText).toBe("");
+    } finally {
+      w.close();
+      await all.close();
+    }
+  });
+
+  it.each([
+    ["a same-origin response to its own origin", "/same-origin"],
+    ["a same-origin response to another origin", "/to-remote"],
+    ["a cross-origin hop back to the document origin", "/via-remote"],
+    ["a document-origin response after a cross-origin hop", "/via-remote-back"],
+  ])("follows %s redirecting to a URL with credentials", async (_case, path) => {
+    // Given: jsdom checks only a cross-origin response that started cross-origin or targets
+    // another origin; these redirects fall outside that rule.
+    const all = await servers();
+    const { window: w } = new Constructor("", { url: `${all.local.origin}/document` });
+    try {
+      const request = new w.XMLHttpRequest();
+      request.open("GET", `${all.local.origin}${path}`);
+      // When/Then: jsdom 31.0.1 follows it.
+      expect(await outcome(request)).toEqual(loaded);
+    } finally {
+      w.close();
+      await all.close();
+    }
+  });
+
+  it("follows a non-CORS script redirect to a URL with credentials", async () => {
+    // Given: a script element load is not a CORS-mode request.
+    const all = await servers();
+    const { window: w } = new Constructor("", {
+      url: `${all.local.origin}/document`,
+      resources: "usable",
+      runScripts: "dangerously",
+      virtualConsole: new Console(),
+    });
+    try {
+      const script = w.document.createElement("script");
+      script.setAttribute("src", `${all.remote.origin}/userinfo`);
+      const result = settled(script);
+      const { body } = w.document;
+      if (!body) throw new Error("Expected body");
+      body.append(script);
+      // When/Then: the redirect target is fetched.
+      expect(await result).toBe("load");
+      expect(all.target.connections()).toBe(1);
+    } finally {
+      w.close();
+      await all.close();
+    }
+  });
+
+  it("throws NetworkError from a synchronous cross-origin redirect to credentials", async () => {
+    // Given: servers in another thread; the redirect target carries userinfo.
+    const server = await serveInWorker();
+    try {
+      const { window: w } = new Constructor("", { url: "http://document.example/" });
+      try {
+        const request = new w.XMLHttpRequest();
+        request.open("GET", `http://127.0.0.1:${server.redirectPort}/`, false);
+        // When/Then: send() throws and the target is never requested.
+        expect(() => request.send()).toThrowError(
+          expect.objectContaining({ name: "NetworkError" }),
+        );
+        expect((await server.counts()).targetHits).toBe(0);
+      } finally {
+        w.close();
+      }
+    } finally {
+      await server.close();
     }
   });
 });
