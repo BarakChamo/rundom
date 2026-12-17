@@ -404,7 +404,10 @@ export function userAgentSiblingKey(
 ): string | undefined {
   if (context.statePseudos["focus-visible"]?.(element) === true) return;
   let key = `${element.namespaceURI}\0${element.tagName}`;
-  for (const attr of element.attrs) key += `\0${attr.namespace ?? ""}\0${attr.name}\0${attr.value}`;
+  // No user-agent selector reads `style`, so inline writes leave the key, and the matches, alone.
+  for (const attr of element.attrs)
+    if (attr.namespace || attr.name !== "style")
+      key += `\0${attr.namespace ?? ""}\0${attr.name}\0${attr.value}`;
   return key;
 }
 

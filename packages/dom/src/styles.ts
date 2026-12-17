@@ -1332,7 +1332,12 @@ type DeclarationBlock = {
   lastBorderOrder: number;
 };
 
-function createDeclarationInterface(key: symbol, views: ReturnType<typeof createDeclarationViews>) {
+type DeclarationViews = ReturnType<typeof createDeclarationViews>;
+// The private declaration classes hold no Window state and never escape, so one set per process
+// serves every Window; the Window's own views are passed where a public view is published.
+const declarationKey = Symbol();
+let sharedDeclarationInterface: ReturnType<typeof createDeclarationInterface> | undefined;
+function createDeclarationInterface(key: symbol) {
   type BaseDeclaration = DeclarationFields & {
     [index: number]: string;
     _length: number;
@@ -1571,7 +1576,6 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
     constructor(token: symbol, onChange?: (text: string) => void) {
       if (token !== key) throw new TypeError("Illegal constructor");
       super(onChange);
-      views.register(this, new.target === CSSStyleProperties);
       styleMutationOwners.set(this, mutationOperations);
     }
     #writeRevision = 0;
@@ -3057,6 +3061,7 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
     block: { names: readonly string[]; values: ReadonlyMap<string, string> };
   };
   function computedContext(
+    views: DeclarationViews,
     source: CSSStyleProperties,
     inherited?: CustomSnapshot,
     foreground?: string,
@@ -3087,22 +3092,24 @@ function createDeclarationInterface(key: symbol, views: ReturnType<typeof create
     return { style: context, ...(indices && { indices }) };
   }
   function createComputedPublisher(
+    views: DeclarationViews,
     source: CSSStyleProperties,
     inherited?: CustomSnapshot,
     foreground?: string,
   ): () => PublicDeclaration {
-    const { style, indices } = computedContext(source, inherited, foreground);
+    const { style, indices } = computedContext(views, source, inherited, foreground);
     const publish = views.freshPublisher(style, indices);
     computedContexts.set(source, publish);
     return publish;
   }
   function computedView(
+    views: DeclarationViews,
     source: CSSStyleProperties,
     inherited?: CustomSnapshot,
     foreground?: string,
   ): PublicDeclaration {
     const publish =
-      computedContexts.get(source) ?? createComputedPublisher(source, inherited, foreground);
+      computedContexts.get(source) ?? createComputedPublisher(views, source, inherited, foreground);
     return publish();
   }
   return {
@@ -6896,9 +6903,8 @@ export function createStyles(input: {
       (text) => descriptorRules().position(text),
       (style, parent) => views().positionDescriptors(style, parent),
     ));
-  const declarationKey = Symbol();
-  let declarationViews: ReturnType<typeof createDeclarationViews> | undefined;
-  function views(): ReturnType<typeof createDeclarationViews> {
+  let declarationViews: DeclarationViews | undefined;
+  function views(): DeclarationViews {
     return (declarationViews ??= createDeclarationViews({
       emptyComputed: () => {
         const empty = declaration();
@@ -6914,13 +6920,14 @@ export function createStyles(input: {
       exposeInterface: input.exposeInterface,
     }));
   }
-  let declarationClass: ReturnType<typeof createDeclarationInterface> | undefined;
   function declarationInterface() {
-    return (declarationClass ??= createDeclarationInterface(declarationKey, views()));
+    return (sharedDeclarationInterface ??= createDeclarationInterface(declarationKey));
   }
   function declaration(onChange?: (text: string) => void) {
     const { CSSStyleProperties } = declarationInterface();
-    return new CSSStyleProperties(declarationKey, onChange);
+    const style = new CSSStyleProperties(declarationKey, onChange);
+    views().register(style, true);
+    return style;
   }
   // CSS-in-JS sources can recur after eviction from the shared syntax cache.
   // Window ownership bounds key lifetime and weak values leave V8 free to reclaim every AST.
@@ -7933,7 +7940,7 @@ export function createStyles(input: {
   }
 
   function computedView(style: ComputedDeclaration): PublicDeclaration {
-    return declarationInterface().computedView(style, inheritedCustomBlocks?.get(style));
+    return declarationInterface().computedView(views(), style, inheritedCustomBlocks?.get(style));
   }
 
   type CascadeEntry = {
@@ -8027,14 +8034,16 @@ export function createStyles(input: {
     retained?: FrameOwner;
   };
   type FrameValues =
-    | { style: ComputedDeclaration; deferred?: never }
-    | { style?: never; deferred: DeferredComputed };
+    | { style: ComputedDeclaration; deferred: undefined }
+    | { style: undefined; deferred: DeferredComputed };
+  // Every field is always present, so all frames share one hidden class; optional or spread-in
+  // fields left frames in dictionary mode, which made the literal a third of a restyle.
   type ComputedFrame = {
-    reuse?: FrameRevision;
+    reuse: FrameRevision | undefined;
     winners: ReadonlyMap<string, ComputedWinner>;
     inputs: readonly CascadeInput[] | undefined;
-    formattingContainer?: true;
-    userAgentFocus?: true;
+    formattingContainer: true | undefined;
+    userAgentFocus: true | undefined;
     // Identity shared by a frame and its copies (one family), so a descendant built under one copy fits under all.
     id: number;
     // The parent frame's id, held without retaining the parent or creating a WeakRef per frame.
@@ -8045,17 +8054,17 @@ export function createStyles(input: {
     color: string;
     viewport: Viewport | undefined;
     baseURL: string | undefined;
-    focusRevision?: number | undefined;
-    substitution?: SubstitutionFrame;
+    focusRevision: number | undefined;
+    substitution: SubstitutionFrame | undefined;
     // The frame's values depend only on winners and ancestors: reusable, and not inherited.
-    staticSubstitution?: true;
-    siblingColor?: boolean;
-    registered?: boolean;
-    custom?: CustomProjection;
+    staticSubstitution: true | undefined;
+    siblingColor: boolean | undefined;
+    registered: boolean | undefined;
+    custom: CustomProjection | undefined;
     // The frame this one was copied from when its element adopted a sibling's frame.
-    family?: ComputedFrame;
+    family: ComputedFrame | undefined;
     // The derived values a deferred target resolves against, kept for inline restyles.
-    resolution?: ResolutionValues;
+    resolution: ResolutionValues | undefined;
     units: number;
     characters: number;
     declarationCharacters: number;
@@ -8319,11 +8328,13 @@ export function createStyles(input: {
       characters + (custom?.block.characters ?? 0) * 2 > 32768
     )
       return;
-    // The values differ from the source frame: no proof or family carries over. Omitting
-    // them by destructuring keeps the copy out of dictionary mode, unlike `delete`.
-    const { reuse: _reuse, focusRevision: _focusRevision, family: _family, ...kept } = previous;
+    // The values differ from the source frame: no proof or family carries over.
     return {
-      ...kept,
+      ...previous,
+      reuse: undefined,
+      focusRevision: undefined,
+      family: undefined,
+      style: undefined,
       deferred: deferComputedValues(
         winners,
         resolution,
@@ -8435,7 +8446,8 @@ export function createStyles(input: {
     const key = revision === undefined || !parent ? undefined : userAgentSiblingKey(element, input);
     if (key === undefined || !parent) return matchUserAgentRules(element, input);
     if (userAgentMatchRevision !== revision) {
-      userAgentMatchSiblings = undefined;
+      // User-agent rules never read inline style, so matches outlive revisions that only it advanced.
+      if (!onlyInlineSteps(userAgentMatchRevision, revision)) userAgentMatchSiblings = undefined;
       userAgentMatchRevision = revision;
     }
     const siblings = (userAgentMatchSiblings ??= new WeakMap());
@@ -8600,6 +8612,19 @@ export function createStyles(input: {
     return readsOf(collect(input.document)).names?.has("style") === false;
   }
 
+  /** Whether every revision after `from` up to `to` was advanced by one CSSOM inline write. */
+  function onlyInlineSteps(from: number | undefined, to: number | undefined): boolean {
+    const steps = inlineSteps;
+    return (
+      steps !== undefined &&
+      from !== undefined &&
+      to !== undefined &&
+      from >= steps.base &&
+      from < to &&
+      to === steps.base + steps.count
+    );
+  }
+
   /** Whether every revision after `proven` up to `current` was an inline write that `node` cannot see. */
   function inlineStepsSpare(
     proven: number,
@@ -8694,6 +8719,7 @@ export function createStyles(input: {
     style._global = declarationGlobals;
     prioritizeAncestor(frame);
     return declarationInterface().computedView(
+      views(),
       style,
       inheritedCustomBlocks?.get(style),
       frame.color,
@@ -9509,6 +9535,7 @@ export function createStyles(input: {
           const frame = owner && node && computedFrames.get(node)?.[owner.role];
           if (frame && frameOrder.get(frame) === owner) forgetComputedFrame(frame);
           return declarationInterface().computedContext(
+            views(),
             style,
             inheritedCustomBlocks?.get(style),
             undefined,
@@ -10256,9 +10283,12 @@ export function createStyles(input: {
         if (siblingAdopted) {
           // The owner's proof stays with the owner. A copy carries this element's proof and
           // shares the owner's immutable values, including a deferred publisher.
-          const copy: ComputedFrame = { ...previous, family: previous.family ?? previous };
-          delete copy.reuse;
-          delete copy.focusRevision;
+          const copy: ComputedFrame = {
+            ...previous,
+            family: previous.family ?? previous,
+            reuse: undefined,
+            focusRevision: undefined,
+          };
           certify(copy);
           rememberComputedFrame(element, role, copy);
           previous = copy;
@@ -10863,6 +10893,7 @@ export function createStyles(input: {
           role === "target" &&
           canDeferValues(computedWinners, attributes, viewport, documentBase)
             ? {
+                style: undefined,
                 deferred: deferComputedValues(
                   computedWinners,
                   attributes,
@@ -10881,6 +10912,7 @@ export function createStyles(input: {
                   undefined,
                   independent ? "independent" : partial,
                 ),
+                deferred: undefined,
               };
         result = resolved.style;
         let characters = 0;
@@ -10961,19 +10993,22 @@ export function createStyles(input: {
           units + inputUnits + (custom?.block.names.length ?? 0) * 2 <= 2048 &&
           characters + inputCharacters + (custom?.block.characters ?? 0) * 2 <= 32768;
         frame = {
+          // Both branches list style, then deferred, so the clone starts from one hidden class.
           ...resolved,
-          ...(formattingContainer && { formattingContainer: true as const }),
-          ...(substitution && { substitution }),
-          ...(substitution &&
+          reuse: undefined,
+          formattingContainer: formattingContainer ? true : undefined,
+          substitution: substitution || undefined,
+          staticSubstitution:
+            substitution &&
             !environmentSubstitution &&
             !registrations?.size &&
-            (!parentFrame?.substitution || parentFrame.staticSubstitution) && {
-              staticSubstitution: true as const,
-            }),
-          ...(siblingColor ? { siblingColor } : {}),
-          ...(registrations ? { registered: true } : {}),
+            (!parentFrame?.substitution || parentFrame.staticSubstitution)
+              ? true
+              : undefined,
+          siblingColor: siblingColor || undefined,
+          registered: registrations ? true : undefined,
           inputs: retainInputs ? inputs : undefined,
-          ...(userAgentFocus ? { userAgentFocus: true as const } : {}),
+          userAgentFocus: userAgentFocus ? true : undefined,
           winners: computedWinners,
           id: ++frameIds,
           parent: parentFrame?.id,
@@ -10983,8 +11018,10 @@ export function createStyles(input: {
           color,
           viewport: viewport && { ...viewport },
           baseURL: documentBase,
-          ...(custom && { custom }),
-          ...(resolved.deferred && { resolution: attributes }),
+          focusRevision: undefined,
+          custom: custom || undefined,
+          family: undefined,
+          resolution: resolved.deferred ? attributes : undefined,
           declarationCharacters,
           units: units + (retainInputs ? inputUnits : 0),
           characters: characters + (retainInputs ? inputCharacters : 0),
@@ -11150,8 +11187,33 @@ export function createStyles(input: {
       return views().liveView(
         () => {
           if (!eligible()) return;
-          if (snapshot && completedFrame(frame, node, input.styleRevision(input.document)))
-            return snapshot;
+          const revision = input.styleRevision(input.document);
+          if (snapshot && completedFrame(frame, node, revision)) return snapshot;
+          // A completed document frame proves the element is still where read() found it: moving
+          // it, or installing a shadow root above it, advances the revision. So a fresh view of an
+          // unchanged element takes computedStyle's first answer without re-deriving its scope.
+          const frames = computedFrames.get(node);
+          const known = frames?.target;
+          if (completedFrame(known, node, revision)) {
+            frame = known;
+            return (snapshot = computedFrameView(known));
+          }
+          // Likewise a user-agent snapshot stored at this revision, under computedStyle's own checks.
+          const publish =
+            !frames?.ancestor && userAgentRevision === revision
+              ? userAgentSnapshots?.get(node)
+              : undefined;
+          if (
+            publish &&
+            !scriptRegistrations &&
+            !input.isXML &&
+            !collect().length &&
+            !adopted.get(input.document)?.values.length &&
+            !input.statePseudos["focus-visible"]?.(node)
+          ) {
+            frame = undefined;
+            return (snapshot = publish());
+          }
           snapshot = read();
           frame = snapshot ? computedFrames.get(node)?.target : undefined;
           return snapshot;

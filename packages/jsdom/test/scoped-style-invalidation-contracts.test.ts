@@ -608,11 +608,12 @@ describe("computed style as style sheets are appended one at a time", () => {
 });
 
 describe("user-agent stylesheet attribute reads", () => {
-  it("should name no class, role, data-* or aria-* attribute in jsdom's default stylesheet", () => {
+  it("should name no class, role, style, data-* or aria-* attribute in jsdom's default stylesheet", () => {
     // Given: jsdom's installed default stylesheet, from which the user-agent table is generated.
     // When: its selectors are scanned for attribute and class reads.
-    // Then: none reads class, role, data-* or aria-*. The user-agent match memo and the scoped
-    // style invalidation rely on this; a jsdom upgrade that breaks it must change both.
+    // Then: none reads class, role, style, data-* or aria-*. The user-agent match memo (which
+    // also outlives inline style writes) and the scoped style invalidation rely on this; a jsdom
+    // upgrade that breaks it must change both.
     const css = readFileSync(
       join(dirname(require.resolve("jsdom")), "jsdom/browser/default-stylesheet.css"),
       "utf8",
@@ -622,7 +623,9 @@ describe("user-agent stylesheet attribute reads", () => {
       ...selectors.matchAll(/\[\s*(?:(?:\*|[^\s|\]=~^$*]*)\|(?!=))?([^\s|\]=~^$*]+)/g),
     ].map(([, name]) => name?.toLowerCase());
     expect(names.length).toBeGreaterThan(10);
-    expect(names.filter((name) => /^(?:class|role|data-|aria-)/.test(name ?? ""))).toEqual([]);
+    expect(names.filter((name) => /^(?:class|role|style|data-|aria-)/.test(name ?? ""))).toEqual(
+      [],
+    );
     expect(selectors.match(/(?:^|[\s,>+~(])[\w-]*\.[a-z_-]/gi)).toEqual(null);
   });
 });

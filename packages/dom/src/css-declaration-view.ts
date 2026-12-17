@@ -77,6 +77,20 @@ function releaseTrap(): void {
   trapView = trapTarget = undefined;
   trapReleaseQueued = false;
 }
+// Computed views carry no private slot of their own: adding one to a proxy costs about 60 ns,
+// a third of a warm getComputedStyle read. A receiver that did not come through a trap is
+// resolved by asking its proxy's own descriptor trap for this key; the trap names its target,
+// which is accepted only when that target's own proxy is the receiver, so a wrapping user proxy
+// that forwards the probe is still rejected.
+const probeKey = Symbol("declaration target");
+let probedTarget: object | undefined;
+function probedViewTarget(view: object): object | undefined {
+  probedTarget = undefined;
+  Reflect.getOwnPropertyDescriptor(view, probeKey);
+  const target = probedTarget;
+  probedTarget = undefined;
+  return target && ComputedTarget.ownedBy(target, view) ? target : undefined;
+}
 function rememberTrap(view: object, target: object): void {
   trapView = view;
   trapTarget = target;
@@ -130,6 +144,9 @@ class ComputedTarget extends SlotTarget {
   static resolve(target: object): DeclarationImplementation | undefined {
     if (!(#view in target)) return undefined;
     return target.#implementation ?? target.#resolve?.(target);
+  }
+  static ownedBy(target: object, view: object): boolean {
+    return #view in target && target.#view === view;
   }
   /** Like `resolve`, but only when `view` is the target's own proxy rather than a wrapper. */
   static own(target: object, view: object): DeclarationImplementation | undefined {
@@ -194,7 +211,8 @@ function declarationImplementation(view: object): DeclarationImplementation {
     if (own) return own;
   }
   const implementation =
-    ComputedTarget.resolve(ComputedView.target(view) ?? view) ?? implementations.get(view);
+    ComputedTarget.resolve(ComputedView.target(view) ?? probedViewTarget(view) ?? view) ??
+    implementations.get(view);
   if (!implementation) throw new TypeError("Illegal invocation");
   return implementation;
 }
@@ -316,6 +334,10 @@ function indexedHandler(
       ];
     },
     getOwnPropertyDescriptor(target, key) {
+      if (key === probeKey) {
+        probedTarget = target;
+        return undefined;
+      }
       const index = indexOf(key);
       if (index === undefined) return Reflect.getOwnPropertyDescriptor(target, key);
       const value = item(target, index);
@@ -467,7 +489,10 @@ export function createDeclarationViews(input: {
     }
     get length(): number {
       const style = receiver(this);
-      const target = ComputedView.target(this);
+      const target =
+        this === trapView && trapTarget && ComputedTarget.ownedBy(trapTarget, this)
+          ? trapTarget
+          : (ComputedView.target(this) ?? probedViewTarget(this));
       if (target && typeof computedSource(target) === "function")
         return computedNames(style).length;
       return indexedLength(style, inheritedIndices.get(style));
@@ -722,7 +747,9 @@ export function createDeclarationViews(input: {
     } finally {
       resolvingLiveSource = resolving;
     }
-    return current ? declarationImplementation(current) : (empty ??= input.emptyComputed());
+    if (!current) return (empty ??= input.emptyComputed());
+    // A live source returns a bare target while it resolves, which is its own record.
+    return ComputedTarget.resolve(current) ?? declarationImplementation(current);
   }
   const indexedNames = new WeakMap<DeclarationImplementation, readonly string[]>();
   function computedNames(style: DeclarationImplementation): readonly string[] {
@@ -770,7 +797,6 @@ export function createDeclarationViews(input: {
     if (resolvingLiveSource) return target;
     const view = new Proxy<CSSStyleProperties>(target, computedHandler);
     ComputedTarget.attach(target, view);
-    new ComputedView(view, target);
     return view;
   }
   return {
