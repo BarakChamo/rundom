@@ -60,9 +60,9 @@ export function prepareCohort(options: { from?: string | undefined } = {}): Coho
   };
   const consumers: Record<string, Record<string, string>> = {
     "run-dom": local,
-    jsdom: { jsdom: "31.0.1" },
+    jsdom: { jsdom: "31.3.0" },
     "happy-dom": { "happy-dom": "21.0.4" },
-    "turbo-dom": { "@miaskiewicz/turbo-dom": "0.8.6" },
+    "turbo-dom": { "@miaskiewicz/turbo-dom": "0.8.10" },
     tools: { zod: "4.6.7" },
   };
   for (const [name, dependencies] of Object.entries(consumers)) {
@@ -128,9 +128,9 @@ export function prepareCohort(options: { from?: string | undefined } = {}): Coho
     ),
     versions: {
       candidate: "0.0.1",
-      jsdom: "31.0.1",
+      jsdom: "31.3.0",
       happyDOM: "21.0.4",
-      turboDOM: "0.8.6",
+      turboDOM: "0.8.10",
       testingLibrary: "10.4.2",
     },
   });

@@ -60,7 +60,8 @@ fi
 [ -e "$dir/.installed" ] || { echo "run 'replay.sh setup $PROJECT' first" >&2; exit 1; }
 [ -e "$root/packages/jsdom/dist/jsdom.cjs" ] || { echo "run 'bun run build' first" >&2; exit 1; }
 timeout_bin=$(command -v timeout || command -v gtimeout) || { echo "needs coreutils timeout (macOS: brew install coreutils)" >&2; exit 1; }
-turbo="$root/packages/jsdom/node_modules/@miaskiewicz/turbo-dom/src/environment"
+# QUAL_TURBO / QUAL_REFERENCE point at other installed versions (for example the latest releases).
+turbo="${QUAL_TURBO:-$root/packages/jsdom/node_modules/@miaskiewicz/turbo-dom}/src/environment"
 
 # Runs "$@" under the budget and writes "<wall seconds> <peak RSS KiB>" to $1 on both BSD and GNU time.
 measure() {
@@ -139,7 +140,7 @@ for provider in "${providers[@]}"; do
   options=()
   case "$provider" in
     candidate) export JSDOM_ENTRY="$root/packages/jsdom/dist/jsdom.cjs";;
-    reference) JSDOM_ENTRY=$(realpath "$root/packages/jsdom/node_modules/jsdom/lib/api.js"); export JSDOM_ENTRY;;
+    reference) JSDOM_ENTRY=$(realpath "${QUAL_REFERENCE:-$root/packages/jsdom/node_modules/jsdom}/lib/api.js"); export JSDOM_ENTRY;;
     happy) export QUAL_ENV=happy-dom;;
     turbo) QUAL_ENV=$(realpath "$turbo/vitest.mjs"); export QUAL_ENV;;
     *) echo "unknown provider: $provider" >&2; exit 2;;
