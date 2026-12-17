@@ -29,6 +29,7 @@ import {
 } from "./css-reference.js";
 import {
   dependsOnWinnersOnly,
+  keepsOwnText,
   substitutionFunction,
   substitutionFrame,
   type SubstitutionFrame,
@@ -53,7 +54,13 @@ import { userAgentTable } from "./css-user-agent-rules.js";
 import { logicalCounterparts, logicalGroups, logicalPairs } from "./css-logical.js";
 import { acceptsAnchors, anchorComponents } from "./css-anchor.js";
 import { hasContextlessPercentage, serializeCSSMath } from "./css-numeric.js";
-import { directExpansion, directSpecifiedValue, reservedWords } from "./css-direct-values.js";
+import {
+  directExpansion,
+  directShorthand,
+  directSpecifiedValue,
+  reservedWords,
+  serializeRGB,
+} from "./css-direct-values.js";
 import {
   createDeclarationViews,
   type DeclarationImplementation,
@@ -2265,12 +2272,17 @@ function createDeclarationInterface(key: symbol) {
       const members = referenceShorthands().get(property)?.flat();
       if (!members || property === "all") return "";
       let text = "";
+      let important = false;
       for (const member of members) {
         const value = this._values.get(member);
         if (value === undefined) return "";
+        important ||= !!this._priorities.get(member);
         text += `${member}: ${value}${this._priorities.get(member) ? " !important" : ""}; `;
       }
-      return orderedDeclaration(text).getPropertyValue(property);
+      const direct = important
+        ? undefined
+        : directShorthand(property, (member) => this._values.get(member) ?? "");
+      return direct ?? orderedDeclaration(text).getPropertyValue(property);
     }
     // Symbol-keyed: computed contexts inherit this class through Object.create, without private slots.
     [storedPropertyValue](property: string): string {
@@ -3420,7 +3432,7 @@ function createRuleInterfaces(
   interface CSSCounterStyleRule extends Record<CounterDescriptor, string> {}
   class CSSKeyframeRule extends CSSRule<8> implements KeyframeRule {
     #keyText: string;
-    constructor(token: symbol, offsets: string, declaration: Declaration) {
+    constructor(token: symbol, offsets: string, declaration: Declaration | (() => Declaration)) {
       super(token, 8);
       ruleRecord(this).declaration = declaration;
       this.#keyText = offsets;
@@ -5489,6 +5501,7 @@ const leanKeywords = new Map<string, ReadonlySet<string>>(
     position: "static relative absolute fixed sticky",
     "box-sizing": "border-box content-box",
     "align-items": "flex-start flex-end center baseline stretch",
+    "justify-items": "normal stretch center start end flex-start flex-end baseline",
     "align-self": "auto flex-start flex-end center baseline stretch",
     "align-content": "flex-start flex-end center space-between space-around stretch",
     "justify-content": "flex-start flex-end center space-between space-around space-evenly",
@@ -5509,7 +5522,29 @@ const leanKeywords = new Map<string, ReadonlySet<string>>(
     // Every element the user-agent sheet isolates computes this on the cascade path.
     "unicode-bidi": "normal isolate isolate-override plaintext embed bidi-override",
     // Form controls declare it initial, and their children inherit it.
-    "text-transform": "none",
+    "text-transform": "none uppercase lowercase capitalize",
+    // Computed values validate the longhands of the shorthands the lean tier expands here.
+    "text-decoration-line": "none underline overline line-through",
+    "text-decoration-style": "solid",
+    "text-decoration-thickness": "auto",
+    "white-space-collapse": "collapse preserve preserve-breaks break-spaces",
+    "text-wrap-mode": "wrap nowrap",
+    "white-space-trim": "none",
+    "text-align-all": "left right center justify start end",
+    "text-align-last": "auto",
+    "list-style-type": "none disc",
+    "list-style-position": "outside inside",
+    "list-style-image": "none",
+    "baseline-source": "auto",
+    "alignment-baseline": "baseline middle text-top text-bottom",
+    "baseline-shift": "0px top bottom sub super",
+    "background-image": "none",
+    "background-attachment": "scroll",
+    "background-origin": "padding-box",
+    "background-clip": "border-box",
+    "background-blend-mode": "normal",
+    "background-repeat-x": "repeat no-repeat",
+    "background-repeat-y": "repeat no-repeat",
   }).map(([name, words]) => [name, new Set(words.split(" "))]),
 );
 // Lengths, percentages and (where accepted) unitless numbers in the spelling cssstyle stores as is.
@@ -5536,6 +5571,9 @@ const leanDimensions = new Map<string, LeanDimension>([
     [`padding-${side}`, { negative: false, number: false }] as const,
   ]),
   ["font-size", { negative: false, number: false }],
+  ...["row-gap", "column-gap"].map(
+    (name) => [name, { negative: false, number: false, keyword: "normal" }] as const,
+  ),
   ["letter-spacing", { negative: true, number: false }],
   ["line-height", { negative: false, number: true }],
   ...["top-left", "top-right", "bottom-right", "bottom-left"].map(
@@ -5616,10 +5654,65 @@ function leanEntries(
       [name, leanEdges(edges)],
     ];
   }
-  if ((name === "border-radius" && !value.includes("(")) || name === "transition")
+  if ((name === "border-radius" && !value.includes("(")) || leanExpansions.has(name))
     return directExpansion(name, value)?.entries;
+  if (name === "text-decoration" || name === "box-shadow") {
+    const expansion = directExpansion(name, value);
+    return expansion && [...expansion.entries, [name, expansion.text]];
+  }
+  if (name === "content") {
+    const content = directSpecifiedValue(name, value);
+    return content === undefined ? undefined : [[name, content]];
+  }
+  if (name === "background") {
+    // Comma-separated colors take the cssstyle path's expansion branch, the rest its layer parser.
+    const expansion = value.includes(",") ? directExpansion(name, value) : undefined;
+    if (expansion?.background)
+      return [
+        ...expansion.entries,
+        ["background-position", expansion.background.position],
+        ["background-repeat", expansion.background.repeat],
+        [name, expansion.text],
+      ];
+    const color =
+      value === "none" || value === "transparent"
+        ? "transparent"
+        : value.startsWith("#")
+          ? serializeHexColor(value)
+          : undefined;
+    return color === undefined
+      ? undefined
+      : [
+          ...leanBackgroundLayer,
+          ["background-color", color],
+          ["background-blend-mode", "normal"],
+          ["background", value === "none" ? value : color],
+        ];
+  }
   return undefined;
 }
+// Shorthands whose stored entries are exactly their direct expansion.
+const leanExpansions = new Set([
+  "transition",
+  "flex",
+  "gap",
+  "inset",
+  "text-align",
+  "white-space",
+  "vertical-align",
+  "list-style",
+  "place-items",
+]);
+// What the cssstyle path stores ahead of the color for a color-only background layer.
+const leanBackgroundLayer = [
+  ["background-image", "none"],
+  ["background-position", "0% 0%"],
+  ["background-size", "auto"],
+  ["background-repeat", "repeat"],
+  ["background-attachment", "scroll"],
+  ["background-origin", "padding-box"],
+  ["background-clip", "border-box"],
+] as const;
 
 /** The text cssstyle stores for a declaration that stores only itself, when known without it. */
 function leanStoredValue(name: string, value: string): string | undefined {
@@ -5971,11 +6064,17 @@ function parseSheet(
         if (child.type !== "Rule") continue;
         const offsets = normalizedKeyframes(generate(child.prelude));
         if (offsets === undefined) continue;
-        const style = declaration();
-        for (const entry of child.block.children) {
-          if (entry.type === "Declaration" && !entry.important)
-            style.setProperty(entry.property, generate(entry.value));
-        }
+        // Nothing internal reads keyframe declarations, so they are built on first script access;
+        // url() values keep eager parsing because their base is captured when they are set.
+        const build = (): Declaration => {
+          const style = declaration();
+          for (const entry of child.block.children) {
+            if (entry.type === "Declaration" && !entry.important)
+              style.setProperty(entry.property, generate(entry.value));
+          }
+          return style;
+        };
+        const style = generate(child.block).includes("url(") ? build() : build;
         frames.push({
           kind: "keyframe",
           view: new interfaces.CSSKeyframeRule(interfaces.key, offsets, style),
@@ -6546,21 +6645,6 @@ function createVariableResolver(lookup: (name: string) => string | undefined) {
 const initialColor = "rgb(0, 0, 0)";
 
 // CSSStyleDeclaration serializes ordinary sRGB colors in this canonical form.
-// Limit the literal path to integer channels and alpha precision with identical
-// specified and computed serialization in the CSS value implementation.
-const absoluteRGB =
-  /^rgb(a?)\((0|[1-9]\d{0,2}), ?(0|[1-9]\d{0,2}), ?(0|[1-9]\d{0,2})(?:, ?(0(?:\.\d{1,3})?|1))?\)$/;
-
-function serializeRGB(value: string): string | undefined {
-  if (!value.startsWith("rgb")) return;
-  const match = absoluteRGB.exec(value);
-  if (!match || match[0] !== value || !!match[1] !== (match[5] !== undefined)) return;
-  if (Number(match[2]) > 255 || Number(match[3]) > 255 || Number(match[4]) > 255) return;
-  const channels = `${match[2]}, ${match[3]}, ${match[4]}`;
-  const alpha = Number(match[5] ?? 1);
-  return alpha === 1 ? `rgb(${channels})` : `rgba(${channels}, ${alpha})`;
-}
-
 // Warm computed reads ask about the same frame color on every call; the check is pure.
 let lastRGBValue: string | undefined;
 let lastRGBSerialized = false;
@@ -10694,6 +10778,10 @@ export function createStyles(input: {
         let hasVariableShorthand = false;
         let usesSubstitution = false;
         let environmentSubstitution = false;
+        // A contextual longhand left out of the frame below, and a custom property reading var()
+        // or an escape, whose text the frame-free path serializes differently from jsdom.
+        let skippedFrame = false;
+        let variableCustomProperty = false;
         let tokenReaders: string[] | undefined;
 
         // Cached frames return above without allocating winner-expansion closures.
@@ -10764,9 +10852,19 @@ export function createStyles(input: {
               hasRollback = true;
 
             if (!environmentSubstitution && literal === undefined && em === undefined) {
+              // Texts that compute to themselves and CSS-wide keywords need no evaluation frame.
+              // Box-shadow and rule keywords keep it: the frame-free path adds a shadow spread and
+              // resolves an inherited currentcolor against the parent. Material UI pairs easing
+              // lists with var() colors on every transitioned element.
+              const contextual = contextualLonghand.test(name);
               const evaluated =
-                contextualLonghand.test(name) ||
+                (contextual &&
+                  !keepsOwnText(name, value) &&
+                  (/^(?:box-shadow|column-rule|row-rule)/.test(name) ||
+                    !/^(?:inherit|initial|unset)$/i.test(value))) ||
                 (value.includes("(") && usesTypedValueGrammar(name, value));
+              skippedFrame ||= contextual && !evaluated;
+              variableCustomProperty ||= name.startsWith("--") && variableSyntax.test(value);
               // var() in evaluated values and pending shorthands is checked once the
               // custom properties it reads are known.
               const tokenReader =
@@ -10934,6 +11032,8 @@ export function createStyles(input: {
               else winners.delete(name);
             }
           }
+        // Custom properties keep jsdom's text only through the frame the skipped longhand made.
+        if (skippedFrame && variableCustomProperty) usesSubstitution = true;
         const substitutionValues =
           usesSubstitution ||
           hasVariableShorthand ||

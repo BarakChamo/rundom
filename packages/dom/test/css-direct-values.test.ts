@@ -13,6 +13,7 @@ import {
   directExpansion,
   directShorthand,
   directSpecifiedValue,
+  directlyInvalid,
   genericFamilies,
 } from "../src/css-direct-values.js";
 
@@ -265,6 +266,71 @@ describe("directSpecifiedValue", () => {
     expect(accepted).toBeGreaterThan(20);
   });
 
+  it("serializes legacy -webkit-box-flex factors as the pinned reference grammar does", () => {
+    // Given: factors of every numeric shape, signs and non-numbers
+    let accepted = 0;
+    for (const text of [
+      ...numbers,
+      "1px",
+      "auto",
+      "",
+      ...keywordPlacements((keyword) => [keyword]),
+    ]) {
+      // When: the value is served directly
+      const direct = directSpecifiedValue("-webkit-box-flex", text);
+      if (direct === undefined) continue;
+      accepted++;
+      // Then: it equals the reference specified value
+      expect(direct, text).toBe(referenceSpecifiedDeclaration("-webkit-box-flex", text));
+    }
+    expect(accepted).toBeGreaterThan(12);
+  });
+
+  it("knows only values the pinned reference grammar rejects to be invalid", () => {
+    // Given: the vendor display values Emotion's prefixer emits
+    for (const value of [
+      "-ms-flexbox",
+      "-ms-inline-flexbox",
+      "-webkit-box",
+      "-webkit-flex",
+      "flex",
+    ]) {
+      // When: the direct tier is asked whether the value is invalid
+      // Then: it says so exactly where the reference grammar rejects it
+      expect(directlyInvalid("display", value), value).toBe(
+        referenceSpecifiedDeclaration("display", value) === undefined,
+      );
+    }
+  });
+
+  it("serializes keyword-only values exactly as the pinned reference grammar does", () => {
+    // Given: text-transform and text-decoration-line keywords, cased and invalid variants
+    let accepted = 0;
+    for (const name of ["text-transform", "text-decoration-line"])
+      for (const text of [
+        "none",
+        "uppercase",
+        "lowercase",
+        "capitalize",
+        "underline",
+        "overline",
+        "line-through",
+        "UPPERCASE",
+        "full-width",
+        "underline overline",
+        "blink",
+        ...keywordPlacements((keyword) => [keyword]),
+      ]) {
+        // When: the value is served directly
+        const direct = directSpecifiedValue(name, text);
+        if (direct === undefined) continue;
+        accepted++;
+        // Then: it equals the reference specified value
+        expect(direct, `${name}: ${text}`).toBe(referenceSpecifiedDeclaration(name, text));
+      }
+    expect(accepted).toBe(8);
+  });
+
   it("answers specifiedDeclaration for the values CSS-in-JS sheets declare", () => {
     // Given: the declarations that used to load the reference engine on a first computed read
     for (const [name, value] of [
@@ -348,8 +414,295 @@ describe("directExpansion", () => {
   });
 });
 
+// Values of the keyword and box shorthands CSS-in-JS emits, with near misses the direct tier must decline.
+const lengthsAndKeywords = [
+  "0",
+  "-0",
+  "8px",
+  "-2px",
+  "1.5rem",
+  "50%",
+  "10vh",
+  ".5em",
+  "1e1px",
+  "8PX",
+  "auto",
+  "Auto",
+  "none",
+  "normal",
+  "calc(1px + 2px)",
+  "var(--x)",
+  "",
+];
+const shorthandValues: Record<string, readonly string[]> = {
+  "text-align": [
+    "left",
+    "right",
+    "center",
+    "justify",
+    "start",
+    "end",
+    "match-parent",
+    "justify-all",
+    "CENTER",
+    "-webkit-center",
+  ],
+  "white-space": [
+    "normal",
+    "nowrap",
+    "pre",
+    "pre-wrap",
+    "pre-line",
+    "break-spaces",
+    "NOWRAP",
+    "collapse",
+    "preserve nowrap",
+  ],
+  "vertical-align": [
+    "baseline",
+    "middle",
+    "top",
+    "bottom",
+    "sub",
+    "super",
+    "text-top",
+    "text-bottom",
+    "center",
+    "first",
+    "middle 2px",
+    ...lengthsAndKeywords,
+  ],
+  "text-decoration": [
+    "none",
+    "underline",
+    "overline",
+    "line-through",
+    "blink",
+    "underline red",
+    "underline dotted",
+    "UNDERLINE",
+  ],
+  "list-style": ["none", "disc", "inside", "none inside", "NONE", "square"],
+  gap: [
+    ...lengthsAndKeywords,
+    ...lengthsAndKeywords.flatMap((first) =>
+      ["8px", "0", "-1px"].map((second) => `${first} ${second}`),
+    ),
+    "1px 2px 3px",
+  ],
+  inset: [
+    ...lengthsAndKeywords,
+    "0 auto",
+    "1px 2px",
+    "1px 2px 3px",
+    "1px 2px 1px",
+    "1px 2px 3px 4px",
+    "1px 2px 3px 2px",
+    "1px 1px 1px 1px",
+    "auto 0 auto 0",
+    "1px 2px 3px 4px 5px",
+    "1px  2px",
+  ],
+  flex: [
+    "none",
+    "auto",
+    "initial",
+    "0",
+    "1",
+    "2",
+    "0.5",
+    ".5",
+    "1.0",
+    "1e1",
+    "-1",
+    "-0",
+    "1 1",
+    "1 0",
+    "0 0",
+    "1 -1",
+    "1 1 auto",
+    "1 0 auto",
+    "0 0 auto",
+    "0 1 auto",
+    "1 1 0%",
+    "1 1 0px",
+    "1 1 0",
+    "1 1 100px",
+    "1 100px",
+    "100px",
+    "50%",
+    "0px",
+    "auto 1",
+    "1 auto",
+    "1 1 content",
+    "content",
+    "1 1 -1px",
+    "1 2 3",
+    "1 1 1 1",
+    "NONE",
+    "1  1",
+  ],
+  background: [
+    "none",
+    "transparent",
+    "rgb(0, 0, 255)",
+    "rgba(0, 0, 0, 0.5)",
+    "rgba(0,0,0,0.87)",
+    "rgba(0, 0, 0, 0)",
+    "rgb(300, 0, 0)",
+    "#fff",
+    "red",
+    "NONE",
+    "none red",
+    "url(a.png)",
+    "rgb(0 0 0)",
+  ],
+  overflow: [
+    "hidden",
+    "visible",
+    "auto",
+    "scroll",
+    "clip",
+    "hidden auto",
+    "auto auto",
+    "overlay",
+    "HIDDEN",
+    "hidden auto scroll",
+  ],
+  "place-items": [
+    "center",
+    "start",
+    "stretch",
+    "center start",
+    "baseline",
+    "flex-start",
+    "normal",
+    "left",
+    "center left",
+    "legacy",
+    "CENTER",
+    "center center center",
+  ],
+  "background-repeat": [
+    "repeat",
+    "no-repeat",
+    "repeat-x",
+    "repeat-y",
+    "space",
+    "round",
+    "repeat no-repeat",
+    "repeat, repeat",
+    "REPEAT",
+  ],
+  "background-position": [
+    "0% 0%",
+    "50% 50%",
+    "100% 0%",
+    "10px 20px",
+    "-1px 0%",
+    "0 0",
+    "1px",
+    "center",
+    "left top",
+    "0% 0%, 0% 0%",
+    "1px 2px 3px",
+    "1E1px 0%",
+  ],
+  "box-shadow": [
+    "none",
+    "0px 3px 1px -2px rgba(0,0,0,0.2),0px 2px 2px 0px rgba(0,0,0,0.14),0px 1px 5px 0px rgba(0,0,0,0.12)",
+    "0 1px 2px rgba(0, 0, 0, 0.2)",
+    "0 0 0 1px rgb(204, 204, 204)",
+    "inset 0 0 0 1px rgb(0, 0, 0)",
+    "0 0 1px rgba(0, 0, 0, 0)",
+    "1px 1px rgb(0, 0, 0)",
+    "0 0 -1px rgb(0, 0, 0)",
+    "0 0 0 0 rgb(0, 0, 0)",
+    "0 0 0 -0px rgb(0, 0, 0)",
+    "0 50% 1px rgb(0, 0, 0)",
+    "1em 2rem 3px rgb(0, 0, 0)",
+    "0 1px 2px #ccc",
+    "0 1px 2px red",
+    "rgb(0, 0, 0) 0 1px 2px",
+    "rgba(0, 0, 0, 0.2) 0px 3px 1px -2px, rgba(0, 0, 0, 0.14) 0px 2px 2px",
+    "rgb(204, 204, 204) 0px 0px 0px 1px inset",
+    "inset rgb(0, 0, 0) 0 1px",
+    "0 1px rgb(0, 0, 0) inset",
+    "inset 0 1px rgb(0, 0, 0) inset",
+    "rgb(0, 0, 0) 0 1px rgb(0, 0, 0)",
+    "0 1px 2px",
+    "0 1px 2px 3px 4px rgb(0, 0, 0)",
+    "0 1px 2px rgb(0, 0, 0) inset",
+    "0 1px 2px rgba(0, 0, 0, 0.2), none",
+    "NONE",
+  ],
+  transition: [
+    "none",
+    "none 1s",
+    "opacity 1s, none",
+    "all 0.2s ease",
+    "all 300ms",
+    "all",
+    "all 1s, opacity 2s",
+    "opacity 1s, all 2s",
+    "all 0s 0s",
+  ],
+};
+
+describe("directExpansion of keyword and box shorthands", () => {
+  it("expands every accepted value exactly as the pinned reference grammar does", () => {
+    // Given: each shorthand with its accepted shapes, CSS-wide keywords and near misses
+    let accepted = 0;
+    for (const [name, values] of Object.entries(shorthandValues))
+      for (const text of [...values, ...keywordPlacements((keyword) => [keyword])]) {
+        // When: the shorthand is expanded directly
+        const direct = directExpansion(name, text);
+        if (!direct) continue;
+        accepted++;
+        // Then: text and longhand entries equal the reference expansion
+        const reference = referenceExpandedDeclaration(name, text);
+        expect(direct, `${name}: ${text}`).toEqual({
+          text: reference?.text,
+          entries: reference?.entries,
+          ...(reference?.background && { background: reference.background }),
+        });
+      }
+    expect(accepted).toBeGreaterThan(90);
+  });
+
+  it("serializes content strings and keywords as the pinned reference grammar does", () => {
+    // Given: content values Emotion and MUI emit, with escapes and quotes the tier declines
+    let accepted = 0;
+    for (const text of [
+      '""',
+      "''",
+      '"a"',
+      "'a b'",
+      "none",
+      "normal",
+      "NONE",
+      "'it\\'s'",
+      `"it's"`,
+      `'say "hi"'`,
+      '"\\201C"',
+      "attr(title)",
+      '"a" "b"',
+      "counter(x)",
+      ...keywordPlacements((keyword) => [keyword]),
+    ]) {
+      // When: the value is served directly
+      const direct = directSpecifiedValue("content", text);
+      if (direct === undefined) continue;
+      accepted++;
+      // Then: it equals the reference specified value
+      expect(direct, text).toBe(referenceSpecifiedDeclaration("content", text));
+    }
+    expect(accepted).toBe(6);
+  });
+});
+
 describe("directShorthand", () => {
-  it("serializes border-radius and transition from longhands exactly as the pinned reference grammar does", () => {
+  it("serializes shorthands from longhands exactly as the pinned reference grammar does", () => {
     // Given: longhand sets produced by expanding every corpus value, plus computed-style texts
     const sets: [string, Map<string, string>][] = [];
     for (const [name, values] of [
@@ -360,6 +713,77 @@ describe("directShorthand", () => {
         const expanded = referenceExpandedDeclaration(name, value);
         if (expanded) sets.push([name, new Map(expanded.entries)]);
       }
+    for (const [name, values] of Object.entries(shorthandValues))
+      for (const value of values) {
+        const expanded = referenceExpandedDeclaration(name, value);
+        if (expanded) sets.push([name, new Map(expanded.entries)]);
+      }
+    // Longhand sets no single shorthand value produces.
+    for (const [name, entries] of [
+      [
+        "flex",
+        [
+          ["flex-grow", "1"],
+          ["flex-shrink", "1"],
+          ["flex-basis", "0px"],
+        ],
+      ],
+      [
+        "gap",
+        [
+          ["row-gap", "8px"],
+          ["column-gap", "normal"],
+        ],
+      ],
+      [
+        "text-align",
+        [
+          ["text-align-all", "center"],
+          ["text-align-last", "right"],
+        ],
+      ],
+      [
+        "white-space",
+        [
+          ["white-space-collapse", "collapse"],
+          ["text-wrap-mode", "wrap"],
+          ["white-space-trim", "discard-before"],
+        ],
+      ],
+      [
+        "vertical-align",
+        [
+          ["baseline-source", "first"],
+          ["alignment-baseline", "baseline"],
+          ["baseline-shift", "0px"],
+        ],
+      ],
+      [
+        "list-style",
+        [
+          ["list-style-position", "inside"],
+          ["list-style-image", "none"],
+          ["list-style-type", "none"],
+        ],
+      ],
+      [
+        "text-decoration",
+        [
+          ["text-decoration-line", "underline"],
+          ["text-decoration-thickness", "2px"],
+          ["text-decoration-style", "solid"],
+          ["text-decoration-color", "currentcolor"],
+        ],
+      ],
+      [
+        "background-repeat",
+        [
+          ["background-repeat-x", "space"],
+          ["background-repeat-y", "round"],
+        ],
+      ],
+    ] as const)
+      sets.push([name, new Map(entries)]);
     sets.push([
       "transition",
       new Map([

@@ -3,7 +3,7 @@
 import { createRequire } from "node:module";
 import type { DefaultTreeAdapterTypes as Raw } from "parse5";
 
-import { directEasingList } from "./css-direct-values.js";
+import { directEasingList, directExpansion, serializeRGB } from "./css-direct-values.js";
 import type { RegisteredProperty } from "./css-reference.js";
 
 const require = createRequire(import.meta.url);
@@ -147,6 +147,51 @@ const contextKeyword = /\d(?:\.\d+)?em\b|currentcolor|inherit|initial|unset|reve
 // direction, which the key does not carry.
 const flowRelativeEdge = /(?:^|[\s,(=\0])(?:(?:block|inline|x|y)-)?(?:start|end)(?=$|[\s,)\0])/i;
 const resolvedText = new Map<string, string>();
+// Shadow lists of px lengths, rgb() colors and positions compute to their own text (same tests).
+const ownShadowList: Readonly<Record<string, RegExp>> = {
+  "box-shadow-offset": /^none$|^(?:(?!-0px)-?(?:0|[1-9]\d{0,3})(?:\.\d{0,4}[1-9])?px(?:, | |$))+$/,
+  "box-shadow-blur": /^(?:(?:0|[1-9]\d{0,3})(?:\.\d{0,4}[1-9])?px(?:, |$))+$/,
+  "box-shadow-spread": /^(?:(?!-0px)-?(?:0|[1-9]\d{0,3})(?:\.\d{0,4}[1-9])?px(?:, |$))+$/,
+  "box-shadow-position": /^(?:(?:outset|inset)(?:, |$))+$/,
+};
+
+/**
+ * Whether a contextual longhand's declared text is its computed value on the frame-free path
+ * too, so declaring it does not by itself need an evaluation frame.
+ */
+export function keepsOwnText(name: string, text: string): boolean {
+  return name === "transition-timing-function"
+    ? directEasingList(text) === text
+    : (ownComputedValues.get(name)?.has(text) ?? false);
+}
+
+/** Whether a declared text computes to itself in any context, so a first read builds no frame. */
+function computesToItself(name: string, text: string): boolean {
+  if (keepsOwnText(name, text)) return true;
+  if (name === "box-shadow") {
+    const expansion = text === "none" ? undefined : directExpansion(name, text);
+    return (
+      expansion?.text === text &&
+      expansion.entries.every(([longhand, value]) => computesToItself(longhand, value))
+    );
+  }
+  if (name === "box-shadow-color")
+    return text.split(/, (?=rgb)/).every((part) => serializeRGB(part) === part);
+  return ownShadowList[name]?.test(text) ?? false;
+}
+
+// Declared texts that compute to themselves in any context, so a first read builds no frame.
+// Pinned against the substitution path and jsdom by css-direct-values-contracts.test.ts.
+const ownComputedValues = new Map<string, ReadonlySet<string>>(
+  Object.entries({
+    "font-style": "normal italic",
+    "background-size": "auto cover contain",
+    "background-image": "none",
+    "background-position-x": "0% 50% 100%",
+    "background-position-y": "0% 50% 100%",
+    "list-style-image": "none",
+  }).map(([name, words]) => [name, new Set(words.split(" "))]),
+);
 
 function contextFreeKey(
   name: string,
@@ -233,6 +278,7 @@ export function substitutionFrame(
         const easing = directEasingList(text);
         if (easing !== undefined) return easing;
       }
+      if (text !== undefined && computesToItself(name, text)) return text;
       const key =
         text === undefined
           ? undefined

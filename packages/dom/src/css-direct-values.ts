@@ -18,6 +18,8 @@ type Accepts = {
 };
 const length: Accepts = { negative: true, percent: true, unitless: false };
 const nonNegative: Accepts = { negative: false, percent: true, unitless: false };
+const negativeLength: Accepts = { negative: true, percent: false, unitless: false };
+const nonNegativeLength: Accepts = { negative: false, percent: false, unitless: false };
 const dimensionProperties = new Map<string, Accepts>([
   ["font-size", nonNegative],
   ["letter-spacing", { negative: true, percent: false, unitless: false }],
@@ -111,9 +113,46 @@ function serializeFamilyList(value: string): string | undefined {
   return families.join(", ");
 }
 
+// Limit the literal path to integer channels and alpha precision with identical
+// specified and computed serialization in the CSS value implementation.
+const absoluteRGB =
+  /^rgb(a?)\((0|[1-9]\d{0,2}), ?(0|[1-9]\d{0,2}), ?(0|[1-9]\d{0,2})(?:, ?(0(?:\.\d{1,3})?|1))?\)$/;
+
+/** Serializes an integer-channel rgb()/rgba() literal, or returns undefined to decline. */
+export function serializeRGB(value: string): string | undefined {
+  if (!value.startsWith("rgb")) return;
+  const match = absoluteRGB.exec(value);
+  if (!match || match[0] !== value || !!match[1] !== (match[5] !== undefined)) return;
+  if (Number(match[2]) > 255 || Number(match[3]) > 255 || Number(match[4]) > 255) return;
+  const channels = `${match[2]}, ${match[3]}, ${match[4]}`;
+  const alpha = Number(match[5] ?? 1);
+  return alpha === 1 ? `rgb(${channels})` : `rgba(${channels}, ${alpha})`;
+}
+
+// A string of printable ASCII without quotes or backslashes, which the reference reprints in double quotes.
+const plainString =
+  /^(?:"([\x20\x21\x23-\x26\x28-\x5b\x5d-\x7e]*)"|'([\x20\x21\x23-\x26\x28-\x5b\x5d-\x7e]*)')$/;
+
+function serializeContent(value: string): string | undefined {
+  if (value === "none" || value === "normal") return value;
+  const quoted = plainString.exec(value);
+  return quoted ? `"${quoted[1] ?? quoted[2]}"` : undefined;
+}
+
+// Keyword-only values the reference reprints as written.
+const keywordValues = new Map<string, ReadonlySet<string>>([
+  ["text-transform", new Set(["none", "uppercase", "lowercase", "capitalize"])],
+  ["text-decoration-line", new Set(["none", "underline", "overline", "line-through"])],
+]);
+
 /** Returns the reference's specified serialization of a declaration value, or undefined to decline. */
 export function directSpecifiedValue(name: string, value: string): string | undefined {
+  if (keywordValues.get(name)?.has(value)) return value;
   if (name === "font-family") return serializeFamilyList(value);
+  if (name === "content") return serializeContent(value);
+  // Emotion's prefixer writes flex-grow under this legacy name too.
+  if (name === "-webkit-box-flex") return serializeFactor(value);
+  if (name === "transition-timing-function") return directEasingList(value);
   const accepts = dimensionProperties.get(name);
   return accepts && serializeDimension(value, accepts);
 }
@@ -135,7 +174,12 @@ function simplifySides(sides: readonly string[]): string {
   return kept.join(" ");
 }
 
-export type DirectExpansion = { text: string; entries: [string, string][] };
+export type DirectExpansion = {
+  text: string;
+  entries: [string, string][];
+  /** For background, the layer's position and repeat as the reference serializes them. */
+  background?: { position: string; repeat: string };
+};
 
 function expandBorderRadius(value: string): DirectExpansion | undefined {
   const parts = value.trim().split(/[ \t\n]+/);
@@ -206,7 +250,7 @@ function readTransition(layer: string): [string, string, string, string, string]
   let property = "all";
   const first = tokens[0];
   if (first !== undefined && transitionName.test(first) && !first.startsWith("cubic-bezier(")) {
-    if (reservedTransitionNames.has(first)) return undefined;
+    if (first !== "all" && first !== "none" && reservedTransitionNames.has(first)) return undefined;
     property = first;
     at++;
   }
@@ -306,16 +350,397 @@ function serializeTransition(read: (name: string) => string): string | undefined
  */
 export function directShorthand(name: string, read: (name: string) => string): string | undefined {
   if (name === "transition") return serializeTransition(read);
-  if (name !== "border-radius") return undefined;
+  if (name !== "border-radius") return roundTripShorthand(name, read);
   const corners = radiusLonghands.map(read);
   if (!corners.every((corner) => serializeDimension(corner, nonNegative) === corner))
     return undefined;
   return simplifySides(corners);
 }
 
+const textAligns = new Set(["left", "right", "center", "justify", "start", "end"]);
+// white-space keyword to its white-space-collapse and text-wrap-mode longhands.
+const whiteSpaces = new Map([
+  ["normal", ["collapse", "wrap"]],
+  ["nowrap", ["collapse", "nowrap"]],
+  ["pre", ["preserve", "nowrap"]],
+  ["pre-wrap", ["preserve", "wrap"]],
+  ["pre-line", ["preserve-breaks", "wrap"]],
+  ["break-spaces", ["break-spaces", "wrap"]],
+]);
+const alignmentBaselines = new Set(["baseline", "middle", "text-top", "text-bottom"]);
+const baselineShifts = new Set(["top", "bottom", "sub", "super"]);
+const overflows = new Set(["visible", "hidden", "clip", "scroll", "auto"]);
+// Keywords both align-items and justify-items accept.
+const placeKeywords = new Set([
+  "normal",
+  "stretch",
+  "center",
+  "start",
+  "end",
+  "flex-start",
+  "flex-end",
+  "baseline",
+]);
+// Values the reference grammar rejects although cssstyle's does too, so neither needs loading.
+const invalidValues = new Map([["display", new Set(["-ms-flexbox"])]]);
+
+/** Whether the reference grammar is known to reject a declaration value. */
+export function directlyInvalid(name: string, value: string): boolean {
+  return invalidValues.get(name)?.has(value) ?? false;
+}
+
+// One background layer's repeat keyword to its two axes.
+const backgroundRepeats = new Map([
+  ...["repeat", "no-repeat", "space", "round"].map((word) => [word, [word, word]] as const),
+  ["repeat-x", ["repeat", "no-repeat"]],
+  ["repeat-y", ["no-repeat", "repeat"]],
+]);
+const decorationLines = new Set(["none", "underline", "overline", "line-through"]);
+const flexNumber = new RegExp(`^${number}$`);
+
+/** A non-negative flex factor in the reference's spelling. */
+function serializeFactor(text: string | undefined): string | undefined {
+  if (text === undefined || !flexNumber.test(text)) return undefined;
+  const value = Number(text);
+  return value < 0 || Object.is(value, -0) ? undefined : serializeNumber(value);
+}
+
+/** A flex basis: auto or a non-negative length with a unit (a unitless zero declines). */
+function serializeBasis(text: string | undefined): string | undefined {
+  if (text === "auto") return text;
+  return text === undefined || !/[a-z%]$/i.test(text)
+    ? undefined
+    : serializeDimension(text, nonNegative);
+}
+
+function expandFlex(parts: readonly string[]): DirectExpansion | undefined {
+  const [first, second, third] = parts;
+  if (parts.length === 1 && first === "none")
+    return {
+      text: "0 0 auto",
+      entries: [
+        ["flex-basis", "auto"],
+        ["flex-grow", "0"],
+        ["flex-shrink", "0"],
+      ],
+    };
+  let grow: string | undefined = "1";
+  let shrink: string | undefined = "1";
+  let basis: string | undefined = "0%";
+  if (parts.length === 1 && first === "auto") basis = "auto";
+  else if (parts.length === 1) {
+    grow = serializeFactor(first);
+    if (grow === undefined) [grow, basis] = ["1", serializeBasis(first)];
+  } else if (parts.length === 2) {
+    grow = serializeFactor(first);
+    shrink = serializeFactor(second);
+    if (shrink === undefined) [shrink, basis] = ["1", serializeBasis(second)];
+  } else if (parts.length === 3)
+    [grow, shrink, basis] = [
+      serializeFactor(first),
+      serializeFactor(second),
+      serializeBasis(third),
+    ];
+  else return undefined;
+  if (grow === undefined || shrink === undefined || basis === undefined) return undefined;
+  return {
+    text: `${grow} ${shrink} ${basis}`,
+    entries: [
+      ["flex-grow", grow],
+      ["flex-shrink", shrink],
+      ["flex-basis", basis],
+    ],
+  };
+}
+
+/** One to `limit` space-separated components, each served by `serialize`. */
+function components(
+  value: string,
+  limit: number,
+  serialize: (text: string) => string | undefined,
+): string[] | undefined {
+  const parts = value.split(" ");
+  if (parts.length > limit) return undefined;
+  const served: string[] = [];
+  for (const part of parts) {
+    const text = serialize(part);
+    if (text === undefined) return undefined;
+    served.push(text);
+  }
+  return served;
+}
+
+function expandKeywordShorthand(name: string, value: string): DirectExpansion | undefined {
+  if (name === "text-align" && textAligns.has(value))
+    return {
+      text: value,
+      entries: [
+        ["text-align-all", value],
+        ["text-align-last", "auto"],
+      ],
+    };
+  const whiteSpace = name === "white-space" ? whiteSpaces.get(value) : undefined;
+  if (whiteSpace)
+    return {
+      text: value,
+      entries: [
+        ["white-space-collapse", whiteSpace[0]!],
+        ["text-wrap-mode", whiteSpace[1]!],
+        ["white-space-trim", "none"],
+      ],
+    };
+  if (name === "vertical-align") {
+    const shift = baselineShifts.has(value) ? value : serializeDimension(value, length);
+    const alignment = alignmentBaselines.has(value) ? value : "baseline";
+    if (shift === undefined && !alignmentBaselines.has(value)) return undefined;
+    return {
+      // A zero shift is the initial value, which the reference omits.
+      text: shift === undefined || shift === "0px" ? alignment : shift,
+      entries: [
+        ["baseline-source", "auto"],
+        ["alignment-baseline", alignment],
+        ["baseline-shift", shift ?? "0px"],
+      ],
+    };
+  }
+  if (name === "text-decoration" && decorationLines.has(value))
+    return {
+      text: value,
+      entries: [
+        ["text-decoration-line", value],
+        ["text-decoration-thickness", "auto"],
+        ["text-decoration-style", "solid"],
+        ["text-decoration-color", "currentcolor"],
+      ],
+    };
+  if (name === "overflow") {
+    const [x, y = x] =
+      components(value, 2, (part) => (overflows.has(part) ? part : undefined)) ?? [];
+    if (x === undefined || y === undefined) return undefined;
+    return {
+      text: x === y ? x : `${x} ${y}`,
+      entries: [
+        ["overflow-x", x],
+        ["overflow-y", y],
+      ],
+    };
+  }
+  if (name === "place-items") {
+    const [align, justify = align] =
+      components(value, 2, (part) => (placeKeywords.has(part) ? part : undefined)) ?? [];
+    if (align === undefined || justify === undefined) return undefined;
+    return {
+      text: align === justify ? align : `${align} ${justify}`,
+      entries: [
+        ["align-items", align],
+        ["justify-items", justify],
+      ],
+    };
+  }
+  const repeat = name === "background-repeat" ? backgroundRepeats.get(value) : undefined;
+  if (repeat)
+    return {
+      text: value,
+      entries: [
+        ["background-repeat-x", repeat[0]!],
+        ["background-repeat-y", repeat[1]!],
+      ],
+    };
+  if (name === "list-style" && value === "none")
+    return {
+      text: value,
+      entries: [
+        ["list-style-position", "outside"],
+        ["list-style-image", "none"],
+        ["list-style-type", "none"],
+      ],
+    };
+  return undefined;
+}
+
+/** One shadow layer of 2-4 lengths, an rgb() color and maybe inset, as [color, offset, blur, spread, position, text]. */
+function readShadow(layer: string): string[] | undefined {
+  const parts = layer.trim().match(/rgba?\([^)]*\)|[^ \t\n]+/g) ?? [];
+  // The keyword and the color may each lead or trail the lengths.
+  const inset = parts[0] === "inset" || parts.at(-1) === "inset";
+  if (parts[0] === "inset") parts.shift();
+  else if (parts.at(-1) === "inset") parts.pop();
+  const color = serializeRGB((parts[0]?.startsWith("rgb") ? parts.shift() : parts.pop()) ?? "");
+  if (color === undefined || parts.length < 2 || parts.length > 4) return undefined;
+  const lengths: string[] = [];
+  for (const [index, part] of parts.entries()) {
+    const text = serializeDimension(part, index === 2 ? nonNegativeLength : negativeLength);
+    if (text === undefined) return undefined;
+    lengths.push(text);
+  }
+  const [x = "", y = "", blur = "0px", spread = "0px"] = lengths;
+  // The reference omits a zero spread, and a zero blur before it.
+  const shown = spread !== "0px" ? [blur, spread] : blur !== "0px" ? [blur] : [];
+  const text = [color, x, y, ...shown, ...(inset ? ["inset"] : [])].join(" ");
+  return [color, `${x} ${y}`, blur, spread, inset ? "inset" : "outset", text];
+}
+
+function expandBoxShadow(value: string): DirectExpansion | undefined {
+  if (value === "none")
+    return {
+      text: value,
+      entries: [
+        ["box-shadow-color", "transparent"],
+        ["box-shadow-offset", "none"],
+        ["box-shadow-blur", "0px"],
+        ["box-shadow-spread", "0px"],
+        ["box-shadow-position", "outset"],
+      ],
+    };
+  const layers: string[][] = [];
+  for (const text of value.split(/,(?![^(]*\))/)) {
+    const layer = readShadow(text);
+    if (!layer) return undefined;
+    layers.push(layer);
+  }
+  const list = (index: number) => layers.map((layer) => layer[index]).join(", ");
+  return {
+    text: list(5),
+    entries: [
+      ["box-shadow-color", list(0)],
+      ["box-shadow-offset", list(1)],
+      ["box-shadow-blur", list(2)],
+      ["box-shadow-spread", list(3)],
+      ["box-shadow-position", list(4)],
+    ],
+  };
+}
+
 /** Returns the reference's expansion of a shorthand value, or undefined to decline. */
 export function directExpansion(name: string, value: string): DirectExpansion | undefined {
   if (name === "border-radius") return expandBorderRadius(value);
   if (name === "transition") return expandTransition(value);
-  return undefined;
+  if (name === "box-shadow") return expandBoxShadow(value);
+  if (name === "flex") return expandFlex(value.split(" "));
+  if (name === "gap") {
+    const gaps = components(value, 2, (part) => serializeDimension(part, nonNegative));
+    const [row, column = row] = gaps ?? [];
+    if (row === undefined || column === undefined) return undefined;
+    return {
+      text: row === column ? row : `${row} ${column}`,
+      entries: [
+        ["row-gap", row],
+        ["column-gap", column],
+      ],
+    };
+  }
+  if (name === "inset") {
+    const edges = components(value, 4, (part) =>
+      part === "auto" ? part : serializeDimension(part, length),
+    );
+    const [top, right = top, bottom = top, left = right] = edges ?? [];
+    if (top === undefined || right === undefined || bottom === undefined || left === undefined)
+      return undefined;
+    const sides = [top, right, bottom, left];
+    return {
+      text: simplifySides(sides),
+      entries: [
+        ["top", top],
+        ["right", right],
+        ["bottom", bottom],
+        ["left", left],
+      ],
+    };
+  }
+  if (name === "background") {
+    // A color-only layer; images, positions and hex colors decline.
+    const color = value === "none" || value === "transparent" ? "transparent" : serializeRGB(value);
+    if (color === undefined) return undefined;
+    return {
+      // The reference prints a transparent-only layer as none.
+      text: color === "transparent" ? "none" : color,
+      entries: [
+        ["background-image", "none"],
+        ["background-position-x", "0%"],
+        ["background-position-y", "0%"],
+        ["background-size", "auto"],
+        ["background-repeat-x", "repeat"],
+        ["background-repeat-y", "repeat"],
+        ["background-attachment", "scroll"],
+        ["background-origin", "padding-box"],
+        ["background-clip", "border-box"],
+        ["background-color", color],
+        ["background-blend-mode", "normal"],
+      ],
+      background: { position: "0% 0%", repeat: "repeat" },
+    };
+  }
+  if (name === "background-position") {
+    // One layer of two lengths or percentages with units; keywords and single values decline.
+    const axes = components(value, 2, (part) =>
+      /[a-z%]$/i.test(part) ? serializeDimension(part, length) : undefined,
+    );
+    const [x, y] = axes ?? [];
+    if (x === undefined || y === undefined) return undefined;
+    return {
+      text: `${x} ${y}`,
+      entries: [
+        ["background-position-x", x],
+        ["background-position-y", y],
+      ],
+    };
+  }
+  return expandKeywordShorthand(name, value);
+}
+
+/** The one text each shorthand would print for its longhands, before the round-trip check. */
+function shorthandCandidate(name: string, read: (name: string) => string): string | undefined {
+  switch (name) {
+    case "text-decoration":
+      return read("text-decoration-line");
+    case "text-align":
+      return read("text-align-all");
+    case "list-style":
+      return read("list-style-type");
+    case "white-space": {
+      const pair = `${read("white-space-collapse")} ${read("text-wrap-mode")}`;
+      for (const [keyword, longhands] of whiteSpaces)
+        if (longhands.join(" ") === pair) return keyword;
+      return undefined;
+    }
+    case "vertical-align": {
+      const shift = read("baseline-shift");
+      return shift === "0px" ? read("alignment-baseline") : shift;
+    }
+    case "gap":
+      return read("row-gap") === read("column-gap")
+        ? read("row-gap")
+        : `${read("row-gap")} ${read("column-gap")}`;
+    case "inset":
+      return simplifySides(["top", "right", "bottom", "left"].map(read));
+    case "flex":
+      return `${read("flex-grow")} ${read("flex-shrink")} ${read("flex-basis")}`;
+    case "overflow":
+      return read("overflow-x") === read("overflow-y")
+        ? read("overflow-x")
+        : `${read("overflow-x")} ${read("overflow-y")}`;
+    case "place-items":
+      return read("align-items") === read("justify-items")
+        ? read("align-items")
+        : `${read("align-items")} ${read("justify-items")}`;
+    case "background-position":
+      return `${read("background-position-x")} ${read("background-position-y")}`;
+    case "background-repeat":
+      for (const [keyword, [x, y]] of backgroundRepeats)
+        if (x === read("background-repeat-x") && y === read("background-repeat-y")) return keyword;
+      return undefined;
+    default:
+      return undefined;
+  }
+}
+
+/** A shorthand rebuilt from its longhands, kept only when expanding it reproduces every longhand. */
+function roundTripShorthand(name: string, read: (name: string) => string): string | undefined {
+  const candidate = shorthandCandidate(name, read);
+  const expansion = candidate ? directExpansion(name, candidate) : undefined;
+  return expansion !== undefined &&
+    expansion.text === candidate &&
+    expansion.entries.every(([child, text]) => read(child) === text)
+    ? candidate
+    : undefined;
 }

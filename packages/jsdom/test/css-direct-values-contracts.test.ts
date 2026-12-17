@@ -1,6 +1,9 @@
 // Pins that values served by the direct CSS tier compute exactly as the general substitution path computes them.
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";
+import { createRequire } from "node:module";
+
+const { JSDOM: ReferenceJSDOM }: { JSDOM: typeof JSDOM } = createRequire(import.meta.url)("jsdom");
 
 const easings = [
   "ease",
@@ -45,6 +48,71 @@ describe("direct CSS tier", () => {
       }
     } finally {
       window.close();
+    }
+  });
+
+  it("computes texts that resolve without a frame as the substitution path and jsdom do", () => {
+    // Given: declarations whose computed value the tier answers from their text, each declared
+    // directly and through a custom property, plus near misses it must leave to the frame
+    const shadows = [
+      "0px 3px 1px -2px rgba(0,0,0,0.2),0px 2px 2px 0px rgba(0,0,0,0.14),0px 1px 5px 0px rgba(0,0,0,0.12)",
+      "0 1px 2px rgba(0, 0, 0, 0.05)",
+      "inset 0 0 0 1px rgb(0, 0, 0)",
+      "0 0 1px rgba(0, 0, 0, 0)",
+      "0 1px 2px 0.5px rgb(1, 2, 3)",
+      "0 1em 2px rgb(0, 0, 0)",
+      "0 1px 2px #ccc",
+      "0 1px 2px currentcolor",
+      "none",
+    ];
+    const declarations: (readonly [string, string, readonly string[]])[] = [
+      ...["normal", "italic", "oblique"].map((v) => ["font-style", v, ["font-style"]] as const),
+      ...["auto", "cover", "contain", "10px"].map(
+        (v) => ["background-size", v, ["background-size"]] as const,
+      ),
+      ["background-image", "none", ["background-image"]],
+      ["list-style-image", "none", ["list-style-image"]],
+      ...["0% 0%", "50% 50%", "100% 0%", "left top", "10px 2em"].map(
+        (v) =>
+          ["background-position", v, ["background-position-x", "background-position-y"]] as const,
+      ),
+      ["background", "rgb(1, 2, 3)", ["background-size", "background-position-x"]],
+      ...shadows.map(
+        (v) =>
+          [
+            "box-shadow",
+            v,
+            [
+              "box-shadow",
+              "box-shadow-color",
+              "box-shadow-offset",
+              "box-shadow-blur",
+              "box-shadow-spread",
+              "box-shadow-position",
+            ],
+          ] as const,
+      ),
+    ];
+    const rules = declarations
+      .map(([name, value], i) => `#d${i}{${name}:${value}}#v${i}{--e:${value};${name}:var(--e)}`)
+      .join("");
+    const markup = `<style>${rules}</style>${declarations.map((_, i) => `<i id="d${i}"></i><i id="v${i}"></i>`).join("")}`;
+    const ours = new JSDOM(markup).window;
+    const theirs = new ReferenceJSDOM(markup).window;
+    try {
+      for (const [i, [name, value, reads]] of declarations.entries())
+        for (const read of reads) {
+          // When: the computed value is read directly, through var() and in jsdom 31.0.1
+          const value_ = (window: typeof ours, id: string) =>
+            window.getComputedStyle(window.document.getElementById(id)!).getPropertyValue(read);
+          const direct = value_(ours, `d${i}`);
+          // Then: all three agree
+          expect(direct, `${name}: ${value} -> ${read}`).toBe(value_(ours, `v${i}`));
+          expect(direct, `${name}: ${value} -> ${read} (jsdom)`).toBe(value_(theirs, `d${i}`));
+        }
+    } finally {
+      ours.close();
+      theirs.close();
     }
   });
 

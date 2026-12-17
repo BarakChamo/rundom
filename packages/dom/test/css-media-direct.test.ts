@@ -35,7 +35,48 @@ const admitted = [
   ]),
 ];
 
+const discrete = [
+  "hover: hover",
+  "hover: none",
+  "any-hover: none",
+  "any-hover: hover",
+  "pointer: fine",
+  "pointer: coarse",
+  "pointer: none",
+  "any-pointer: coarse",
+  "prefers-reduced-motion: reduce",
+  "prefers-reduced-motion: no-preference",
+  "forced-colors: active",
+  "forced-colors: none",
+];
+admitted.push(
+  ...discrete.flatMap((feature) => [`(${feature})`, `( ${feature.replace(": ", ":")} )`]),
+  // Boolean context and conjunctions, as toast libraries such as sonner write them.
+  ...[
+    "hover",
+    "any-hover",
+    "pointer",
+    "any-pointer",
+    "prefers-reduced-motion",
+    "forced-colors",
+  ].map((name) => `(${name})`),
+  "( hover )",
+  "(hover:none) and (pointer:coarse)",
+  "(hover: none) and (pointer: fine)",
+  "(hover: hover)  and  (pointer: fine) and (prefers-reduced-motion)",
+  "(prefers-reduced-motion: reduce) and (hover)",
+);
+
 const deferred = [
+  "(hover: banana)",
+  "(HOVER: none)",
+  "screen and (hover: none)",
+  "(hover: none) and (pointer: banana)",
+  "(hover: none) and (orientation: landscape)",
+  "(hover: none) and (min-width: 1px)",
+  "(hover: none) or (pointer: fine)",
+  "(hover:)",
+  "(prefers-color-scheme)",
   "(MIN-WIDTH:1PX)",
   "(min-width:.5px)",
   "(min-width:-1px)",

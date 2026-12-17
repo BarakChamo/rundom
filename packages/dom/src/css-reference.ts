@@ -1,7 +1,12 @@
 // Loads the pinned upstream CSS grammar on demand for declarations outside cssstyle's coverage.
 import { createRequire } from "node:module";
 
-import { directExpansion, directShorthand, directSpecifiedValue } from "./css-direct-values.js";
+import {
+  directExpansion,
+  directlyInvalid,
+  directShorthand,
+  directSpecifiedValue,
+} from "./css-direct-values.js";
 import { canonicalDirectSelector } from "./selector-parser.js";
 
 const require = createRequire(import.meta.url);
@@ -73,6 +78,7 @@ const specifiedValues = new Map<string, string | undefined>();
  * draw random numbers are never remembered.
  */
 export function specifiedDeclaration(name: string, value: string): string | undefined {
+  if (directlyInvalid(name, value)) return undefined;
   const direct = directSpecifiedValue(name, value);
   if (direct !== undefined) return direct;
   return referenceSpecifiedDeclaration(name, value);
@@ -148,6 +154,8 @@ export function serializeDeclarationBlock(
   text: string,
   pending?: ReadonlyMap<string, ShorthandSource>,
 ): string {
+  const direct = pending?.size ? undefined : directDeclarationBlock(text);
+  if (direct !== undefined) return direct;
   const { declarations } = parseBlock(text);
   return detachedDeclaration(
     pending?.size
@@ -157,6 +165,111 @@ export function serializeDeclarationBlock(
         })
       : declarations,
   ).cssText;
+}
+
+// One `name: value[ !important];` entry of a block RunDOM wrote itself; values hold at most one
+// level of parentheses and no strings, escapes or semicolons.
+const blockEntry =
+  /(?:^| )(--[\w-]+|[a-z][a-z-]*): ((?:[^;"'\\()]|\([^;"'\\()]*\))*?)( !important)?;/y;
+type ShorthandEntry = { name: string; longhands: readonly string[] };
+let shorthandsByLonghand: Map<string, ShorthandEntry[]> | undefined;
+const shorthandNames = new Set<string>();
+
+/** jsdom's shorthands per longhand, in its table order (getShorthandMetadata's byLonghand). */
+function shorthandIndex(): ReadonlyMap<string, readonly ShorthandEntry[]> {
+  if (shorthandsByLonghand) return shorthandsByLonghand;
+  const shorthands: ReadonlyMap<
+    string,
+    readonly (readonly string[])[]
+  > = require("rundom-css-reference/lib/jsdom/living/css/properties/shorthands.js");
+  shorthandsByLonghand = new Map();
+  for (const [name, groups] of shorthands) {
+    shorthandNames.add(name);
+    const longhands = groups.flat();
+    for (const longhand of longhands) {
+      let list = shorthandsByLonghand.get(longhand);
+      if (!list) shorthandsByLonghand.set(longhand, (list = []));
+      list.push({ name, longhands });
+    }
+  }
+  return shorthandsByLonghand;
+}
+
+/** jsdom's outline text for the longhands `outline: none` stores; other outlines decline. */
+function initialOutline(read: (name: string) => string): string | undefined {
+  return read("outline-width") === "medium" &&
+    read("outline-style") === "none" &&
+    read("outline-color") === "currentcolor"
+    ? "currentcolor"
+    : undefined;
+}
+
+/**
+ * jsdom's declaration block serialization (serialize.js serializeDeclarationBlock) for blocks of
+ * stored longhands whose completed shorthands the direct tier serializes, or undefined to decline.
+ * It declines wherever jsdom would consult logical groups or a shorthand serializer it lacks.
+ */
+function directDeclarationBlock(text: string): string | undefined {
+  const byLonghand = shorthandIndex();
+  const declarations: { name: string; value: string; important: boolean }[] = [];
+  blockEntry.lastIndex = 0;
+  // Each match consumes at least one character, so the loop ends with the text.
+  while (blockEntry.lastIndex < text.length) {
+    const entry = blockEntry.exec(text);
+    const name = entry?.[1];
+    // jsdom's parse would drop a name it does not define and expand a shorthand.
+    if (
+      !entry?.[2] ||
+      !name ||
+      (!name.startsWith("--") && (!longhandDefinition(name) || shorthandNames.has(name)))
+    )
+      return undefined;
+    declarations.push({ name, value: entry[2], important: !!entry[3] });
+  }
+  const byName = new Map(declarations.map(({ name }, index) => [name, index]));
+  if (byName.size !== declarations.length) return undefined;
+  const serialized = new Set<string>();
+  const attempted = new Set<ShorthandEntry>();
+  const list: string[] = [];
+  declarations: for (const [index, { name, value, important }] of declarations.entries()) {
+    if (serialized.has(name)) continue;
+    const suffix = important ? " !important;" : ";";
+    shorthands: for (const shorthand of byLonghand.get(name) ?? []) {
+      const { longhands } = shorthand;
+      if (
+        shorthand.name === "size" ||
+        longhands.length < 2 ||
+        longhands.length > declarations.length ||
+        attempted.has(shorthand)
+      )
+        continue;
+      attempted.add(shorthand);
+      let last = index;
+      for (const longhand of longhands) {
+        const at = byName.get(longhand);
+        if (
+          at === undefined ||
+          serialized.has(longhand) ||
+          declarations[at]!.important !== important
+        )
+          continue shorthands;
+        last = Math.max(last, at);
+      }
+      // jsdom checks logical groups for declarations the shorthand would move past.
+      for (let i = index + 1; i < last; i++)
+        if (!longhands.includes(declarations[i]!.name)) return undefined;
+      const read = (longhand: string) => declarations[byName.get(longhand)!]!.value;
+      const shorthandValue =
+        shorthand.name === "outline" ? initialOutline(read) : directShorthand(shorthand.name, read);
+      if (shorthandValue === undefined) return undefined;
+      list.push(`${shorthand.name}: ${shorthandValue}${suffix}`);
+      for (const longhand of longhands) serialized.add(longhand);
+      continue declarations;
+    }
+    list.push(`${name}: ${value}${suffix}`);
+    serialized.add(name);
+  }
+  return list.join(" ");
 }
 
 /** Expands a shorthand and serializes it from all of its longhands in declaration order. */
@@ -366,10 +479,15 @@ export function parseContainerConditions(
  * Returns the reference serialization of a selector list, or undefined when it is invalid.
  * Lists in the direct grammar are serialized without loading the reference engine.
  */
+// A -moz-, -ms- or -o- pseudo, which the reference grammar never defines; outside forgiving
+// lists (and escapes) it makes the whole list invalid.
+const undefinedVendorPseudo = /:(?:-moz-|-ms-|-o-)/i;
+
 export function canonicalSelectorList(
   text: string,
   namespaces?: ReadonlyMap<string, string>,
 ): string | undefined {
+  if (undefinedVendorPseudo.test(text) && !/[(\\]/.test(text)) return undefined;
   return (
     (namespaces?.size ? undefined : canonicalDirectSelector(text)) ??
     referenceSelectorList(text, namespaces)
@@ -448,8 +566,52 @@ const directMedia = new RegExp(
 );
 const directFeature = new RegExp(directFeatureSource, "g");
 
-/** Parses a lowercase query of px width/height ranges for the default 1024x768 device, or returns undefined. */
+// Discrete features whose value the reference matches against a fixed answer: [valid values, match].
+const discreteFeatures = new Map<string, readonly [ReadonlySet<string>, string]>(
+  Object.entries({
+    hover: ["hover none", "hover"],
+    "any-hover": ["hover none", "hover"],
+    pointer: ["none coarse fine", "fine"],
+    "any-pointer": ["none coarse fine", "fine"],
+    "prefers-reduced-motion": ["no-preference reduce", "no-preference"],
+    "forced-colors": ["none active", "none"],
+  } as const).map(([name, [words, match]]) => [name, [new Set(words.split(" ")), match]]),
+);
+// A conjunction of discrete features, each with a value or in boolean context, as toast and
+// drawer libraries write them: `(hover: none) and (pointer: coarse)`, `(prefers-reduced-motion)`.
+const directDiscreteSource = String.raw`\(\s*([a-z-]+)\s*(?::\s*([a-z-]+)\s*)?\)`;
+const directDiscrete = new RegExp(
+  String.raw`^\s*${directDiscreteSource}(?:\s+and\s+${directDiscreteSource})*\s*$`,
+);
+const directDiscreteFeature = new RegExp(directDiscreteSource, "g");
+// The value each discrete feature's boolean context treats as false.
+const falseInBooleanContext = new Set(["none", "no-preference"]);
+
+/** Serializes and matches a conjunction of known discrete features, or returns undefined. */
+function directDiscreteQuery(text: string): { media: string; matches: boolean } | undefined {
+  if (!directDiscrete.test(text)) return;
+  let matches = true;
+  const features: string[] = [];
+  for (const [, name = "", value] of text.matchAll(directDiscreteFeature)) {
+    const feature = discreteFeatures.get(name);
+    if (!feature) return;
+    const [values, device] = feature;
+    if (value === undefined) {
+      features.push(`(${name})`);
+      matches &&= !falseInBooleanContext.has(device);
+    } else {
+      if (!values.has(value)) return;
+      features.push(`(${name}: ${value})`);
+      matches &&= value === device;
+    }
+  }
+  return { media: features.join(" and "), matches };
+}
+
+/** Parses a lowercase query of px width/height ranges or of discrete features for the default 1024x768 device, or returns undefined. */
 export function directMediaQuery(text: string): { media: string; matches: boolean } | undefined {
+  const discrete = directDiscreteQuery(text);
+  if (discrete) return discrete;
   const query = directMedia.exec(text);
   if (!query) return;
   const type = query[1]?.replace(/\s+/, " ");

@@ -145,6 +145,96 @@ describe("RunDOM start-up loading", () => {
     expect(counts).toEqual({ forks: 0, parsers: 0 });
   });
 
+  it("computes Emotion and Material UI output for test-tool reads without the reference engine", () => {
+    // Given: a fresh process per checked-in Emotion and Material UI sheet, one element per class
+    const longhands = [
+      ...["display", "visibility", "opacity", "pointer-events", "color", "background-color"],
+      ...["cursor", "position", "font-size", "font-weight", "text-transform", "box-shadow"],
+      ...["text-align-all", "white-space-collapse", "text-decoration-line", "vertical-align"],
+      ...["flex-grow", "flex-basis", "row-gap", "justify-items", "overflow-x", "content"],
+    ];
+    for (const name of ["emotion", "mui"]) {
+      const fixture = fileURLToPath(new URL(`./fixtures/css-in-js/${name}.css`, import.meta.url));
+      const output = execFileSync(
+        process.execPath,
+        [
+          "--input-type=commonjs",
+          "-e",
+          `
+          const { basename } = require("node:path");
+          const css = require("node:fs").readFileSync(${JSON.stringify(fixture)}, "utf8");
+          const { JSDOM } = require(${JSON.stringify(entry)});
+          const classes = new Set([...css.matchAll(/\\.([\\w-]+)/g)].map((match) => match[1]));
+          const { window } = new JSDOM(
+            "<style>" + css + "</style>" +
+              [...classes].map((name) => '<div class="' + name + '"><span>x</span></div>').join(""),
+          );
+          // When: every listed longhand of every element is read
+          let reads = 0;
+          for (const element of window.document.querySelectorAll("body *")) {
+            const style = window.getComputedStyle(element);
+            for (const name of ${JSON.stringify(longhands)}) if (style.getPropertyValue(name)) reads++;
+          }
+          const artifacts = Object.keys(require.cache).map((path) => basename(path));
+          process.stdout.write(JSON.stringify({ reads, artifacts }));
+          `,
+        ],
+        { encoding: "utf8", timeout: 30000 },
+      );
+      const { reads, artifacts } = JSON.parse(output) as { reads: number; artifacts: string[] };
+      // Then: values were read and the reference engine artifact was never loaded
+      expect(reads, name).toBeGreaterThan(200);
+      expect(artifacts, name).not.toContain("css-reference.cjs");
+    }
+  });
+
+  it("serves a toast sheet, easing lists and inline overlay writes without the reference engine", () => {
+    // Given: a fresh process with a sonner-shaped sheet (keyframes, discrete media conjunctions),
+    // Material UI easing beside var() colors, and the inline writes of modals and toggle groups
+    const sheet =
+      ":root{--c:rgb(1, 2, 3)}[data-sonner-toast]{opacity:0;transition:transform .4s,opacity .4s;color:var(--c)}@keyframes swipe-out{from{transform:translateY(var(--y));opacity:1}to{transform:translateY(100%);opacity:0}}@media (hover:none) and (pointer:coarse){[data-sonner-toast]{left:0}}@media (prefers-reduced-motion){[data-sonner-toast]{transition:none}}@media (hover){[data-sonner-toast]{right:0}}.b{transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);color:var(--c);font-style:inherit}";
+    const output = execFileSync(
+      process.execPath,
+      [
+        "--input-type=commonjs",
+        "-e",
+        `
+        const { basename } = require("node:path");
+        const { JSDOM } = require(${JSON.stringify(entry)});
+        const { window } = new JSDOM(
+          '<style>${sheet}</style><ol><li data-sonner-toast id="t"></li></ol><button class="b" id="b">x</button><div id="o"></div>',
+        );
+        // When: computed styles are read and overlay styles are written and serialized
+        const document = window.document;
+        const toast = window.getComputedStyle(document.getElementById("t"));
+        const button = window.getComputedStyle(document.getElementById("b"));
+        const values = [toast.color, toast.left, toast.right, button.color, button.transitionTimingFunction];
+        const overlay = document.getElementById("o").style;
+        overlay.overflowX = "hidden";
+        overlay.overflowY = "auto";
+        overlay.transitionProperty = "opacity";
+        overlay.transitionDuration = "150ms";
+        overlay.outlineStyle = "none";
+        values.push(overlay.cssText);
+        const artifacts = Object.keys(require.cache).map((path) => basename(path));
+        process.stdout.write(JSON.stringify({ values, artifacts }));
+        `,
+      ],
+      { encoding: "utf8", timeout: 30000 },
+    );
+    const { values, artifacts } = JSON.parse(output) as { values: string[]; artifacts: string[] };
+    // Then: the values are jsdom's and the reference engine artifact was never loaded
+    expect(values).toEqual([
+      "rgb(1, 2, 3)",
+      "auto",
+      "0px",
+      "rgb(1, 2, 3)",
+      "cubic-bezier(0.4, 0, 0.2, 1)",
+      "overflow: hidden auto; transition-property: opacity; transition-duration: 150ms; outline-style: none;",
+    ]);
+    expect(artifacts).not.toContain("css-reference.cjs");
+  });
+
   it("defers node:assert, node:fs/promises and node:stream/web past Window creation", () => {
     // Given: a fresh process running what a component test file does at start
     // When: the facade is required and a Window with a stylesheet is created
