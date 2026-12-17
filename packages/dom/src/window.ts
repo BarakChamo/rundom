@@ -221,19 +221,30 @@ function firstQueryDescendant({
   matches: (node: Raw.Element) => boolean;
   skipPackedText: boolean;
 }): Raw.Element | undefined {
-  const pending = root.childNodes.toReversed();
-  // Each finite ordinary-tree edge is visited once; private matching cannot invoke author callbacks.
-  while (pending.length) {
-    const node = pending.pop();
+  // Private matching cannot invoke author callbacks, so live child spans stay stable. Resuming
+  // parent spans, rather than stacking every child, stops at an early match in a wide list.
+  const parents: Raw.ChildNode[][] = [];
+  const offsets: number[] = [];
+  let children = root.childNodes;
+  for (let index = 0; ; index++) {
+    if (index >= children.length) {
+      const parent = parents.pop();
+      const offset = offsets.pop();
+      if (!parent || offset === undefined) return undefined;
+      children = parent;
+      index = offset;
+      continue;
+    }
+    const node = children[index];
     if (!node || !tree.isElementNode(node)) continue;
     if (matches(node)) return node;
     if (skipPackedText && packedLeafText(node) !== undefined) continue;
-    for (let position = node.childNodes.length - 1; position >= 0; position--) {
-      const child = node.childNodes[position];
-      if (child) pending.push(child);
-    }
+    if (!node.childNodes.length) continue;
+    parents.push(children);
+    offsets.push(index);
+    children = node.childNodes;
+    index = -1;
   }
-  return undefined;
 }
 
 function collectQueryDescendants<T>({
@@ -366,6 +377,16 @@ let plainElementName: string | undefined;
 
 function attribute(element: Raw.Element, name: string): string | null {
   return element.attrs.find((attr) => !attr.namespace && attr.name === name)?.value ?? null;
+}
+
+// Same result as attribute(node, "id") without allocating a predicate per element.
+function ownIdAttribute(node: Raw.Element): string | null {
+  const attrs = node.attrs;
+  for (let index = 0; index < attrs.length; index++) {
+    const attr = attrs[index];
+    if (attr && !attr.namespace && attr.name === "id") return attr.value;
+  }
+  return null;
 }
 
 function reflectedLong(element: Raw.Element, name: string, fallback: number): number {
@@ -2304,7 +2325,7 @@ function firstAttributeInOrdinaryTree({
     const node = parent.childNodes[position++];
     visited++;
     if (!node || !tree.isElementNode(node)) continue;
-    if (kind === "id" ? attribute(node, "id") === name : hasClass(node, name)) return node;
+    if (kind === "id" ? ownIdAttribute(node) === name : hasClass(node, name)) return node;
     if (skipPackedText && packedLeafText(node) !== undefined) {
       visited++;
       continue;
@@ -3509,8 +3530,14 @@ function buildWindow(
   let documentIdLookups = 0;
   // Every removal clears this before the node leaves, so the strong reference never keeps a removed node.
   let earlyDocumentId: { id: string; node: Raw.Element; revision: number } | undefined;
-  let documentIdIndex: Map<string, Raw.Element> | undefined;
+  // A null entry records an absent key. Deleting and re-adding one key grows V8's hash chain for
+  // it until the next rehash, which made toggling one element's presence linear in the index.
+  let documentIdIndex: Map<string, Raw.Element | null> | undefined;
+  let absentDocumentIds = 0;
   let dirtyDocumentIds: Set<string> | undefined;
+  // Keys that may have more than one holder. Any other indexed key has exactly one, so removing it
+  // proves the key absent; keys awaiting repair never have an index entry.
+  let sharedDocumentIds: Set<string> | undefined;
   let computedStyleRevision = 0;
   let stylesheetDiscoveryRevision = 0;
   let namedRevision = 0;
@@ -3519,11 +3546,26 @@ function buildWindow(
   let documentNameIndices: WeakMap<Raw.Document, Map<string, Raw.Element[]>> | undefined;
   type QueryIndex = NonNullable<ReturnType<typeof createQueryIndex>>;
   type QueryIndexState =
-    | { kind: "pending"; misses: number }
-    | { kind: "ready"; index: QueryIndex | null };
+    // `small` is the structure stamp of the last miss once an index built here was too small to
+    // keep across structure changes; misses there count only within one tree generation.
+    | { kind: "pending"; misses: number; small?: number | undefined }
+    // `idle` counts structure changes applied since a query last drew candidates from the index.
+    | { kind: "ready"; index: QueryIndex | null; idle: number };
   let queryIndices: WeakMap<Raw.ParentNode, QueryIndexState> | undefined;
+  // Selectors that an index answered only with broad buckets: they walk without admission misses.
+  const broadSelectors = new Set<string>();
+  // The document's admission state lives outside the WeakMap and is reused: attribute churn
+  // resets the indices before every query, and a fresh WeakMap per query outweighs a walk's share.
+  const documentQueryState = {
+    kind: "pending" as const,
+    misses: 0,
+    small: undefined as number | undefined,
+  };
+  let documentQueryPending = false;
   let indexedRoots = 0;
   let indexedEntries = 0;
+  // Ready states holding an index; zero lets structure changes skip the ancestor walk.
+  let builtIndices = 0;
   type QueryVector =
     | readonly Element[]
     | { records: ElementSequence; members?: Members<Element> | undefined };
@@ -3602,8 +3644,127 @@ function buildWindow(
   }
   function resetQueryIndices(): void {
     queryIndices = undefined;
+    documentQueryPending = false;
     indexedRoots = 0;
     indexedEntries = 0;
+    builtIndices = 0;
+  }
+  /** The last element in tree order of element's inclusive subtree. */
+  function lastInclusiveElement(element: Raw.Element): Raw.Element {
+    let last = element;
+    // Each step descends one level of the finite tree.
+    for (let children = last.childNodes; children.length; children = last.childNodes) {
+      let child: Raw.Element | undefined;
+      for (let index = children.length - 1; index >= 0 && !child; index--) {
+        const candidate = children[index];
+        if (candidate && tree.isElementNode(candidate)) child = candidate;
+      }
+      if (!child) break;
+      last = child;
+    }
+    return last;
+  }
+  /** The element before node in tree order inside root, excluding root. */
+  function elementBefore(node: Raw.ChildNode, root: Raw.ParentNode): Raw.Element | undefined {
+    const parent = node.parentNode;
+    if (!parent) return undefined;
+    const siblings = parent.childNodes;
+    for (let index = positionOf(siblings, node) - 1; index >= 0; index--) {
+      const sibling = siblings[index];
+      if (sibling && tree.isElementNode(sibling)) return lastInclusiveElement(sibling);
+    }
+    return parent !== root && tree.isElementNode(parent) ? parent : undefined;
+  }
+  /** The element after node's subtree in tree order inside root. */
+  function elementAfter(node: Raw.ChildNode, root: Raw.ParentNode): Raw.Element | undefined {
+    // Each step climbs one level towards root, an ancestor of node.
+    for (let current: Raw.ChildNode = node; current !== root;) {
+      const parent: Raw.ParentNode | null = current.parentNode;
+      if (!parent) return undefined;
+      const siblings = parent.childNodes;
+      for (let index = positionOf(siblings, current) + 1; index < siblings.length; index++) {
+        const sibling = siblings[index];
+        if (sibling && tree.isElementNode(sibling)) return sibling;
+      }
+      if (parent === root || !("parentNode" in parent)) return undefined;
+      current = parent;
+    }
+    return undefined;
+  }
+  const queryIndexStack: Raw.Element[] = [];
+  // Below this many elements, updating an index costs more than the walks it saves.
+  const keptQueryIndexMembers = 128;
+  /**
+   * Applies adjacent children of parent that just entered it (`entered`) or just left it to every
+   * built query index at or above parent, so a structure change need not drop them. An index that
+   * cannot follow is dropped alone.
+   */
+  function updateQueryIndices(
+    parent: Raw.ParentNode,
+    nodes: readonly Raw.ChildNode[],
+    entered: boolean,
+  ): void {
+    if (!queryIndices || !builtIndices || !nodes.some(tree.isElementNode)) return;
+    let elements: Raw.Element[] | undefined;
+    for (let root: Raw.ParentNode | null = parent; root; root = treeParent(root, false)) {
+      const state = queryIndices.get(root);
+      // An oversized tree keeps linear traversal until the indices are next reset.
+      if (state?.kind !== "ready" || !state.index) continue;
+      const index = state.index;
+      const small = index.members() < keptQueryIndexMembers;
+      // An index no query draws on stops paying for its upkeep: about a rebuild's worth of
+      // changes later it goes, and the next misses admit it afresh.
+      if (small || ++state.idle > Math.max(64, index.members() >> 2)) {
+        // Small trees walk cheaply: admission there needs two misses with no structure change.
+        queryIndices.set(
+          root,
+          small ? { kind: "pending", misses: 0, small: -1 } : { kind: "pending", misses: 0 },
+        );
+        indexedEntries -= index.entries();
+        builtIndices--;
+        continue;
+      }
+      if (!elements) {
+        elements = [];
+        // No author code runs during this walk, so one retained stack serves every call.
+        const pending = queryIndexStack;
+        for (let position = nodes.length - 1; position >= 0; position--) {
+          const node = nodes[position];
+          if (node && tree.isElementNode(node)) pending.push(node);
+        }
+        while (pending.length) {
+          const element = pending.pop();
+          if (!element) continue;
+          elements.push(element);
+          pushElementChildren(pending, element.childNodes);
+        }
+      }
+      const before = index.entries();
+      const first = nodes[0];
+      const last = nodes[nodes.length - 1];
+      const previous = entered && first ? elementBefore(first, root) : undefined;
+      if (!entered) index.remove(elements);
+      else if (
+        !first ||
+        !last ||
+        // A first child hugs its following sibling, anything else its preceding element.
+        !index.insert(
+          elements,
+          previous,
+          elementAfter(last, root),
+          previous === first.parentNode ? "before" : "after",
+        )
+      ) {
+        // Ordinals ran out between two neighbours, or the entry budget did: number afresh.
+        const rebuilt = createQueryIndex(descendants(root)) ?? null;
+        if (!rebuilt) builtIndices--;
+        queryIndices.set(root, { kind: "ready", index: rebuilt, idle: state.idle });
+        indexedEntries += (rebuilt?.entries() ?? 0) - before;
+        continue;
+      }
+      indexedEntries += index.entries() - before;
+    }
+    if (indexedEntries > 65536) resetQueryIndices();
   }
   function forgetQueryResults(): void {
     queryResults = undefined;
@@ -3633,8 +3794,11 @@ function buildWindow(
       "text",
     ]),
   };
-  /** Records a change. `"everything"` stands for a change of unknown extent, such as parser output. */
-  function noteChange(kind: ChangeKind | "everything"): void {
+  /**
+   * Records a change. `"everything"` stands for a change of unknown extent, such as parser output.
+   * `queryIndicesKept` says the caller already applied a structure change to the query indices.
+   */
+  function noteChange(kind: ChangeKind | "everything", queryIndicesKept = false): void {
     changes++;
     if (kind === "everything") {
       for (const each of ["id", "class", "attributePresence", "anyAttributeValue", "text"] as const)
@@ -3647,11 +3811,11 @@ function buildWindow(
     }
     changeEpochs.bump("structure");
     // Every member list, index and remembered query reads child lists, so they go at once and
-    // removed nodes are not kept.
+    // removed nodes are not kept, unless the change was applied to the query indices in place.
     liveMembers = undefined;
     boundStart = undefined;
     tablePositions = undefined;
-    resetQueryIndices();
+    if (kind === "everything" || !queryIndicesKept) resetQueryIndices();
     forgetQueryResults();
   }
   /**
@@ -3709,8 +3873,10 @@ function buildWindow(
     styleChanged = true,
     // What changed, for the change counters; "recorded" when the caller already noted it.
     changed = "everything" as ChangeKind | "everything" | "recorded",
+    // True when the caller applied its structure change to the query indices (updateQueryIndices).
+    queryIndicesKept = false,
   } = {}): void {
-    if (changed !== "recorded") noteChange(changed);
+    if (changed !== "recorded") noteChange(changed, queryIndicesKept);
     if (styleChanged) computedStyleRevision++;
     revision++;
     if (stylesheetMembershipChanged) {
@@ -3935,26 +4101,37 @@ function buildWindow(
   }
 
   type SelectorPredicate = (element: Raw.Element) => boolean;
-  type SelectorCaches = {
-    html: Map<string, SelectorPredicate>;
-    xml: Map<string, SelectorPredicate>;
-  };
+  /** How selectors match in a document: XML, HTML, or HTML in quirks mode. */
+  type SelectorKind = "xml" | "html" | "quirks";
+  type SelectorCaches = Record<SelectorKind, Map<string, SelectorPredicate>>;
   // Cache predicates, never matching results. Separating namespace modes avoids
   // allocating a prefixed key on every repeated selector call.
-  const selectorPredicates: SelectorCaches = { html: new Map(), xml: new Map() };
+  const selectorPredicates: SelectorCaches = { html: new Map(), xml: new Map(), quirks: new Map() };
   const scopedSelectorPredicates = new WeakMap<Raw.Node, SelectorCaches>();
+
+  /**
+   * jsdom's `compatMode`: an HTML document without a doctype child is "BackCompat", whatever mode
+   * the parser chose, and its selectors match ids and classes ASCII case-insensitively.
+   */
+  function quirksDocument(document: Raw.Document): boolean {
+    return !document.childNodes.some(tree.isDocumentTypeNode) && !xmlDocuments.has(document);
+  }
+
+  function selectorKind(node: Raw.Node): SelectorKind {
+    if (xmlDocumentFor(node)) return "xml";
+    return quirksDocument(ownerRecord(node)) ? "quirks" : "html";
+  }
 
   function selectorPredicate(
     selector: string,
-    isXML: boolean,
+    kind: SelectorKind,
     scope?: Raw.Node,
   ): SelectorPredicate {
     // Shared entries are exclusively scope-independent, so a hit needs no string
     // classification or receiver-specific cache lookup.
-    const sharedCache = isXML ? selectorPredicates.xml : selectorPredicates.html;
-    const shared = sharedCache.get(selector);
+    const shared = selectorPredicates[kind].get(selector);
     if (shared) return shared;
-    return compileSelectorPredicate(selector, isXML, scope);
+    return compileSelectorPredicate(selector, kind, scope);
   }
 
   function selectorStructure(node: Raw.Node): ChangeDependency | undefined {
@@ -3966,9 +4143,10 @@ function buildWindow(
 
   function compileSelectorPredicate(
     selector: string,
-    isXML: boolean,
+    kind: SelectorKind,
     scope?: Raw.Node,
   ): SelectorPredicate {
+    const isXML = kind === "xml";
     const dependsOnScope =
       selector.includes("\\") ||
       selector.includes("&") ||
@@ -3976,16 +4154,16 @@ function buildWindow(
     let caches = selectorPredicates;
     if (dependsOnScope && scope) {
       const known = scopedSelectorPredicates.get(scope);
-      caches = known ?? { html: new Map(), xml: new Map() };
+      caches = known ?? { html: new Map(), xml: new Map(), quirks: new Map() };
       if (!known) scopedSelectorPredicates.set(scope, caches);
     }
-    const cache = isXML ? caches.xml : caches.html;
+    const cache = caches[kind];
     const known = cache.get(selector);
     if (known) return known;
     selector = ownedString(selector);
     const query = selector.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "");
     let compiled: SelectorPredicate;
-    const subject = simpleSubjectAttribute(query);
+    const subject = kind !== "quirks" && simpleSubjectAttribute(query);
     if (query === "*") compiled = () => true;
     else if (subject) {
       const { name, attribute: kind } = subject;
@@ -4002,6 +4180,7 @@ function buildWindow(
         DOMException,
         structure: selectorStructure,
         ...(dependsOnScope && scope ? { scope } : {}),
+        ...(kind === "quirks" ? { quirks: true } : {}),
       });
     // Untrusted selectors cannot grow retained strings without a fixed bound.
     if (
@@ -4024,30 +4203,59 @@ function buildWindow(
     // Adoption preserves original wrappers, but the destination owns subsequent invalidation.
     if (owningRealm(root) !== token) return undefined;
     const hints = queryCandidateHints(selector);
-    if (!hints) return undefined;
-    let state = queryIndices?.get(root);
-    if (state?.kind === "ready") return state.index?.select(hints);
+    if (!hints || broadSelectors.has(selector)) return undefined;
+    let state =
+      queryIndices?.get(root) ??
+      (root === source && documentQueryPending ? documentQueryState : undefined);
+    if (state?.kind === "ready") {
+      const candidates = state.index?.select(hints);
+      if (candidates) state.idle = 0;
+      // Only broad buckets match: the selector walks, here and after the index is rebuilt.
+      else if (state.index) {
+        if (broadSelectors.size >= 256) broadSelectors.clear();
+        broadSelectors.add(selector);
+      }
+      return candidates;
+    }
     const hasSelectiveIds = hints.every((branch) => branch.some((key) => key.startsWith("id:")));
     if (!state) {
       if (indexedRoots >= 32) resetQueryIndices();
-      state = { kind: "pending", misses: 0 };
-      (queryIndices ??= new WeakMap()).set(root, state);
+      if (root === source) {
+        state = documentQueryState;
+        state.misses = 0;
+        state.small = undefined;
+        documentQueryPending = true;
+      } else {
+        state = { kind: "pending", misses: 0 };
+        (queryIndices ??= new WeakMap()).set(root, state);
+      }
       indexedRoots++;
     }
-    // Result hits never reach this path. Two misses traverse before bucket construction
-    // can be amortized by a third distinct or live query in the same tree generation.
+    // Result hits never reach this path. Two misses traverse before bucket construction can be
+    // amortized by a third distinct or live query; structure changes keep a built index current.
     // ID-constrained branches keep eager lookup, avoiding extra scans in selective mutation bursts.
-    if (!hasSelectiveIds && state.misses < 2) {
-      queryIndices?.set(root, { kind: "pending", misses: state.misses + 1 });
-      return undefined;
+    if (!hasSelectiveIds) {
+      let misses = state.misses;
+      let small = state.small;
+      if (small !== undefined) {
+        const stamp = memberDependencies.structure.stamp();
+        if (stamp !== small) misses = 0;
+        small = stamp;
+      }
+      if (misses < 2) {
+        state.misses = misses + 1;
+        state.small = small;
+        return undefined;
+      }
     }
     const index = createQueryIndex(descendants(root)) ?? null;
-    if (indexedEntries + (index?.entries ?? 0) > 65536) {
+    if (indexedEntries + (index?.entries() ?? 0) > 65536) {
       resetQueryIndices();
       indexedRoots = 1;
     }
-    (queryIndices ??= new WeakMap()).set(root, { kind: "ready", index });
-    indexedEntries += index?.entries ?? 0;
+    (queryIndices ??= new WeakMap()).set(root, { kind: "ready", index, idle: 0 });
+    indexedEntries += index?.entries() ?? 0;
+    if (index) builtIndices++;
     return index?.select(hints);
   }
 
@@ -4062,22 +4270,29 @@ function buildWindow(
     }
     text = ownedString(text);
     const scope = root && isDocumentRecord(root) ? root.childNodes.find(tree.isElementNode) : root;
-    const matches = selectorPredicate(text, xmlDocumentFor(raw(node)), scope ?? undefined);
+    const kind = selectorKind(raw(node));
+    const matches = selectorPredicate(text, kind, scope ?? undefined);
     if (!root) return null;
     const generation = revision;
-    const state = owningRealm(root) === token && queryIndices?.get(root);
-    const index = state && state.kind === "ready" ? state.index : undefined;
-    const hints = index && queryCandidateHints(text);
     // In no-quirks mode `#x` on the Window's document can only match its first holder of id x,
     // which the id index keeps across the id writes that drop the query index.
     const id =
-      root === source && source.mode !== html.DOCUMENT_MODE.QUIRKS
-        ? /^#([a-zA-Z_][\w-]*)$/.exec(text)?.[1]
-        : undefined;
+      root === source && kind === "html" ? /^#([a-zA-Z_][\w-]*)$/.exec(text)?.[1] : undefined;
     const holder = id && documentElementWithID(id);
-    let candidates = hints && index ? index.select(hints) : undefined;
+    // Admission is shared with queryAll; structure changes keep a built index current. The
+    // document's first miss after a reset is counted here, which keeps the admission call off
+    // the path of queries that follow every id, class or presence write.
+    let candidates: readonly Raw.Element[] | undefined;
     if (id) candidates = holder ? [holder] : [];
-    const simple = !candidates && skipPackedText && simpleSubjectAttribute(text);
+    else if (root === source && !queryIndices && !documentQueryPending) {
+      if (indexedRoots >= 32) resetQueryIndices();
+      documentQueryState.misses = 1;
+      documentQueryState.small = undefined;
+      documentQueryPending = true;
+      indexedRoots++;
+    } else candidates = queryCandidates(root, text);
+    const simple =
+      !candidates && skipPackedText && kind !== "quirks" && simpleSubjectAttribute(text);
     const match = candidates
       ? candidates.find(matches)
       : simple
@@ -4175,14 +4390,16 @@ function buildWindow(
     }
     text = ownedString(text);
     const scope = root && isDocumentRecord(root) ? root.childNodes.find(tree.isElementNode) : root;
-    const matches = selectorPredicate(text, xmlDocumentFor(raw(node)), scope ?? undefined);
+    const kind = selectorKind(raw(node));
+    const matches = selectorPredicate(text, kind, scope ?? undefined);
     const generation = revision;
     let result: Element[] = [];
     if (root) {
       const candidates = queryCandidates(root, text);
       if (root === source) {
         // A large snapshot can answer length and key enumeration without allocating every public handle.
-        const simple = !candidates && skipPackedText && simpleSubjectAttribute(text);
+        const simple =
+          !candidates && skipPackedText && kind !== "quirks" && simpleSubjectAttribute(text);
         const members = candidates
           ? candidates.filter(matches)
           : simple
@@ -4626,15 +4843,6 @@ function buildWindow(
   type ReplacementEffects = ReturnType<typeof parseHTMLReplacement>["effects"];
 
   const replacementLookupStack: Raw.Element[] = [];
-  // Same result as attribute(node, "id") without allocating a predicate per removed element.
-  function ownIdAttribute(node: Raw.Element): string | null {
-    const attrs = node.attrs;
-    for (let index = 0; index < attrs.length; index++) {
-      const attr = attrs[index];
-      if (attr && !attr.namespace && attr.name === "id") return attr.value;
-    }
-    return null;
-  }
   function invalidateReplacementLookups(
     roots: readonly Raw.ChildNode[],
     checkNames: boolean,
@@ -4652,7 +4860,7 @@ function buildWindow(
       while (pending.length && (documentIdIndex || (checkNames && !namesChanged))) {
         const node = pending.pop();
         if (!node) continue;
-        if (documentIdIndex) invalidateDocumentId(ownIdAttribute(node));
+        if (documentIdIndex) dropDocumentIdHolder(ownIdAttribute(node), node);
         if (checkNames && !namesChanged) namesChanged = contributesDocumentName(node);
         pushElementChildren(pending, node.childNodes);
       }
@@ -4711,6 +4919,7 @@ function buildWindow(
     forgetCollections(target);
     removed.forEach(invalidateDocumentBaseIn);
     children.forEach(invalidateDocumentBaseIn);
+    updateQueryIndices(target, removed, false);
     target.childNodes = children;
     const sourceChanged = mayBeStyleSource(target) && invalidateStyleSource(target);
     rangeIndex()?.inserted(target, 0, children.length);
@@ -4728,17 +4937,18 @@ function buildWindow(
       detachedOwners.delete(child);
       child.parentNode = target;
     }
+    updateQueryIndices(target, children, true);
     // Cleanup may reenter lookup; invalidate after the complete replacement tree is established.
     let namesChanged: boolean;
     const effects = canReenter ? undefined : parsed;
     if (effects) {
-      if (effects.ids === undefined) resetDocumentIds();
-      else for (const id of effects.ids) invalidateDocumentId(id);
       namesChanged = invalidateReplacementLookups(removed, !effects.hasDocumentNames);
+      if (effects.ids === undefined) resetDocumentIds();
+      else if (effects.ids.size) for (const child of children) noteDocumentIdsMoved(child, target);
       namesChanged ||= effects.hasDocumentNames;
     } else {
-      for (const child of removed) invalidateDocumentIdsIn(child);
-      for (const child of children) invalidateDocumentIdsIn(child);
+      for (const child of removed) noteDocumentIdsMoved(child, null);
+      for (const child of children) noteDocumentIdsMoved(child, target);
       namesChanged = children.some(containsDocumentNames) || removed.some(containsDocumentNames);
     }
     advanceRevision({
@@ -4751,6 +4961,7 @@ function buildWindow(
       // Cleanup may have repopulated keys before a foreign rename; only resource-free edits preserve them.
       idsChanged: canReenter,
       changed: "structure",
+      queryIndicesKept: true,
     });
     if ((children.length || removed.length) && (xpathVersions || mutationObserversActive()))
       queueMutation({ type: "childList", target, added: children.slice(), removed });
@@ -4887,8 +5098,9 @@ function buildWindow(
     if (handle) parent.delete(handle as Node);
     if (!xpathVersions && !mutationObserversActive() && !rangeIndex()) {
       detachChild(node);
-      invalidateDocumentIdsIn(node);
-      noteChange("structure");
+      noteDocumentIdsMoved(node, null);
+      updateQueryIndices(target, [node], false);
+      noteChange("structure", true);
       updateSlotsAfterChildren(target);
       return;
     }
@@ -4897,8 +5109,9 @@ function buildWindow(
     const previous = target.childNodes[index - 1];
     const next = target.childNodes[index + 1];
     detachChild(node);
-    invalidateDocumentIdsIn(node);
-    noteChange("structure");
+    noteDocumentIdsMoved(node, null);
+    updateQueryIndices(target, [node], false);
+    noteChange("structure", true);
     if (notify)
       queueMutation({
         type: "childList",
@@ -5159,7 +5372,7 @@ function buildWindow(
     candidate: Raw.ChildNode | undefined;
     before: Raw.Node | null;
   }):
-    | { index: Map<string, Raw.Element>; id: string; node: Raw.Element; generation: number }
+    | { index: Map<string, Raw.Element | null>; id: string; node: Raw.Element; generation: number }
     | undefined {
     const index = documentIdIndex;
     if (
@@ -5177,6 +5390,7 @@ function buildWindow(
     )
       return;
     const id = attribute(replacing, "id");
+    // An indexed key is never awaiting repair, so its entry is the first holder.
     if (!id || index.get(id) !== replacing || attribute(candidate, "id") !== id) return;
     const children = target.childNodes;
     if ((children[positionOf(children, replacing) + 1] ?? null) !== before) return;
@@ -5211,6 +5425,15 @@ function buildWindow(
       replaceChildren(moving, []);
     const destination =
       (exposedTemplateHosts || hasCustomElements || hasAdoptedStylesheets()) && ownerRecord(target);
+    // As in the DOM's insert and replace steps, a record's previous sibling is read before the
+    // members leave their old parents, so a child moved within its parent can name itself.
+    const recorded = Boolean(xpathVersions || mutationObserversActive());
+    const anchor = replacing ?? (before && "parentNode" in before ? before : undefined);
+    const recordPrevious = !recorded
+      ? undefined
+      : anchor
+        ? target.childNodes[positionOf(target.childNodes, anchor) - 1]
+        : target.childNodes.at(-1);
     for (const member of added) {
       const previousOwner = ownerRecord(member);
       if (parserFormOwners) transferParserAssociationScope(previousOwner, ownerRecord(target));
@@ -5251,7 +5474,7 @@ function buildWindow(
       before && "parentNode" in before
         ? positionOf(target.childNodes, before)
         : target.childNodes.length;
-    const previous = target.childNodes[index - 1];
+    const previous = recorded ? recordPrevious : target.childNodes[index - 1];
     invalidateSubtreeSummaries(target, composedParent);
     forgetCollections(target);
     added.forEach(invalidateDocumentBaseIn);
@@ -5261,16 +5484,11 @@ function buildWindow(
     } else {
       for (const member of added) tree.appendChild(target, member);
     }
+    updateQueryIndices(target, added, true);
     const sourceChanged = mayBeStyleSource(target) && invalidateStyleSource(target);
     // Only the source document's ordinary tree is indexed. A subtree entering another tree has its
-    // IDs invalidated once it reaches the source document; the root walk is paid only for subtrees.
-    if (
-      documentIdIndex &&
-      added.some((child) => "childNodes" in child && child.childNodes.length) &&
-      treeRoot(target) !== source
-    )
-      earlyDocumentId = undefined;
-    else for (const child of added) invalidateDocumentIdsIn(child);
+    // IDs added once it reaches the source document.
+    for (const child of added) noteDocumentIdsMoved(child, target);
     // The old first member and its replacement occupied the same slot. A reentrant
     // edit or an index eviction invalidates that proof before it can be published.
     if (
@@ -5290,6 +5508,7 @@ function buildWindow(
         removed.some(containsSheetOwner),
       idsChanged: false,
       changed: "structure",
+      queryIndicesKept: true,
     });
     // Records are observable only through XPath result versions or registered observers.
     if (xpathVersions || mutationObserversActive())
@@ -5322,6 +5541,7 @@ function buildWindow(
       idsChanged: false,
       stylesheetMembershipChanged: !styleBinding || containsSheetOwner(node),
       changed: "structure",
+      queryIndicesKept: true,
     });
     reactions?.forEach((react) => react());
     if (formerParent) refreshCustomFormLifecycle([formerParent, node]);
@@ -5745,6 +5965,10 @@ function buildWindow(
     return [id, name].filter((value): value is string => Boolean(value));
   }
 
+  // jsdom reads an index past the end from its backing array, so a value set on Array.prototype or
+  // Object.prototype shows through `item()` and property descriptors when truthy.
+  const pastEnd = (index: number): unknown => ([] as unknown[])[index] || null;
+
   function* collectionEntries<T extends Node>(members: Members<T>): Generator<T> {
     const length = members.length();
     for (let index = 0; index < length; index++) {
@@ -5862,7 +6086,8 @@ function buildWindow(
           ? Reflect.getOwnPropertyDescriptor(owner, property)
           : { value, writable: false, enumerable: Boolean(this.setIndex), configurable: true };
       }
-      const value = this.members.at(index);
+      const value =
+        index < this.members.length() ? this.members.at(index) : (pastEnd(index) ?? undefined);
       return value === undefined
         ? Reflect.getOwnPropertyDescriptor(owner, property)
         : { value, writable: Boolean(this.setIndex), enumerable: true, configurable: true };
@@ -5919,7 +6144,10 @@ function buildWindow(
     item(index: number): T | null {
       const members = collectionMembers<T>(this, "nodes");
       if (!arguments.length) throw new TypeError("An index is required");
-      return members.at(+index >>> 0) ?? null;
+      const position = +index >>> 0;
+      return position < members.length()
+        ? (members.at(position) ?? null)
+        : (pastEnd(position) as T | null);
     }
     declare keys: () => IterableIterator<number>;
     declare values: () => IterableIterator<T>;
@@ -5955,7 +6183,10 @@ function buildWindow(
     item(index: number): Element | null {
       const members = collectionMembers<Element>(this, "elements");
       if (!arguments.length) throw new TypeError("An index is required");
-      return members.at(+index >>> 0) ?? null;
+      const position = +index >>> 0;
+      return position < members.length()
+        ? (members.at(position) ?? null)
+        : (pastEnd(position) as Element | null);
     }
     namedItem(name: string): Named | null {
       const members = collectionMembers<Element>(this, "elements");
@@ -6084,20 +6315,30 @@ function buildWindow(
   }
 
   function classCollection(root: Raw.ParentNode, value: string): HTMLCollection {
-    const fold = () =>
-      !xmlDocumentFor(root) && ownerRecord(root).mode === html.DOCUMENT_MODE.QUIRKS;
+    const fold = () => !xmlDocumentFor(root) && quirksDocument(ownerRecord(root));
     const classTokens = (text: string) => text.split(/[\t\n\f\r ]+/).filter(Boolean);
+    // jsdom matches quirks-mode class names code unit by code unit with bit 5 set, which folds
+    // ASCII letters and also pairs such as "É" and "é".
+    const quirkFold = (text: string): string => {
+      let folded = "";
+      for (let index = 0; index < text.length; index++)
+        folded += String.fromCharCode(text.charCodeAt(index) | 32);
+      return folded;
+    };
     const names = classTokens(value);
-    const lowerNames = names.map(asciiLower);
+    const foldedNames = names.map(quirkFold);
     return new HTMLCollection(
       token,
       descendantMembers(root, "class", (node) => {
         if (!names.length) return false;
         const classes = attribute(node, "class");
         if (!classes) return false;
-        const shouldFold = fold();
-        const tokens = classTokens(shouldFold ? asciiLower(classes) : classes);
-        return (shouldFold ? lowerNames : names).every((name) => tokens.includes(name));
+        if (!fold()) {
+          const tokens = classTokens(classes);
+          return names.every((name) => tokens.includes(name));
+        }
+        const tokens = classTokens(classes).map(quirkFold);
+        return foldedNames.every((name) => tokens.includes(name));
       }),
     );
   }
@@ -6161,7 +6402,7 @@ function buildWindow(
       elementLocalName(parent) === "style"
     ) {
       invalidateStyleSource(parent);
-      advanceRevision({ changed: "text" });
+      advanceRevision({ idsChanged: false, changed: "text" });
     }
     rangeIndex()?.dataReplaced(node, offset, removed, value.length);
     queueMutation({ type: "characterData", target: node, oldValue });
@@ -6171,7 +6412,7 @@ function buildWindow(
     const length = node.value.length;
     if (!length) {
       detachWithRecord(node);
-      advanceRevision({ changed: "structure" });
+      advanceRevision({ idsChanged: false, changed: "structure", queryIndicesKept: true });
       return;
     }
     const index = positionOf(owner.childNodes, node) + 1;
@@ -6189,7 +6430,7 @@ function buildWindow(
       offset += sibling.value.length;
       detachWithRecord(sibling);
     }
-    advanceRevision({ changed: "structure" });
+    advanceRevision({ idsChanged: false, changed: "structure", queryIndicesKept: true });
   }
 
   function editSiblings(
@@ -6426,13 +6667,10 @@ function buildWindow(
     noteAttributeChange(record, attr, oldValue);
     // A detached element cannot displace a document match. Insertion invalidates its key.
     if (!namespace && name === "id" && record.parentNode) {
-      invalidateDocumentId(oldValue);
-      // An indexed id that is absent has no holder, or awaits repair on its next lookup either
-      // way, so the renamed element in the document's ordinary tree becomes its first holder.
+      dropDocumentIdHolder(oldValue, record);
       const id = ownIdAttribute(record);
-      if (id && documentIdIndex && !documentIdIndex.has(id) && treeRoot(record) === source)
-        documentIdIndex.set(id, record);
-      else invalidateDocumentId(attr.value);
+      if (id && documentIdIndex && treeRoot(record) === source) addDocumentIdHolder(id, record);
+      else if (earlyDocumentId?.id === id) earlyDocumentId = undefined;
     }
     if (!namespace && name === "href" && htmlChildNamed(record, "base"))
       cachedDocumentBase = undefined;
@@ -6777,8 +7015,11 @@ function buildWindow(
     }
     item(index: number): Attr | null {
       const owner = mapOwner(this);
-      const attr = element(owner).attrs[Number(index) >>> 0];
-      return attr ? wrapAttribute(attr, owner) : null;
+      const attrs = element(owner).attrs;
+      const position = Number(index) >>> 0;
+      return position < attrs.length && attrs[position]
+        ? wrapAttribute(attrs[position], owner)
+        : null;
     }
     getNamedItem(name: string): Attr | null {
       const owner = mapOwner(this);
@@ -7427,7 +7668,7 @@ function buildWindow(
     closest(selector: string): Element | null {
       const record = element(this);
       if (arguments.length < 1) throw new TypeError("1 argument required");
-      const matches = selectorPredicate(domString(selector), xmlDocumentFor(record), record);
+      const matches = selectorPredicate(domString(selector), selectorKind(record), record);
       for (
         let current: Raw.ParentNode | null = record;
         current && tree.isElementNode(current);
@@ -13188,7 +13429,7 @@ function buildWindow(
   }
 
   function elementMatches(node: Raw.Element, selector: string): boolean {
-    return selectorPredicate(selector, xmlDocumentFor(node), node)(node);
+    return selectorPredicate(selector, selectorKind(node), node)(node);
   }
 
   function adjacentElement(node: Raw.ChildNode, direction: 1 | -1): Element | null {
@@ -15508,14 +15749,16 @@ function buildWindow(
   function resetDocumentIds(): void {
     earlyDocumentId = undefined;
     documentIdIndex = undefined;
+    absentDocumentIds = 0;
     dirtyDocumentIds = undefined;
+    sharedDocumentIds = undefined;
     documentIdLookups = 0;
   }
   function invalidateDocumentId(id: string | null): void {
     if (earlyDocumentId?.id === id) earlyDocumentId = undefined;
     if (!id || !documentIdIndex) return;
     // A removed/renamed member must not stay strongly reachable while its key awaits repair.
-    documentIdIndex.delete(id);
+    forgetDocumentId(id);
     (dirtyDocumentIds ??= new Set()).add(id);
     // High-cardinality edit batches fall back to ordinary index admission. Pending keys stay
     // within the index's own size, so a rebuild is paid at most once per that many edits.
@@ -15523,14 +15766,62 @@ function buildWindow(
       resetDocumentIds();
     }
   }
-  function invalidateDocumentIdsIn(node: Raw.ChildNode): void {
+  /** Records `node` as a holder of `id` in the document's ordinary tree. */
+  function addDocumentIdHolder(id: string, node: Raw.Element): void {
+    if (earlyDocumentId?.id === id) earlyDocumentId = undefined;
+    if (!documentIdIndex) return;
+    // A second holder's tree order is unknown here; the next lookup repairs the key.
+    if (documentIdIndex.get(id) || dirtyDocumentIds?.has(id)) invalidateDocumentId(id);
+    else {
+      if (documentIdIndex.get(id) === null) absentDocumentIds--;
+      documentIdIndex.set(id, node);
+    }
+  }
+  /** Forgets `node` as a holder of `id`; only the indexed first holder can change the answer. */
+  function dropDocumentIdHolder(id: string | null, node: Raw.Element): void {
+    if (!id) return;
+    if (earlyDocumentId?.id === id) earlyDocumentId = undefined;
+    if (documentIdIndex?.get(id) !== node) return;
+    if (sharedDocumentIds?.has(id)) invalidateDocumentId(id);
+    else forgetDocumentId(id);
+  }
+  /** Marks an indexed key absent; absent entries are compacted once they outnumber the rest. */
+  function forgetDocumentId(id: string): void {
+    // A missing or already absent key needs no entry.
+    if (!documentIdIndex?.get(id)) return;
+    documentIdIndex.set(id, null);
+    if (++absentDocumentIds > Math.max(4096, documentIdIndex.size - absentDocumentIds)) {
+      const kept = new Map<string, Raw.Element | null>();
+      for (const [key, holder] of documentIdIndex) if (holder) kept.set(key, holder);
+      documentIdIndex = kept;
+      absentDocumentIds = 0;
+    }
+  }
+  const documentIdStack: Raw.Element[] = [];
+  /**
+   * Keeps the id index current for an element subtree that entered `target` or, with a null
+   * target, left its parent, so a structure change never forces a rebuild of the whole index.
+   */
+  function noteDocumentIdsMoved(node: Raw.ChildNode, target: Raw.ParentNode | null): void {
     earlyDocumentId = undefined;
     if (!documentIdIndex || !isRawElement(node)) return;
-    invalidateDocumentId(attribute(node, "id"));
-    // The finite affected ordinary subtree determines every ID whose first match could change.
-    for (const child of descendants(node)) {
-      if (!documentIdIndex) return;
-      if (isRawElement(child)) invalidateDocumentId(attribute(child, "id"));
+    let entered: boolean | undefined;
+    // No author code runs during this walk, so one retained stack serves every call.
+    const pending = documentIdStack;
+    pending.push(node);
+    while (pending.length) {
+      const element = pending.pop();
+      if (!element) continue;
+      const id = ownIdAttribute(element);
+      if (id) {
+        if (!target) dropDocumentIdHolder(id, element);
+        else if ((entered ??= treeRoot(target) === source)) addDocumentIdHolder(id, element);
+        if (!documentIdIndex || entered === false) {
+          pending.length = 0;
+          return;
+        }
+      }
+      pushElementChildren(pending, element.childNodes);
     }
   }
   function findDocumentElementById(id: string): Element | null {
@@ -15544,7 +15835,9 @@ function buildWindow(
       if (earlyDocumentId?.id === id && earlyDocumentId.revision === revision)
         return earlyDocumentId.node;
       // A few lookups can be cheaper than scanning and indexing the entire document.
-      if (++documentIdLookups < 4)
+      // Packed markup answers a few lookups from its recipe without creating nodes; elsewhere a
+      // miss in the prefix builds the index, which later structure changes keep current.
+      if (skipPackedText && ++documentIdLookups < 4)
         return firstAttributeInOrdinaryTree({ root: source, name: id, skipPackedText }) ?? null;
       const early = firstAttributeInOrdinaryTree({
         root: source,
@@ -15557,26 +15850,31 @@ function buildWindow(
         return early;
       }
       earlyDocumentId = undefined;
-      const index = new Map<string, Raw.Element>();
-      const pending = source.childNodes.toReversed();
+      const index = new Map<string, Raw.Element | null>();
+      const pending = documentIdStack;
+      pushElementChildren(pending, source.childNodes);
       // Bulk index construction shares the lookup's ordinary tree order without per-node yields.
       while (pending.length) {
         const node = pending.pop();
-        if (!node || !tree.isElementNode(node)) continue;
-        const key = attribute(node, "id");
-        if (key && !index.has(key)) index.set(key, node);
-        if (skipPackedText && packedLeafText(node) !== undefined) continue;
-        for (let position = node.childNodes.length - 1; position >= 0; position--) {
-          const child = node.childNodes[position];
-          if (child) pending.push(child);
+        if (!node) continue;
+        const key = ownIdAttribute(node);
+        if (key) {
+          if (index.has(key)) (sharedDocumentIds ??= new Set()).add(key);
+          else index.set(key, node);
         }
+        if (skipPackedText && packedLeafText(node) !== undefined) continue;
+        pushElementChildren(pending, node.childNodes);
       }
       documentIdIndex = index;
     }
     if (dirtyDocumentIds?.delete(id)) {
       const match = firstAttributeInOrdinaryTree({ root: source, name: id, skipPackedText });
-      if (match) documentIdIndex.set(id, match);
-      else documentIdIndex.delete(id);
+      // The walk stops at the first holder, so the key may still have others.
+      if (match) {
+        if (documentIdIndex.get(id) === null) absentDocumentIds--;
+        documentIdIndex.set(id, match);
+        (sharedDocumentIds ??= new Set()).add(id);
+      } else forgetDocumentId(id);
       return match ?? null;
     }
     return documentIdIndex.get(id) ?? null;
@@ -16002,7 +16300,7 @@ function buildWindow(
         if (hasCustomElements) reactions.push(...customDisconnectReactions([slice.node]));
         detachWithRecord(slice.node);
         disconnectResourcesIn(slice.node);
-        advanceRevision({ changed: "structure" });
+        advanceRevision({ idsChanged: false, changed: "structure", queryIndicesKept: true });
         if (target) {
           detachedOwners.delete(slice.node);
           tree.appendChild(target, slice.node);
@@ -17899,9 +18197,7 @@ function buildWindow(
       return (this.#implementation ??= new DOMImplementation(token, this));
     }
     get compatMode(): "CSS1Compat" | "BackCompat" {
-      return ownerRecord(raw(this)).mode === html.DOCUMENT_MODE.QUIRKS
-        ? "BackCompat"
-        : "CSS1Compat";
+      return quirksDocument(ownerRecord(raw(this))) ? "BackCompat" : "CSS1Compat";
     }
     get children(): HTMLCollection {
       return childElements(this, ownerRecord(raw(this)));

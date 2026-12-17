@@ -1,6 +1,10 @@
 // Pins fresh static collection views and Web IDL indexing independently of their allocation strategy.
-import { expect, it } from "vitest";
+import { createRequire } from "node:module";
+import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";
+
+const require = createRequire(import.meta.url);
+const reference: { JSDOM: typeof JSDOM } = require("jsdom");
 
 it("keeps fresh static snapshots, identities and indexed reflection after mutations", () => {
   // Given: snapshots must retain members without retaining a mutable public result object.
@@ -380,4 +384,81 @@ it("rejects proxied, inherited and primitive receivers of collection operations"
   } finally {
     w.close();
   }
+});
+
+describe("indexes past the end with an index on Object.prototype", () => {
+  it.each([
+    ["a truthy string", "x"],
+    ["a falsy number", 0],
+    ["nothing", undefined],
+  ])(
+    "should answer item() and descriptors like jsdom when Object.prototype holds %s",
+    (_, value) => {
+      // Given: every kind of live and static NodeList and HTMLCollection, and a NamedNodeMap
+      // When: Object.prototype[5] holds a value and each list is read at index 5, past its end
+      // Then: item(), indexing, the property descriptor and `in` answer as jsdom does, which reads
+      // its backing array and so lets a truthy inherited value through
+      const reads = (Constructor: typeof JSDOM): unknown => {
+        const { window } = new Constructor(
+          "<!doctype html><form><input id=a name=a><label for=a>A</label><select><option selected>1</option></select></form>" +
+            "<p class=a>1</p><p class=a>2</p><img><table><tbody><tr><td>1</td></tr></tbody></table>",
+        );
+        const document = window.document;
+        const select = document.querySelector("select");
+        const input = document.querySelector("input");
+        const table = document.querySelector("table");
+        const row = document.querySelector("tr");
+        const form = document.forms[0];
+        if (
+          !(select instanceof window.HTMLSelectElement) ||
+          !(input instanceof window.HTMLInputElement) ||
+          !(table instanceof window.HTMLTableElement) ||
+          !(row instanceof window.HTMLTableRowElement) ||
+          !(form instanceof window.HTMLFormElement) ||
+          !document.body
+        )
+          throw new Error("Expected the fixture");
+        const lists: Record<string, object> = {
+          children: document.body.children,
+          childNodes: document.body.childNodes,
+          querySelectorAll: document.querySelectorAll("p"),
+          getElementsByClassName: document.getElementsByClassName("a"),
+          getElementsByTagName: document.getElementsByTagName("p"),
+          getElementsByName: document.getElementsByName("a"),
+          forms: document.forms,
+          elements: form.elements,
+          options: select.options,
+          selectedOptions: select.selectedOptions,
+          images: document.images,
+          labels: input.labels ?? {},
+          rows: table.rows,
+          tBodies: table.tBodies,
+          cells: row.cells,
+          attributes: document.body.attributes,
+        };
+        const attempt = (read: () => unknown): unknown => {
+          try {
+            const result = read();
+            return result !== null && typeof result === "object" ? "object" : result;
+          } catch (error) {
+            return `throws ${error instanceof Error ? error.name : String(error)}`;
+          }
+        };
+        Reflect.set(Object.prototype, 5, value);
+        try {
+          return Object.entries(lists).map(([name, list]) => [
+            name,
+            attempt(() => Reflect.apply(Reflect.get(list, "item") as () => unknown, list, [5])),
+            attempt(() => Reflect.get(list, 5)),
+            attempt(() => JSON.stringify(Object.getOwnPropertyDescriptor(list, 5) ?? null)),
+            attempt(() => 5 in list),
+          ]);
+        } finally {
+          Reflect.deleteProperty(Object.prototype, 5);
+          window.close();
+        }
+      };
+      expect(reads(JSDOM)).toEqual(reads(reference.JSDOM));
+    },
+  );
 });

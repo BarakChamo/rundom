@@ -65,6 +65,9 @@ function attribute(node: Raw.Element, name: string): string | undefined {
   return undefined;
 }
 
+const asciiLowercase = (text: string): string =>
+  text.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
+
 function isClassSeparator(code: number): boolean {
   return code === 32 || code === 9 || code === 10 || code === 12 || code === 13;
 }
@@ -307,11 +310,13 @@ function adaptSelector(
     strictSyntax,
     namespaces,
     scope,
+    quirks,
   }: {
     isXML: boolean;
     strictSyntax?: boolean;
     namespaces?: ReadonlyMap<string, string> | undefined;
     scope?: Raw.Node;
+    quirks?: boolean;
   },
   pseudos: Record<string, (element: Raw.Element, level?: number) => boolean>,
 ): string {
@@ -416,6 +421,28 @@ function adaptSelector(
       item.data = register((element) => hasCustomState(element, name));
     },
   });
+  // Quirks mode matches ids and class names ASCII case-insensitively against the null-namespace
+  // attribute, as jsdom does; attribute selectors keep their own case rules.
+  if (quirks)
+    walk(ast, {
+      enter(
+        node: import("css-tree").CssNode,
+        item: import("css-tree").ListItem<import("css-tree").CssNode>,
+      ) {
+        if (node.type !== "IdSelector" && node.type !== "ClassSelector") return;
+        const name = asciiLowercase(ident.decode(node.name));
+        item.data =
+          node.type === "IdSelector"
+            ? register((element) => {
+                const id = attribute(element, "id");
+                return id !== undefined && asciiLowercase(id) === name;
+              })
+            : register((element) => {
+                const text = attribute(element, "class");
+                return text !== undefined && hasClassToken(asciiLowercase(text), name);
+              });
+      },
+    });
   if (defaultNamespace !== undefined) {
     const implicitType = register((element) => element.namespaceURI === defaultNamespace);
     const functions: string[] = [];
@@ -1295,10 +1322,16 @@ export function compileSelector(input: {
    * caches sibling ordinals per parent; without it every such match walks the sibling list.
    */
   structure?: (node: Raw.Node) => ChangeDependency | undefined;
+  /**
+   * The matched tree's document is in quirks mode (jsdom: `compatMode` is "BackCompat"), so `#id`
+   * and `.class` match ASCII case-insensitively. Defaults to false.
+   */
+  quirks?: boolean;
 }): (element: Raw.Element) => boolean {
   // ASCII compound-free class and ID selectors need no grammar or state adapter.
-  // A default namespace still constrains these selectors in author stylesheets.
-  if (!input.namespaces?.size) {
+  // A default namespace still constrains these selectors in author stylesheets. In quirks mode
+  // a selector that may name an id or class takes the general path, which folds their case.
+  if (!input.namespaces?.size && !(input.quirks && /[#.]/.test(input.selector))) {
     const list = simpleSelectorList(input.selector);
     const fast =
       (list && compileSimpleList(list, input.isXML)) ||

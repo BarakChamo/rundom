@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";
 import { expectLinear } from "./scaling.js";
+import { elementsWithin, structureChanges, type StructurePool } from "./structure-steps.js";
 
 const require = createRequire(import.meta.url);
 const reference: { JSDOM: typeof JSDOM } = require("jsdom");
@@ -14,7 +15,7 @@ type HTMLElement = InstanceType<Window["HTMLElement"]>;
 
 const XLINK = "http://www.w3.org/1999/xlink";
 
-// Standards mode: jsdom 31.0.1 matches ids and classes case-insensitively in quirks mode and RunDOM does not.
+// Standards mode keeps id and class matching case-sensitive; quirks-mode matching has its own block below.
 const fixture = `<!doctype html><body>
 <ul id=u><li id=l1 class=a data-x=1>one</li><li id=l2 class="a b" data-x=A aria-expanded=true></li><li id=l3 title=t>three</li></ul>
 <div id=d><p id=p1 class=b>text</p><p id=p2 data-x=2><span id=s1 aria-expanded=false></span></p></div>
@@ -598,6 +599,150 @@ describe("scoped invalidation of remembered query results under random mutation"
   }, 120_000);
 });
 
+// Enough elements that RunDOM builds and keeps a query index for the document and the held list.
+const indexedFixture = `<!doctype html><body><ul id=u>${Array.from(
+  { length: 150 },
+  (_, index) =>
+    `<li id=r${index % 140} class=${index % 3 ? "b" : "a"} data-testid=${index % 5 ? "y" : "x"}>` +
+    `<span>${index}</span></li>`,
+).join("")}</ul><section id=s>${"<p class=a></p>".repeat(20)}</section></body>`;
+
+/** Selectors the query index can narrow, plus combinators and one it cannot. */
+const indexedSelectors = [
+  ".a",
+  ".b",
+  "li",
+  "p",
+  "span",
+  "div",
+  '[data-testid="x"]',
+  "[data-testid]",
+  "li.a",
+  "#u > .a",
+  "section .b",
+  "#r5",
+  "#r5.a",
+  "div li.b",
+  "li:not(.a) span",
+];
+
+const indexedPool: StructurePool = {
+  snippets: [
+    `<li class=a data-testid=x id=r5><span></span></li><p class=b></p>`,
+    `<div class="a b"><li data-testid=y></li></div>`,
+    `<span class=a></span>text`,
+    "",
+  ],
+  decorate: (element, next) => {
+    if (next(3)) element.className = ["a", "b", "a b"][next(3)] ?? "";
+    if (next(2)) element.setAttribute("data-testid", next(2) ? "x" : "y");
+    if (!next(4)) element.id = `r${next(8)}`;
+  },
+};
+
+describe("query index after every kind of structure change", () => {
+  const kinds = Object.keys(structureChanges({} as never, indexedPool));
+  for (const kind of kinds) {
+    it(`should match jsdom after ${kind} near the start, middle and end`, () => {
+      // Given: a document large enough to keep a query index, with every selector answered once.
+      // When: the same kind of structure change hits an early, a middle and a late element.
+      // Then: every selector answers like jsdom after each change.
+      expectSameAsJsdom(
+        (scene) => {
+          const next = random(kind.length);
+          const change = structureChanges(scene, indexedPool)[kind];
+          for (const id of ["r1", "r70", "r139"]) {
+            const target = scene.document.getElementById(id);
+            if (!target) continue;
+            try {
+              change?.(target, next);
+              scene.note("ok");
+            } catch (cause) {
+              scene.note(cause instanceof Error ? cause.name : String(cause));
+            }
+            scene.note(scene.read());
+          }
+        },
+        indexedFixture,
+        {},
+        indexedSelectors,
+      );
+    });
+  }
+
+  it("should match jsdom after every one of 3,000 random structure changes", () => {
+    // Given: the indexed document, another document and another Window.
+    // When: random structure changes of every kind run, each followed by six selectors.
+    // Then: every answer equals jsdom's, step by step.
+    const run = (Constructor: typeof JSDOM): unknown[] => {
+      const steps: unknown[] = [];
+      trace(
+        Constructor,
+        (scene) => {
+          const next = random(0x5e1);
+          const label = labeller();
+          const changes = Object.values(structureChanges(scene, indexedPool));
+          const held = scene.byId("u");
+          for (let step = 0; step < 3_000; step++) {
+            const local = elementsWithin(bodyOf(scene.document));
+            if (local.length < 140)
+              bodyOf(scene.document).insertAdjacentHTML("beforeend", indexedFixture);
+            const target = local[next(local.length)] ?? held;
+            let error = "";
+            try {
+              changes[next(changes.length)]?.(target, next);
+            } catch (cause) {
+              error = cause instanceof Error ? cause.name : String(cause);
+            }
+            const reads: unknown[] = [];
+            for (let read = 0; read < 6; read++) {
+              const selector = indexedSelectors[next(indexedSelectors.length)] ?? "*";
+              reads.push([selector, answers(selector, [scene.document, held], [target], label)]);
+            }
+            steps.push([error, reads]);
+          }
+        },
+        indexedFixture,
+        {},
+        [],
+      );
+      return steps;
+    };
+    const ours = run(JSDOM);
+    const theirs = run(reference.JSDOM);
+    const first = ours.findIndex(
+      (step, index) => JSON.stringify(step) !== JSON.stringify(theirs[index]),
+    );
+    expect(first === -1 ? null : [first, ours[first]]).toEqual(
+      first === -1 ? null : [first, theirs[first]],
+    );
+    expect(ours.length).toBe(theirs.length);
+  }, 180_000);
+
+  it("should match jsdom for elements the parser inserts during document.write", () => {
+    // Given: a page whose scripts query, then write more elements, then query again.
+    // When: the parser inserts the written elements after the query index exists.
+    // Then: every recorded answer equals jsdom's.
+    const page =
+      `<!doctype html><body>${"<li class=a></li><li class=b></li>".repeat(80)}<script>` +
+      `window.log = [];` +
+      `const read = () => window.log.push([".a", ".b", "li", "#w"].map((s) => [document.querySelectorAll(s).length, document.querySelector(s)?.className ?? null]));` +
+      `read(); read(); read();` +
+      `document.write("<li class=a id=w>w</li><li class=b></li>");` +
+      `read();` +
+      `</script><script>read(); document.write("<li class=b id=w></li>"); read();</script></body>`;
+    const log = (Constructor: typeof JSDOM): unknown => {
+      const { window } = new Constructor(page, { runScripts: "dangerously" });
+      try {
+        return Reflect.get(window, "log");
+      } finally {
+        window.close();
+      }
+    };
+    expect(log(JSDOM)).toEqual(log(reference.JSDOM));
+  });
+});
+
 interface ListFixture {
   readonly window: Window;
   readonly items: readonly Element[];
@@ -647,4 +792,129 @@ describe("scoped query invalidation scaling", () => {
     },
     closeList,
   );
+
+  expectLinear(
+    "appends one item, then finds the last original item with querySelector('.a')",
+    listOf,
+    ({ window, items }) => {
+      const list = items[0]?.parentNode;
+      let found = 0;
+      for (let index = 0; index < items.length; index++) {
+        const added = window.document.createElement("li");
+        list?.appendChild(added);
+        if (window.document.querySelector(".a")) found++;
+        added.remove();
+      }
+      return found;
+    },
+    closeList,
+  );
+});
+
+describe("quirks-mode id and class matching", () => {
+  const body =
+    `<div id=Foo class="Bar baz É" data-x=Y><span id=foo class="bar k z K"></span>` +
+    `<p class=ÉCOLE id=ÉT></p></div><svg><g id=Gee class=Cee></g></svg>` +
+    `${'<i class="Row"></i>'.repeat(140)}`;
+  const quirkSelectors = [
+    "#FOO",
+    "#foo",
+    ".BAR",
+    ".bar",
+    "[id=foo]",
+    "[class~=BAR]",
+    "[class~=BAR i]",
+    "#foo.BAR",
+    "div#FOO",
+    ":has(> .BAR)",
+    "div:has(#FOO)",
+    ":is(.BAZ, #x)",
+    ":not(.BAR)",
+    "div > .BAR",
+    ".É",
+    ".é",
+    ".k",
+    ".z",
+    "#ÉT",
+    "#ét",
+    "#GEE",
+    "g.cee",
+    ".ROW",
+    "i.row",
+  ];
+  const scenes: Record<string, (Constructor: typeof JSDOM) => Document | Element | ParentNode> = {
+    "a document without a doctype": (Constructor) => new Constructor(body).window.document,
+    "a document with a doctype": (Constructor) =>
+      new Constructor(`<!doctype html>${body}`).window.document,
+    "a document whose doctype selects parser quirks": (Constructor) =>
+      new Constructor(`<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 3.2 Final//EN">${body}`).window
+        .document,
+    "a document whose doctype was removed after a query": (Constructor) => {
+      const { document } = new Constructor(`<!doctype html>${body}`).window;
+      document.querySelectorAll(".ROW");
+      document.querySelector("#FOO");
+      document.doctype?.remove();
+      return document;
+    },
+    "a document that gained a doctype after a query": (Constructor) => {
+      const { document } = new Constructor(body).window;
+      document.querySelectorAll(".ROW");
+      document.querySelector("#FOO");
+      document.prepend(document.implementation.createDocumentType("html", "", ""));
+      return document;
+    },
+    "template contents of a standards document": (Constructor) => {
+      const { document } = new Constructor(`<!doctype html><template>${body}</template>`).window;
+      const template = document.querySelector("template");
+      if (!template || !("content" in template)) throw new Error("Expected a template");
+      return template.content as ParentNode;
+    },
+    "a DOMParser document without a doctype": (Constructor) =>
+      new new Constructor("<!doctype html>").window.DOMParser().parseFromString(body, "text/html"),
+    "an element detached from a document without a doctype": (Constructor) => {
+      const { document } = new Constructor(body).window;
+      const section = document.createElement("section");
+      section.innerHTML = body;
+      return section;
+    },
+    "a shadow root in a document without a doctype": (Constructor) => {
+      const { document } = new Constructor(body).window;
+      const host = document.createElement("section");
+      document.body?.append(host);
+      const shadow = host.attachShadow({ mode: "open" });
+      shadow.innerHTML = body;
+      return shadow;
+    },
+  };
+  type ParentNode = InstanceType<Window["DocumentFragment"]>;
+
+  for (const [scene, build] of Object.entries(scenes)) {
+    it(`should match ids and classes like jsdom in ${scene}`, () => {
+      // Given: ids and classes differing from the selectors in case, including non-ASCII letters
+      // When: every selector is read through every entry point, then read again
+      // Then: each answer and compatMode equal jsdom's, which folds ASCII case only when the
+      // document has no doctype, and keeps attribute selectors case-sensitive
+      const reads = (Constructor: typeof JSDOM): unknown => {
+        const root = build(Constructor);
+        const owner = "ownerDocument" in root && root.ownerDocument ? root.ownerDocument : root;
+        const label = labeller();
+        const probe = root.querySelector("span");
+        const read = () =>
+          quirkSelectors.map((selector) => [
+            selector,
+            attempt(() => Array.from(root.querySelectorAll(selector), label)),
+            attempt(() => label(root.querySelector(selector))),
+            attempt(() => probe?.matches(selector)),
+            attempt(() => label(probe?.closest(selector))),
+          ]);
+        // Fragments and shadow roots have no getElementsByClassName; their first div does.
+        const holder = "getElementsByClassName" in root ? root : root.querySelector("div");
+        const classes = ["BAR", "bar baz", "É", "é", "K", "row"].map((name) =>
+          attempt(() => Array.from(holder?.getElementsByClassName(name) ?? [], label)),
+        );
+        return [Reflect.get(owner, "compatMode"), read(), read(), classes];
+      };
+      expect(reads(JSDOM)).toEqual(reads(reference.JSDOM));
+    });
+  }
 });

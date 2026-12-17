@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";
 import { expectLinear } from "./scaling.js";
+import { elementsWithin, structureChanges, type StructurePool } from "./structure-steps.js";
 
 const require = createRequire(import.meta.url);
 const reference: { JSDOM: typeof JSDOM } = require("jsdom");
@@ -506,7 +507,10 @@ const idPool = ["a", "b", "c", "x", "y", "q"];
  * Every id-keyed answer under `root`: `getElementById`, `#id`, named access on `window` for the
  * main document, label controls, and form and list associations.
  */
-function idView(label: (value: unknown) => unknown): (window: Window, root: ParentNode) => unknown {
+function idView(
+  label: (value: unknown) => unknown,
+  byName = false,
+): (window: Window, root: ParentNode) => unknown {
   return (window, root) => {
     const isMain = root === window.document;
     const reads = idPool.map((id) => [
@@ -515,6 +519,11 @@ function idView(label: (value: unknown) => unknown): (window: Window, root: Pare
       isMain ? label(Reflect.get(window, id)) : null,
     ]);
     const controls = Array.from(root.querySelectorAll("label, input"), (node) => {
+      if (!node) return null;
+      if (byName)
+        return node.localName === "label"
+          ? label(Reflect.get(node, "control"))
+          : [label(Reflect.get(node, "form")), label(Reflect.get(node, "list"))];
       if (node instanceof window.HTMLLabelElement) return label(node.control);
       if (node instanceof window.HTMLInputElement) return [label(node.form), label(node.list)];
       return null;
@@ -811,6 +820,149 @@ describe("Document.getElementById under random id mutation", () => {
   }, 120_000);
 });
 
+const idStructurePool: StructurePool = {
+  snippets: idSnippets,
+  decorate: (element, next) => {
+    if (next(3)) element.id = idValues[next(idValues.length)] ?? "";
+  },
+};
+
+describe("Document.getElementById and other id lookups after structure changes", () => {
+  const kinds = Object.keys(structureChanges({} as never, idStructurePool));
+  for (const kind of kinds) {
+    it(`should match jsdom after ${kind} of duplicate, unique and container holders`, () => {
+      // Given: the id fixture with its index built, two holders of id a, another document and
+      // another Window.
+      // When: the same kind of structure change hits the first a, the second a and the container x.
+      // Then: every id lookup answers like jsdom after each change.
+      expectSameAsJsdom(idModes["no-quirks"], ({ Constructor, document, record }) => {
+        const view = idView(labeller());
+        record(view);
+        const other = document.implementation.createHTMLDocument("other");
+        bodyOf(other).innerHTML = idSnippets.join("");
+        const foreign = new Constructor(idModes["no-quirks"]).window;
+        try {
+          const change = structureChanges(
+            { document, other, foreign: foreign.document },
+            idStructurePool,
+          )[kind];
+          const next = random(kind.length);
+          const first = document.getElementById("a");
+          const targets = [first, first?.nextElementSibling, document.getElementById("x")];
+          for (const target of targets) {
+            if (!target) continue;
+            let error = "ok";
+            try {
+              change?.(target, next);
+            } catch (cause) {
+              error = cause instanceof Error ? cause.name : String(cause);
+            }
+            record(() => error);
+            record(view);
+          }
+        } finally {
+          foreign.close();
+        }
+      });
+    });
+  }
+
+  it("should match jsdom after every one of 3,000 random structure changes", () => {
+    // Given: the id fixture, another document and another Window.
+    // When: random structure changes of every kind run on elements of all three.
+    // Then: after each step every id lookup in the document equals jsdom's.
+    const run = (Constructor: typeof JSDOM): unknown[] => {
+      const steps: unknown[] = [];
+      trace(Constructor, idModes["no-quirks"], ({ document, window }) => {
+        const next = random(0x3b7);
+        // By name: a node moved through another Window can come back with that Window's wrapper in
+        // RunDOM where jsdom keeps this Window's, which `instanceof` would report as an id difference.
+        const view = idView(labeller(), true);
+        const other = document.implementation.createHTMLDocument("other");
+        bodyOf(other).innerHTML = idSnippets.join("");
+        const foreign = new Constructor(idModes["no-quirks"]).window;
+        try {
+          const changes = Object.values(
+            structureChanges({ document, other, foreign: foreign.document }, idStructurePool),
+          );
+          for (let step = 0; step < 3_000; step++) {
+            const local = elementsWithin(bodyOf(document));
+            if (local.length < 40) bodyOf(document).insertAdjacentHTML("beforeend", idMarkup);
+            const pool = next(4) ? local : elementsWithin(bodyOf(other));
+            const target =
+              pool[next(pool.length)] ?? bodyOf(document).appendChild(document.createElement("i"));
+            let error = "";
+            try {
+              changes[next(changes.length)]?.(target, next);
+            } catch (cause) {
+              error = cause instanceof Error ? cause.name : String(cause);
+            }
+            steps.push([error, view(window, document)]);
+          }
+        } finally {
+          foreign.close();
+        }
+      });
+      return steps;
+    };
+    const ours = run(JSDOM);
+    const theirs = run(reference.JSDOM);
+    const first = ours.findIndex(
+      (step, index) => JSON.stringify(step) !== JSON.stringify(theirs[index]),
+    );
+    expect(first === -1 ? null : [first, ours[first]]).toEqual(
+      first === -1 ? null : [first, theirs[first]],
+    );
+    expect(ours.length).toBe(theirs.length);
+  }, 180_000);
+
+  it("should match jsdom for ids the parser inserts during document.write", () => {
+    // Given: a page whose scripts look ids up, then write more holders, then look up again.
+    // When: the parser inserts the written holders after the id index exists.
+    // Then: every recorded answer equals jsdom's.
+    const page =
+      `<!doctype html><body>${"<p></p>".repeat(80)}<i id=a class=one></i><script>` +
+      `window.log = [];` +
+      `const read = () => window.log.push(["a", "w", "q"].map((id) => [document.getElementById(id)?.className ?? null, document.querySelector("#" + id)?.className ?? null]));` +
+      `read(); read();` +
+      `document.write("<b id=w class=two></b><b id=a class=three></b>");` +
+      `read();` +
+      `</script><script>read(); document.write("<u id=q class=four></u>"); document.getElementById("a").remove(); read();</script></body>`;
+    const log = (Constructor: typeof JSDOM): unknown => {
+      const { window } = new Constructor(page, { runScripts: "dangerously" });
+      try {
+        return Reflect.get(window, "log");
+      } finally {
+        window.close();
+      }
+    };
+    expect(log(JSDOM)).toEqual(log(reference.JSDOM));
+  });
+
+  it("should name the first holder when a replacement follows an id write to a key awaiting repair", () => {
+    // Given: two holders of id x with the index built, the first removed so x awaits repair.
+    // When: a later element takes id x, then is replaced by another element with id x.
+    // Then: the lookup names the remaining first holder in tree order, as jsdom does.
+    expectSameAsJsdom(
+      `<!doctype html><div id=x class=a></div><div id=x class=b></div><div class=c></div>${"<p></p>".repeat(100)}`,
+      ({ document, record }) => {
+        const read = () => document.getElementById("x")?.className ?? null;
+        for (let index = 0; index < 6; index++) document.getElementById(`z${index}`);
+        record(read);
+        document.querySelector("#x")?.remove();
+        const later = document.querySelector(".c");
+        if (!later) throw new Error("Expected the third div");
+        later.id = "x";
+        const replacement = document.createElement("div");
+        replacement.className = "d";
+        replacement.id = "x";
+        later.replaceWith(replacement);
+        record(read);
+      },
+    );
+  });
+});
+
 /** A seeded generator, so both implementations take the same random path. */
 function random(seed: number): (limit: number) => number {
   // mulberry32: unlike a plain LCG, its low bits do not cycle with a short period.
@@ -866,6 +1018,47 @@ describe("id change then lookup scaling", () => {
     "changes a row's id, then finds it with querySelector('#id')",
     rowsOf,
     (fixture) => renameThenFind(fixture, (id) => fixture.window.document.querySelector(`#${id}`)),
+    ({ window }) => window.close(),
+  );
+});
+
+describe("structure change then lookup scaling", () => {
+  // Each case: given n rows with ids, when one node enters or leaves before each of n lookups of
+  // its id, then time grows linearly, which holds only while the id index follows the change.
+  expectLinear(
+    "appends a row with a fresh id, then finds it with getElementById",
+    rowsOf,
+    ({ window, rows }) => {
+      const list = rows[0]?.parentNode;
+      let found = 0;
+      for (let index = 0; index < rows.length; index++) {
+        const row = window.document.createElement("li");
+        row.id = `unique${renamed++}`;
+        list?.appendChild(row);
+        if (window.document.getElementById(row.id) === row) found++;
+        row.remove();
+      }
+      return found;
+    },
+    ({ window }) => window.close(),
+  );
+
+  expectLinear(
+    "removes a row, then misses its id with getElementById",
+    rowsOf,
+    ({ window, rows }) => {
+      let missed = 0;
+      for (let index = 0; index < rows.length; index++) {
+        const row = rows[(index * 4093) % rows.length];
+        const next = row?.nextSibling ?? null;
+        const parent = row?.parentNode;
+        if (!row || !parent) continue;
+        row.remove();
+        if (window.document.getElementById(row.id) === null) missed++;
+        parent.insertBefore(row, next);
+      }
+      return missed;
+    },
     ({ window }) => window.close(),
   );
 });

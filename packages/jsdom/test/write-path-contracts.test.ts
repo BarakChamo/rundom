@@ -8,6 +8,7 @@ const reference: { JSDOM: typeof JSDOM } = createRequire(import.meta.url)("jsdom
 
 type Window = JSDOM["window"];
 type Element = InstanceType<Window["Element"]>;
+type Node = InstanceType<Window["Node"]>;
 type Records = ReturnType<InstanceType<Window["MutationObserver"]>["takeRecords"]>;
 
 const XHTML = "http://www.w3.org/1999/xhtml";
@@ -274,13 +275,7 @@ describe("MutationObserver delivery under random writes", () => {
               break;
             case 10: {
               const parent = pick(connected);
-              // A move within one parent reports a different previousSibling; pinned below.
-              if (
-                !target.contains(parent) &&
-                target.parentNode !== parent &&
-                target.localName !== "main"
-              )
-                parent.prepend(target);
+              if (!target.contains(parent) && target.localName !== "main") parent.prepend(target);
               break;
             }
             default:
@@ -305,29 +300,51 @@ describe("MutationObserver delivery under random writes", () => {
 
 describe("MutationObserver records for a move within one parent", () => {
   it.each([
-    { name: "RunDOM", Constructor: JSDOM, previous: null },
-    { name: "jsdom", Constructor: reference.JSDOM, previous: "B" },
-  ])(
-    "$name reports previousSibling $previous when the only child is prepended again",
-    ({ Constructor, previous }) => {
-      // Given: an observed parent whose only child is an element
-      const { window } = new Constructor("<p><b>x</b></p>");
-      const parent = window.document.querySelector("p");
-      const child = parent?.firstChild;
-      if (!parent || !child) throw new Error("Expected the fixture");
-      const observer = new window.MutationObserver(() => {});
-      observer.observe(parent, { childList: true });
-
-      // When: the child is prepended to its own parent
-      parent.prepend(child);
-
-      // Then: jsdom reads previousSibling before the child leaves, as the DOM standard's insert
-      // steps do; RunDOM reads it afterwards. This existing departure is pinned, not hidden.
-      const records = observer.takeRecords();
-      expect(records.map((record) => record.previousSibling?.nodeName ?? null)).toEqual([
-        null,
-        previous,
-      ]);
-    },
-  );
+    ["prepended again", (parent: Element, child: Node) => parent.prepend(child)],
+    ["appended again", (parent: Element, child: Node) => parent.append(child)],
+    ["inserted before itself", (parent: Element, child: Node) => parent.insertBefore(child, child)],
+    [
+      "inserted before its next sibling",
+      (parent: Element, child: Node) => parent.insertBefore(child, child.nextSibling),
+    ],
+    [
+      "moved to the front",
+      (parent: Element, child: Node) => parent.prepend(parent.lastChild ?? child),
+    ],
+    [
+      "replacing its next sibling",
+      (parent: Element, child: Node) => {
+        const next = child.nextSibling;
+        if (next) parent.replaceChild(child, next);
+      },
+    ],
+    ["replacing itself", (parent: Element, child: Node) => parent.replaceChild(child, child)],
+  ])("should report the siblings jsdom reports when a child is %s", (_, move) => {
+    // Given: an observed parent with three children
+    // When: one child moves within that parent
+    // Then: every record names the siblings jsdom names, which jsdom reads before the child
+    // leaves, as the DOM standard's insert and replace steps do
+    const recordsOf = (Constructor: typeof JSDOM): unknown => {
+      const { window } = new Constructor("<p><b>x</b><i>y</i><u>z</u></p>");
+      try {
+        const parent = window.document.querySelector("p");
+        const child = parent?.firstChild;
+        if (!parent || !child) throw new Error("Expected the fixture");
+        const observer = new window.MutationObserver(() => {});
+        observer.observe(parent, { childList: true });
+        move(parent, child);
+        return observer
+          .takeRecords()
+          .map((record) => [
+            Array.from(record.addedNodes, (node) => node?.nodeName),
+            Array.from(record.removedNodes, (node) => node?.nodeName),
+            record.previousSibling?.nodeName ?? null,
+            record.nextSibling?.nodeName ?? null,
+          ]);
+      } finally {
+        window.close();
+      }
+    };
+    expect(recordsOf(JSDOM)).toEqual(recordsOf(reference.JSDOM));
+  });
 });
