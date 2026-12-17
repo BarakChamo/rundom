@@ -129,6 +129,10 @@ let hasShadowParents = false;
 type ListenerPhases = { capture?: ListenerList; bubble?: ListenerList };
 const listeners = new WeakMap<object, Map<string, ListenerPhases>>();
 type EventRecord = {
+  type: string;
+  bubbles: boolean;
+  cancelable: boolean;
+  composed: boolean;
   state: DispatchState | null;
   timestamp: number;
   trust: boolean | undefined;
@@ -137,9 +141,75 @@ type EventRecord = {
   stoppedEarly: boolean;
   /** Set by legacy document.createEvent until initEvent runs. */
   uninitialized: boolean;
-  mouse: boolean;
+  /** Present for MouseEvent and its subclasses; a click with mouse data runs activation. */
+  mouse: MouseData | undefined;
   related: object | undefined;
+  /** UIEvent's number or CustomEvent's any; `kind` says which interface wrote it. */
+  detail: unknown;
+  view: object | null;
+  which: number;
+  modifiers: Set<string> | undefined;
+  pointer: PointerData | undefined;
+  /** Interface brand bits (`uiKind` and friends), since the record replaces per-class private fields. */
+  kind: number;
 };
+
+type MouseData = Record<
+  "screenX" | "screenY" | "clientX" | "clientY" | "movementX" | "movementY" | "button" | "buttons",
+  number
+>;
+type PointerData = {
+  pointerId: number;
+  width: number;
+  height: number;
+  pressure: number;
+  tangentialPressure: number;
+  tiltX: number | undefined;
+  tiltY: number | undefined;
+  twist: number;
+  altitudeAngle: number | undefined;
+  azimuthAngle: number | undefined;
+  pointerType: string;
+  isPrimary: boolean;
+  persistentDeviceId: number;
+  coalescedEvents: object[];
+  predictedEvents: object[];
+};
+
+const uiKind = 1;
+const mouseKind = 2;
+const pointerKind = 4;
+const customKind = 8;
+const focusKind = 16;
+
+// Every Window's events share this one creator, so the record keeps one hidden class however many
+// Windows a process runs (per-Window private fields gave each Window its own shapes).
+function newEventRecord(
+  type: string,
+  init: { bubbles?: boolean; cancelable?: boolean; composed?: boolean } | undefined,
+  timestamp: number,
+): EventRecord {
+  return {
+    type,
+    bubbles: Boolean(init?.bubbles),
+    cancelable: Boolean(init?.cancelable),
+    composed: Boolean(init?.composed),
+    state: null,
+    timestamp,
+    trust: undefined,
+    canceled: false,
+    stoppedEarly: false,
+    uninitialized: false,
+    mouse: undefined,
+    related: undefined,
+    detail: null,
+    view: null,
+    which: 0,
+    modifiers: undefined,
+    pointer: undefined,
+    kind: 0,
+  };
+}
 
 /** Returns its argument from `new`, so a subclass can add private fields to an existing object. */
 class Identity {
@@ -156,6 +226,10 @@ class EventSlot extends Identity {
     super(target);
     this.#record = record;
   }
+  /** A direct private read: V8 throws the TypeError for any receiver without the brand. */
+  static get(value: unknown): EventRecord {
+    return (value as EventSlot).#record;
+  }
   static read(value: unknown): EventRecord | undefined {
     return typeof value === "object" && value !== null && #record in value
       ? value.#record
@@ -165,8 +239,25 @@ class EventSlot extends Identity {
 
 /** Shared brands survive cross-realm borrowing and adoption; missing metadata is an invalid receiver. */
 function eventRecord(event: unknown): EventRecord {
-  const record = EventSlot.read(event);
-  if (!record) throw new TypeError("Expected a DOM Event");
+  return EventSlot.get(event);
+}
+
+function mouseOf(event: unknown): MouseData {
+  const mouse = EventSlot.get(event).mouse;
+  if (!mouse) throw new TypeError("Illegal invocation");
+  return mouse;
+}
+
+function pointerOf(event: unknown): PointerData {
+  const pointer = EventSlot.get(event).pointer;
+  if (!pointer) throw new TypeError("Illegal invocation");
+  return pointer;
+}
+
+/** The record of an event that implements the interface whose brand bit is `kind`. */
+function kindRecord(event: unknown, kind: number): EventRecord {
+  const record = EventSlot.get(event);
+  if ((record.kind & kind) === 0) throw new TypeError("Illegal invocation");
   return record;
 }
 
@@ -387,41 +478,22 @@ export function createEvents(
       Object.defineProperties(this.prototype, phaseDescriptors);
     }
 
-    #type: string;
-    #bubbles: boolean;
-    #cancelable: boolean;
-    readonly #composed: boolean;
-
     constructor(
       type: string,
       init?: { bubbles?: boolean; cancelable?: boolean; composed?: boolean },
     ) {
       if (arguments.length === 0) throw new TypeError("Event requires a type");
-      this.#type = String(type);
-      this.#bubbles = Boolean(init?.bubbles);
-      this.#cancelable = Boolean(init?.cancelable);
-      this.#composed = Boolean(init?.composed);
-      new EventSlot(this, {
-        state: null,
-        timestamp: eventTime(),
-        trust: undefined,
-        canceled: false,
-        stoppedEarly: false,
-        uninitialized: false,
-        mouse: false,
-        related: undefined,
-      });
+      new EventSlot(this, newEventRecord(String(type), init, eventTime()));
       Object.defineProperty(this, "isTrusted", trustDescriptor);
     }
     initEvent(type: string, bubbles = false, cancelable = false): void {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       const name = String(type);
-      const record = EventSlot.read(this);
-      if (record?.state?.current) return;
-      this.#type = name;
-      this.#bubbles = Boolean(bubbles);
-      this.#cancelable = Boolean(cancelable);
-      if (!record) throw new TypeError("Expected a DOM Event");
+      const record = eventRecord(this);
+      if (record.state?.current) return;
+      record.type = name;
+      record.bubbles = Boolean(bubbles);
+      record.cancelable = Boolean(cancelable);
       record.canceled = false;
       record.trust = undefined;
       record.state = null;
@@ -432,16 +504,16 @@ export function createEvents(
       return "Event";
     }
     get type(): string {
-      return this.#type;
+      return eventRecord(this).type;
     }
     get bubbles(): boolean {
-      return this.#bubbles;
+      return eventRecord(this).bubbles;
     }
     get cancelable(): boolean {
-      return this.#cancelable;
+      return eventRecord(this).cancelable;
     }
     get composed(): boolean {
-      return this.#composed;
+      return eventRecord(this).composed;
     }
     get defaultPrevented(): boolean {
       return eventCanceled(this);
@@ -457,19 +529,19 @@ export function createEvents(
     }
 
     get target(): EventTarget | null {
-      return (EventSlot.read(this)?.state?.target as EventTarget | undefined) ?? null;
+      return (eventRecord(this).state?.target as EventTarget | undefined) ?? null;
     }
     get currentTarget(): EventTarget | null {
-      return (EventSlot.read(this)?.state?.current as EventTarget | undefined) ?? null;
+      return (eventRecord(this).state?.current as EventTarget | undefined) ?? null;
     }
     get srcElement(): EventTarget | null {
-      return this.target;
+      return (eventRecord(this).state?.target as EventTarget | undefined) ?? null;
     }
     get eventPhase(): number {
-      return EventSlot.read(this)?.state?.phase ?? 0;
+      return eventRecord(this).state?.phase ?? 0;
     }
     composedPath(): EventTarget[] {
-      const state = EventSlot.read(this)?.state;
+      const state = eventRecord(this).state;
       if (!state?.current) return [];
       const membership = state.closedMembership;
       if (!membership) return state.path.slice() as EventTarget[];
@@ -479,26 +551,25 @@ export function createEvents(
       ) as EventTarget[];
     }
     stopPropagation(): void {
-      const record = EventSlot.read(this);
-      if (record?.state) record.state.stopped = true;
-      else if (record) record.stoppedEarly = true;
+      const record = eventRecord(this);
+      if (record.state) record.state.stopped = true;
+      else record.stoppedEarly = true;
     }
     stopImmediatePropagation(): void {
-      const record = EventSlot.read(this);
-      if (record?.state) record.state.immediate = record.state.stopped = true;
-      else if (record) record.stoppedEarly = true;
+      const record = eventRecord(this);
+      if (record.state) record.state.immediate = record.state.stopped = true;
+      else record.stoppedEarly = true;
     }
     get cancelBubble(): boolean {
-      const record = EventSlot.read(this);
-      return record?.state?.stopped ?? record?.stoppedEarly ?? false;
+      const record = eventRecord(this);
+      return record.state?.stopped ?? record.stoppedEarly;
     }
     set cancelBubble(value: boolean) {
       if (value) this.stopPropagation();
     }
     preventDefault(): void {
-      if (!this.#cancelable) return;
       const record = eventRecord(this);
-      if (!record.state?.passive) record.canceled = true;
+      if (record.cancelable && !record.state?.passive) record.canceled = true;
     }
   }
 
@@ -811,14 +882,15 @@ export function createEvents(
   type UIEventInit = EventInit & { detail?: number; view?: object | null; which?: number };
 
   class CustomEvent extends Event {
-    #detail: unknown;
     constructor(type: string, init?: EventInit & { detail?: unknown }) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
-      this.#detail = init?.detail ?? null;
+      const record = eventRecord(this);
+      record.detail = init?.detail ?? null;
+      record.kind = customKind;
     }
     get detail(): unknown {
-      return this.#detail;
+      return kindRecord(this, customKind).detail;
     }
     initCustomEvent(
       type: string,
@@ -827,9 +899,10 @@ export function createEvents(
       detail: unknown = null,
     ): void {
       if (arguments.length < 1) throw new TypeError("An event type is required");
-      if (EventSlot.read(this)?.state?.current) return;
+      const record = kindRecord(this, customKind);
+      if (record.state?.current) return;
       super.initEvent(type, bubbles, cancelable);
-      this.#detail = detail;
+      record.detail = detail;
     }
     override get [Symbol.toStringTag](): string {
       return "CustomEvent";
@@ -837,27 +910,25 @@ export function createEvents(
   }
 
   class UIEvent extends Event {
-    #detail: number;
-    #view: object | null;
-    readonly #which: number;
     constructor(type: string, init?: UIEventInit) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       validateEventDictionary(init);
       super(type, init);
-      this.#detail = Number(init?.detail) | 0;
-      this.#view = init?.view ?? null;
-      if (this.#view !== null && !isWindow?.(this.#view))
-        throw new TypeError("Event view must be a Window");
-      this.#which = Number(init?.which) >>> 0;
+      const record = eventRecord(this);
+      record.kind = uiKind;
+      record.detail = Number(init?.detail) | 0;
+      const view = (record.view = init?.view ?? null);
+      if (view !== null && !isWindow?.(view)) throw new TypeError("Event view must be a Window");
+      record.which = Number(init?.which) >>> 0;
     }
     get detail(): number {
-      return this.#detail;
+      return kindRecord(this, uiKind).detail as number;
     }
     get view(): object | null {
-      return this.#view;
+      return kindRecord(this, uiKind).view;
     }
     get which(): number {
-      return this.#which;
+      return kindRecord(this, uiKind).which;
     }
     initUIEvent(
       type: string,
@@ -868,22 +939,22 @@ export function createEvents(
     ): void {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       if (view !== null && !isWindow?.(view)) throw new TypeError("Event view must be a Window");
-      if (EventSlot.read(this)?.state?.current) return;
+      const record = kindRecord(this, uiKind);
+      if (record.state?.current) return;
       super.initEvent(type, bubbles, cancelable);
-      this.#view = view;
-      this.#detail = Number(detail) | 0;
+      record.view = view;
+      record.detail = Number(detail) | 0;
     }
     override get [Symbol.toStringTag](): string {
       return "UIEvent";
     }
   }
 
-  function relatedTargetOf(event: Event): EventTarget | null {
-    const record = EventSlot.read(event);
-    const state = record?.state;
+  function relatedTargetOf(record: EventRecord): EventTarget | null {
+    const state = record.state;
     return (
       (state?.relatedTarget === undefined
-        ? (record?.related as EventTarget | undefined)
+        ? (record.related as EventTarget | undefined)
         : (state.relatedTarget as EventTarget | null)) ?? null
     );
   }
@@ -892,10 +963,12 @@ export function createEvents(
     constructor(type: string, init?: UIEventInit & { relatedTarget?: EventTarget | null }) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
-      setRelatedTarget(this, init?.relatedTarget ?? null);
+      const record = eventRecord(this);
+      record.related = init?.relatedTarget ?? undefined;
+      record.kind = uiKind | focusKind;
     }
     get relatedTarget(): EventTarget | null {
-      return relatedTargetOf(this);
+      return relatedTargetOf(kindRecord(this, focusKind));
     }
     override get [Symbol.toStringTag](): string {
       return "FocusEvent";
@@ -918,7 +991,7 @@ export function createEvents(
       >
     > & { relatedTarget?: EventTarget | null };
 
-  function mouseData(init?: MouseEventInit) {
+  function mouseData(init?: MouseEventInit): MouseData {
     return {
       screenX: finiteNumber(init?.screenX),
       screenY: finiteNumber(init?.screenY),
@@ -932,60 +1005,58 @@ export function createEvents(
   }
 
   class MouseEvent extends UIEvent {
-    readonly #mouse: ReturnType<typeof mouseData>;
-    #modifiers: Set<string> | undefined;
     constructor(type: string, init?: MouseEventInit) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
-      this.#mouse = mouseData(init);
       const record = eventRecord(this);
+      record.mouse = mouseData(init);
       record.related = init?.relatedTarget ?? undefined;
-      record.mouse = true;
-      this.#modifiers = modifierState(init);
+      record.modifiers = modifierState(init);
+      record.kind = uiKind | mouseKind;
     }
     get screenX() {
-      return this.#mouse.screenX;
+      return mouseOf(this).screenX;
     }
     get screenY() {
-      return this.#mouse.screenY;
+      return mouseOf(this).screenY;
     }
     get clientX() {
-      return this.#mouse.clientX;
+      return mouseOf(this).clientX;
     }
     get clientY() {
-      return this.#mouse.clientY;
+      return mouseOf(this).clientY;
     }
     get movementX() {
-      return this.#mouse.movementX;
+      return mouseOf(this).movementX;
     }
     get movementY() {
-      return this.#mouse.movementY;
+      return mouseOf(this).movementY;
     }
     get button() {
-      return this.#mouse.button;
+      return mouseOf(this).button;
     }
     get buttons() {
-      return this.#mouse.buttons;
+      return mouseOf(this).buttons;
     }
     get relatedTarget() {
-      return relatedTargetOf(this);
+      return relatedTargetOf(kindRecord(this, mouseKind));
     }
     get ctrlKey(): boolean {
-      return this.#modifiers?.has("Control") ?? false;
+      return kindRecord(this, mouseKind).modifiers?.has("Control") ?? false;
     }
     get shiftKey(): boolean {
-      return this.#modifiers?.has("Shift") ?? false;
+      return kindRecord(this, mouseKind).modifiers?.has("Shift") ?? false;
     }
     get altKey(): boolean {
-      return this.#modifiers?.has("Alt") ?? false;
+      return kindRecord(this, mouseKind).modifiers?.has("Alt") ?? false;
     }
     get metaKey(): boolean {
-      return this.#modifiers?.has("Meta") ?? false;
+      return kindRecord(this, mouseKind).modifiers?.has("Meta") ?? false;
     }
     getModifierState(key: string): boolean {
       if (arguments.length < 1) throw new TypeError("A modifier key is required");
-      const name = String(key);
-      return this.#modifiers?.has(name) ?? false;
+      const record = kindRecord(this, mouseKind);
+      return record.modifiers?.has(String(key)) ?? false;
     }
     get x(): number {
       return this.clientX;
@@ -1030,9 +1101,10 @@ export function createEvents(
         clientY: +clientY >> 0,
         button,
       });
-      if (EventSlot.read(this)?.state?.current) return;
+      const record = kindRecord(this, mouseKind);
+      if (record.state?.current) return;
       super.initUIEvent(type, bubbles, cancelable, view, detail);
-      Object.assign(this.#mouse, {
+      Object.assign(mouseOf(this), {
         screenX: data.screenX,
         screenY: data.screenY,
         clientX: data.clientX,
@@ -1040,7 +1112,7 @@ export function createEvents(
         button: data.button,
       });
       setRelatedTarget(this, relatedTarget);
-      this.#modifiers = updateModifiers(this.#modifiers, { ctrlKey, altKey, shiftKey, metaKey });
+      record.modifiers = updateModifiers(record.modifiers, { ctrlKey, altKey, shiftKey, metaKey });
     }
     override get [Symbol.toStringTag](): string {
       return "MouseEvent";
@@ -1173,7 +1245,7 @@ export function createEvents(
       predictedEvents?: Iterable<PointerEvent>;
     };
 
-  function pointerData(init?: PointerEventInit) {
+  function pointerData(init?: PointerEventInit): PointerData {
     return {
       pointerId: Number(init?.pointerId) | 0,
       width: finiteNumber(init?.width, 1),
@@ -1195,56 +1267,57 @@ export function createEvents(
   }
 
   class PointerEvent extends MouseEvent {
-    readonly #pointer: ReturnType<typeof pointerData>;
     constructor(type: string, init?: PointerEventInit) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
-      this.#pointer = pointerData(init);
+      const record = eventRecord(this);
+      record.pointer = pointerData(init);
+      record.kind = uiKind | mouseKind | pointerKind;
     }
     get pointerId() {
-      return this.#pointer.pointerId;
+      return pointerOf(this).pointerId;
     }
     get width() {
-      return this.#pointer.width;
+      return pointerOf(this).width;
     }
     get height() {
-      return this.#pointer.height;
+      return pointerOf(this).height;
     }
     get pressure() {
-      return this.#pointer.pressure;
+      return pointerOf(this).pressure;
     }
     get tangentialPressure() {
-      return this.#pointer.tangentialPressure;
+      return pointerOf(this).tangentialPressure;
     }
     get tiltX() {
-      return this.#pointer.tiltX;
+      return pointerOf(this).tiltX;
     }
     get tiltY() {
-      return this.#pointer.tiltY;
+      return pointerOf(this).tiltY;
     }
     get twist() {
-      return this.#pointer.twist;
+      return pointerOf(this).twist;
     }
     get altitudeAngle() {
-      return this.#pointer.altitudeAngle;
+      return pointerOf(this).altitudeAngle;
     }
     get azimuthAngle() {
-      return this.#pointer.azimuthAngle;
+      return pointerOf(this).azimuthAngle;
     }
     get pointerType() {
-      return this.#pointer.pointerType;
+      return pointerOf(this).pointerType;
     }
     get isPrimary() {
-      return this.#pointer.isPrimary;
+      return pointerOf(this).isPrimary;
     }
     get persistentDeviceId() {
-      return this.#pointer.persistentDeviceId;
+      return pointerOf(this).persistentDeviceId;
     }
     getCoalescedEvents(): PointerEvent[] {
-      return this.#pointer.coalescedEvents.slice();
+      return pointerOf(this).coalescedEvents.slice() as PointerEvent[];
     }
     getPredictedEvents(): PointerEvent[] {
-      return this.#pointer.predictedEvents.slice();
+      return pointerOf(this).predictedEvents.slice() as PointerEvent[];
     }
     override get [Symbol.toStringTag](): string {
       return "PointerEvent";
@@ -1648,7 +1721,7 @@ export function createEvents(
       let originalRoot: object | undefined;
       let current: object = this;
       // initEvent is ignored while dispatching, so the type cannot change below.
-      const type = event.type;
+      const type = record.type;
       const isLoad = type === "load";
       // With no listener of this type anywhere, no shadow boundary and no click activation, the
       // path is read by nothing: propagation is skipped below and the target needs no adjustment.
@@ -1667,7 +1740,7 @@ export function createEvents(
           hasShadowPath = true;
           hasClosedRoot ||= boundary.closed;
           originalRoot ??= shadowRootFor(this);
-          if (!event.composed && current === originalRoot) {
+          if (!record.composed && current === originalRoot) {
             clearTarget = true;
             break;
           }
@@ -1730,13 +1803,13 @@ export function createEvents(
         invoke(this, event, type, state, true, shadowItems?.[0] ?? false);
         if (!state.stopped) invoke(this, event, type, state, false, shadowItems?.[0] ?? false);
       }
-      if (event.bubbles || targets) {
+      if (record.bubbles || targets) {
         for (let index = 1; index < path.length && !state.stopped; index++) {
           const ancestor = path[index];
           if (!ancestor) continue;
           state.target = targets?.[index] ?? target;
           const atTarget = state.target === ancestor;
-          if (!atTarget && !event.bubbles) continue;
+          if (!atTarget && !record.bubbles) continue;
           if (adjustedRelated) state.relatedTarget = adjustedRelated[index] ?? null;
           state.phase = atTarget ? 2 : 3;
           state.current = ancestor;
@@ -1936,7 +2009,9 @@ export function createEvents(
     createAbortInterfaces,
     currentEvent: () => eventContext.current as Event | undefined,
     parent,
-    relatedTargetOf,
+    relatedTargetOf: (event: Event) => relatedTargetOf(eventRecord(event)),
+    /** The event's shared state record; throws a TypeError for anything that is not an event. */
+    record: eventRecord,
     /**
      * Whether a listener of `type` exists on any target. Without one, an event built and
      * dispatched only by internal activation reaches no script and need not be built at all.

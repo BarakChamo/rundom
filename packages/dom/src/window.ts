@@ -5889,9 +5889,11 @@ function buildWindow(
     }
   }
   function prepareNodeDispatch(node: Node, event: InstanceType<typeof Event>): void {
-    const type = event.type;
+    // The shared record reads one shape however many Windows the process has run.
+    const record = events.record(event);
+    const type = record.type;
     if (type === "click" || type === "mousedown" || type === "pointerdown" || type === "keydown")
-      noteFocusInput(raw(node), event);
+      noteFocusInput(raw(node), event, type);
     // Nothing reads the path of an event no listener, shadow root or activation can observe.
     if (events.pathUnobserved(event, type)) return;
     // Only dispatch needs wrappers for ancestors; parsing never allocates them.
@@ -5899,7 +5901,7 @@ function buildWindow(
     const relatedRecord = related && nodeRecord(related);
     if (relatedRecord) bindPath(relatedRecord.node, true);
     const start = raw(node);
-    const composed = event.composed || Boolean(relatedRecord);
+    const composed = record.composed || Boolean(relatedRecord);
     // A related target's walk may rewrite links of this path, so only a lone path is remembered.
     if (start === boundStart && composed === boundComposed && !relatedRecord) return;
     bindPath(start, composed);
@@ -8034,10 +8036,10 @@ function buildWindow(
     }
   }
 
-  function noteFocusInput(node: Raw.Node, event: InstanceType<typeof Event>): void {
+  function noteFocusInput(node: Raw.Node, event: InstanceType<typeof Event>, type: string): void {
     // The connection walk runs only when the input would change the document's pointer state.
     const owner = ownerRecord(node);
-    if (event.type === "keydown") {
+    if (type === "keydown") {
       if (!(event instanceof KeyboardEvent) || event.altKey || event.ctrlKey || event.metaKey)
         return;
       if (pointerFocusDocuments?.has(owner) && treeRoot(node, true) === owner)
