@@ -353,6 +353,8 @@ function validAttributeName(name: string): boolean {
 }
 // The last attribute name found valid and free of ASCII uppercase; writes and reads mostly repeat one.
 let plainAttributeName: string | undefined;
+// The last element name found valid and free of ASCII uppercase; `createElement` mostly repeats one.
+let plainElementName: string | undefined;
 
 function attribute(element: Raw.Element, name: string): string | null {
   return element.attrs.find((attr) => !attr.namespace && attr.name === name)?.value ?? null;
@@ -4212,6 +4214,11 @@ function buildWindow(
       const foreign = realmWrappers.get(realm);
       if (foreign) return foreign(node) as Element;
     }
+    return constructElement(node);
+  }
+
+  /** Allocates the wrapper of an element that has none and belongs to this realm. */
+  function constructElement(node: Raw.Element): Element {
     if (node.namespaceURI === html.NS.SVG) return wrapSVGElement(node);
     if (node.namespaceURI !== html.NS.HTML) return new Element(token, node);
     const name = elementLocalName(node);
@@ -4327,7 +4334,7 @@ function buildWindow(
       const foreign = realmWrappers.get(realm);
       if (foreign) return foreign(node) as Node;
     }
-    if (tree.isElementNode(node)) return wrapElement(node);
+    if (tree.isElementNode(node)) return constructElement(node);
     if (tree.isTextNode(node)) return new Text(token, node);
     if (tree.isDocumentTypeNode(node)) return new DocumentType(token, node);
     if (tree.isCommentNode(node)) {
@@ -5364,7 +5371,8 @@ function buildWindow(
       const handle = wrapHandle ? wrapHandle(this) : this;
       records.set(
         handle,
-        tree.isElementNode(record)
+        // Same answer as `tree.isElementNode`'s `hasOwnProperty` call: only raw elements carry `tagName`.
+        "tagName" in record
           ? { kind: "element", node: record, realm: token }
           : { kind: "other", node: record, realm: token },
       );
@@ -6267,7 +6275,7 @@ function buildWindow(
     constructor(key: symbol, node: DataNode);
     constructor(value: string | symbol = "", node?: DataNode) {
       if (node && typeof value === "symbol") super(value, node);
-      else super(token, { nodeName: "#text", value: String(value), parentNode: null });
+      else super(token, { nodeName: "#text", value: domString(value), parentNode: null });
     }
     get assignedSlot(): HTMLSlotElement | null {
       return visibleAssignedSlot(this);
@@ -6307,7 +6315,7 @@ function buildWindow(
     constructor(key: symbol, node: Raw.CommentNode);
     constructor(value: string | symbol = "", node?: Raw.CommentNode) {
       if (node && typeof value === "symbol") super(value, node);
-      else super(token, tree.createCommentNode(String(value)));
+      else super(token, tree.createCommentNode(domString(value)));
     }
   }
 
@@ -7951,13 +7959,15 @@ function buildWindow(
     return customized?.localName === localName && customized.is !== null ? customized : undefined;
   }
 
-  function constructDocumentCustomElement(handle: Element): Element {
-    if (!customDefinitions) return handle;
-    const record = element(handle);
-    if (record.namespaceURI !== html.NS.HTML) return handle;
-    const definition = definitionForElement(record);
-    if (!definition) return handle;
+  /** Wraps a fresh element of this realm, running its custom constructor first when one is defined. */
+  function constructDocumentCustomElement(record: Raw.Element): Element {
+    const definition =
+      customDefinitions && record.namespaceURI === html.NS.HTML
+        ? definitionForElement(record)
+        : undefined;
+    if (!definition) return constructElement(record);
     if (definition.is !== null) {
+      const handle = constructElement(record);
       upgradeCustomElement(record, definition);
       return handle;
     }
@@ -7983,6 +7993,8 @@ function buildWindow(
       return result;
     } catch (cause) {
       customStates.set(record, null);
+      // The discarded element gets its wrapper only now: nothing could reach it before.
+      const handle = constructElement(record);
       Object.setPrototypeOf(handle, HTMLUnknownElement.prototype);
       reportRuntimeError(cause);
       return handle;
@@ -9342,19 +9354,17 @@ function buildWindow(
     target: CustomConstructor,
     definition: CustomDefinition,
   ): object {
-    let prototype: unknown;
-    // Native GetPrototypeFromConstructor supplies GetFunctionRealm even for bound functions and
-    // nested proxies. Observe its single prototype read while preserving the original receiver.
-    const probe = new Proxy(target, {
-      get(original, key) {
-        const value: unknown = Reflect.get(original, key, original);
-        if (key === "prototype") prototype = value;
-        return value;
-      },
-    });
-    const allocated: object = Reflect.construct(Object, [], probe);
+    // GetPrototypeFromConstructor reads `prototype` once, with the constructor as receiver.
+    const prototype: unknown = target.prototype;
     if (prototype !== null && (typeof prototype === "object" || typeof prototype === "function"))
       return prototype;
+    // Native allocation supplies GetFunctionRealm even for bound functions and nested proxies; this
+    // probe answers its prototype read so the constructor's own `prototype` is not read twice.
+    const allocated: object = Reflect.construct(
+      Object,
+      [],
+      new Proxy(target, { get: () => prototype }),
+    );
     const realm = realmObjectPrototypes.get(Object.getPrototypeOf(allocated));
     const resolve =
       realm === undefined ? undefined : realmTreeOperations.get(realm)?.nativeHTMLElementPrototype;
@@ -17360,6 +17370,15 @@ function buildWindow(
     prefix: string | null,
     is: string | null = null,
   ): Element {
+    return constructElement(newElementRecord(name, namespace, prefix, is));
+  }
+
+  function newElementRecord(
+    name: string,
+    namespace: string | null,
+    prefix: string | null,
+    is: string | null,
+  ): Raw.Element {
     // parse5's enum lists its parser namespaces, but its adapter stores arbitrary namespace strings.
     const record = tree.createElement(name, (namespace ?? "") as html.NS, []);
     if (prefix !== null) setRawElementPrefix(record, prefix);
@@ -17371,7 +17390,7 @@ function buildWindow(
     ) {
       Object.assign(record, { content: tree.createDocumentFragment() });
     }
-    return wrapElement(record);
+    return record;
   }
 
   class DocumentType extends Node {
@@ -18220,6 +18239,7 @@ function buildWindow(
       return initializeCopiedTree(copy, owner) as T;
     }
     createDocumentFragment(): DocumentFragment {
+      if (this === document) return new DocumentFragment();
       const foreign = foreignDocumentFactory(this, "createDocumentFragment", arguments);
       if (foreign) return foreign as DocumentFragment;
       return owned(new DocumentFragment(), ownerRecord(raw(this)));
@@ -18287,39 +18307,44 @@ function buildWindow(
       return new Range(token, ownerRecord(raw(this)));
     }
     createElement(name: string, settings?: { is?: string } | string): Element {
-      const foreign = foreignDocumentFactory(this, "createElement", arguments);
+      // The Window's own document has this realm, owns itself and carries no detached settings.
+      const own = this === document;
+      const foreign = own ? undefined : foreignDocumentFactory(this, "createElement", arguments);
       if (foreign) return foreign as Element;
       if (arguments.length < 1) throw new TypeError("An element name is required");
-      const value = String(name);
-      const isXML = xmlDocumentFor(raw(this));
-      const localName = isXML ? value : asciiLower(value);
-      if (!validElementName(localName))
-        throw new DOMException("Invalid element name", "InvalidCharacterError");
-      const owner = ownerRecord(raw(this));
-      const contentType = detachedSettings?.get(owner)?.contentType ?? options.contentType;
+      const value = domString(name);
+      const isXML = own ? sourceIsXML : xmlDocumentFor(raw(this));
+      // A name that validated with no ASCII uppercase is its own local name in HTML and XML alike.
+      const localName = value === plainElementName ? value : isXML ? value : asciiLower(value);
+      if (localName !== plainElementName) {
+        if (!validElementName(localName))
+          throw new DOMException("Invalid element name", "InvalidCharacterError");
+        if (!isXML && localName === value) plainElementName = value;
+      }
+      const owner = own ? source : ownerRecord(raw(this));
+      const contentType = own
+        ? options.contentType
+        : (detachedSettings?.get(owner)?.contentType ?? options.contentType);
       const namespace = !isXML || contentType === "application/xhtml+xml" ? html.NS.HTML : null;
-      const handle = owned(
-        createElementRecord(localName, namespace, null, customOption(settings)),
-        owner,
-      );
-      return this === document ? constructDocumentCustomElement(handle) : handle;
+      const record = newElementRecord(localName, namespace, null, customOption(settings));
+      return own ? constructDocumentCustomElement(record) : owned(constructElement(record), owner);
     }
     createElementNS(
       namespace: string | null,
       qualifiedName: string,
       settings?: { is?: string } | string,
     ): Element {
-      const foreign = foreignDocumentFactory(this, "createElementNS", arguments);
+      const own = this === document;
+      const foreign = own ? undefined : foreignDocumentFactory(this, "createElementNS", arguments);
       if (foreign) return foreign as Element;
       if (arguments.length < 2) throw new TypeError("A namespace and qualified name are required");
       const ns = nullableNamespace(namespace);
       const qualified = String(qualifiedName);
       const { prefix } = extractName(ns, qualified, "element");
-      const handle = owned(
-        createElementRecord(qualified, ns, prefix, customOption(settings)),
-        ownerRecord(raw(this)),
-      );
-      return this === document ? constructDocumentCustomElement(handle) : handle;
+      const record = newElementRecord(qualified, ns, prefix, customOption(settings));
+      return own
+        ? constructDocumentCustomElement(record)
+        : owned(constructElement(record), ownerRecord(raw(this)));
     }
     createAttribute(name: string): Attr {
       const foreign = foreignDocumentFactory(this, "createAttribute", arguments);
@@ -18349,16 +18374,22 @@ function buildWindow(
       );
     }
     createTextNode(data: string): Text {
-      const foreign = foreignDocumentFactory(this, "createTextNode", arguments);
+      // The Window's own document has this realm and already owns a fresh node.
+      const foreign =
+        this === document ? undefined : foreignDocumentFactory(this, "createTextNode", arguments);
       if (foreign) return foreign as Text;
       if (arguments.length < 1) throw new TypeError("Data is required");
-      return owned(new Text(String(data)), ownerRecord(raw(this)));
+      const node = new Text(domString(data));
+      return this === document ? node : owned(node, ownerRecord(raw(this)));
     }
     createComment(data: string): Comment {
-      const foreign = foreignDocumentFactory(this, "createComment", arguments);
+      // The Window's own document has this realm and already owns a fresh node.
+      const foreign =
+        this === document ? undefined : foreignDocumentFactory(this, "createComment", arguments);
       if (foreign) return foreign as Comment;
       if (arguments.length < 1) throw new TypeError("Data is required");
-      return owned(new Comment(String(data)), ownerRecord(raw(this)));
+      const node = new Comment(domString(data));
+      return this === document ? node : owned(node, ownerRecord(raw(this)));
     }
     createCDATASection(data: string): CDATASection {
       const foreign = foreignDocumentFactory(this, "createCDATASection", arguments);
@@ -22009,7 +22040,7 @@ function buildWindow(
       node.attrs = [];
       const is = attrs.find((attr) => attr.name === "is" && !attr.namespace)?.value;
       if (is !== undefined) (customIsValues ??= new WeakMap()).set(node, is);
-      const handle = constructDocumentCustomElement(wrapElement(node));
+      const handle = constructDocumentCustomElement(node);
       const result = element(handle);
       for (const attr of attrs)
         setAttributeValue(handle, findAttributeNS(result, attr.namespace ?? null, attr.name), attr);
