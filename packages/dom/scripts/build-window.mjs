@@ -4,6 +4,9 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
+// Bun rejects Node's compilation data; loading the CSS reference below must not write data for Bun.
+process.env.RUN_DOM_CODE_CACHE = "0";
+
 const sources = fileURLToPath(new URL("../src/", import.meta.url));
 const shim = sources + "css-reference-require.ts";
 const routeReference = {

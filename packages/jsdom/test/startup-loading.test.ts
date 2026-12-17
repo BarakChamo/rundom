@@ -55,7 +55,7 @@ describe("RunDOM start-up loading", () => {
     // When: the facade is required, a Window is created, its globals are read and styles are used
     const loads = startupLoads();
     // Then: each phase loads only the artifacts it needs
-    const base = ["jsdom.cjs", "jsdom-implementation.cjs", "window.cjs"];
+    const base = ["jsdom.cjs", "jsdom-implementation.cjs", "window.cjs", "code-cache.cjs"];
     const runtime = [...base, "css-runtime.cjs"];
     expect(loads.require!.artifacts).toEqual(base);
     expect(loads.create!.artifacts).toEqual(runtime);

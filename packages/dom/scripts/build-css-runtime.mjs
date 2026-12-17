@@ -259,9 +259,8 @@ const tableArtifacts = {
   "css-reference-interfaces": interfaceFiles,
   "css-reference-properties": propertyFiles,
 };
-const tablePaths = {};
 for (const [name, members] of Object.entries(tableArtifacts)) {
-  const paths = (tablePaths[name] = [...members].map(packagePath).sort());
+  const paths = [...members].map(packagePath).sort();
   const entry = `${name}-entry`;
   const built = await Bun.build({
     entrypoints: [entry],
@@ -290,6 +289,7 @@ for (const [name, members] of Object.entries(tableArtifacts)) {
               .join("\n")}\n};
 module.exports = {
   has: (path) => Object.hasOwn(modules, path),
+  keys: () => Object.keys(modules),
   load(path) {
     const loadModule = Object.hasOwn(modules, path) ? modules[path] : undefined;
     if (!loadModule) throw new Error(\`RunDOM does not bundle CSS reference module \${path} in ${name}\`);
@@ -343,6 +343,6 @@ const reference = await Bun.build({
 });
 if (!reference.success) throw new AggregateError(reference.logs, "CSS reference build failed");
 
-execFileSync("node", ["scripts/build-css-cache.mjs", JSON.stringify(tablePaths)], {
+execFileSync("node", ["scripts/build-css-cache.mjs"], {
   stdio: "inherit",
 });

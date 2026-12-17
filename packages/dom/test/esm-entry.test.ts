@@ -35,12 +35,17 @@ describe("@run-dom/dom entry conditions", () => {
     );
 
     // Then: every CommonJS export is the identical object through import, and the only files
-    // loaded are the ESM shim and the code-cached CommonJS entry, with no bundled second copy.
+    // loaded are the ESM shim, the code-cached CommonJS entry and its shared loader, with no
+    // bundled second copy.
     expect(result).toMatchObject({
       esmNames: ["createDocumentFragment", "createWindow"],
       cjsNames: ["createDocumentFragment", "createWindow"],
       identical: ["createDocumentFragment", "createWindow"],
     });
-    expect(result).toHaveProperty("loaded", ["dist/window.js", "dist/window.cjs"]);
+    expect(result).toHaveProperty("loaded", [
+      "dist/window.js",
+      "dist/window.cjs",
+      "dist/code-cache.cjs",
+    ]);
   });
 });
