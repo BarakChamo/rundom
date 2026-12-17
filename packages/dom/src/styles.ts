@@ -88,6 +88,13 @@ import { createSlotTable } from "./slot-table.js";
 import { missingAliases } from "./css-aliases.js";
 
 const require = createRequire(import.meta.url);
+// State pseudo-classes whose answer changes only when a revision does, so frames may certify past
+// them: pointer and history states never match, and these read only attributes (any write to
+// `disabled`, `href`, `lang`, `readonly`, `required`, `type` or `contenteditable` advances the
+// style revision), the tree, and `designMode`, which advances it too. Checkedness, values,
+// validity, `:defined`, `:target`, `:dir()`, `:open` and `:state()` change without one.
+const revisionedPseudos =
+  /:(?:hover|active|visited|link|any-link|enabled|disabled|required|optional|read-only|read-write|lang\([^()]*\))(?![\w-])/gi;
 const arrayValues = Array.prototype.values;
 const setParsedOutline = Symbol();
 const setParsedDeclaration = Symbol();
@@ -8317,14 +8324,17 @@ export function createStyles(input: {
     let slots = computedFrames.get(node);
     const previous = slots?.[role];
     if (previous) forgetComputedFrame(previous);
+    // A scan that cycles through more frames than fit evicts each before its next read, so the
+    // budget covers a typical test page whole: about 1.5 frames of 95 units and 2,100 characters
+    // per element. 2,048 frames cost about 0.4 MB per Window when full.
     while (
       oldestFrame &&
-      (frameCount >= 128 ||
-        frameUnits + frame.units + (block && !frameBlocks?.has(block) ? blockUnits : 0) > 8192 ||
+      (frameCount >= 2048 ||
+        frameUnits + frame.units + (block && !frameBlocks?.has(block) ? blockUnits : 0) > 131072 ||
         frameCharacters +
           frame.characters +
           (block && !frameBlocks?.has(block) ? blockCharacters : 0) >
-          262144)
+          4194304)
     ) {
       forgetComputedFrame(oldestFrame.frame);
     }
@@ -9665,6 +9675,7 @@ export function createStyles(input: {
     "margin-bottom",
     "margin-left",
     "opacity",
+    "pointer-events",
     "position",
     "visibility",
     "z-index",
@@ -10480,8 +10491,16 @@ export function createStyles(input: {
             // A stateful selector can only affect this frame if its subject is a candidate.
             if (reusableEligible) {
               if (!selection) reusableEligible = false;
-              else if (!(selection.treeDependent ??= queryDependsOnlyOnTree(selection.text))) {
-                if ((selection.focusDependent ??= queryDependsOnTreeOrFocus(selection.text))) {
+              else if (
+                !(selection.treeDependent ??= queryDependsOnlyOnTree(
+                  selection.text.replace(revisionedPseudos, ":is(*)"),
+                ))
+              ) {
+                if (
+                  (selection.focusDependent ??= queryDependsOnTreeOrFocus(
+                    selection.text.replace(revisionedPseudos, ":is(*)"),
+                  ))
+                ) {
                   const revision = input.focusRevision();
                   reusableEligible = focusRevision === undefined || focusRevision === revision;
                   focusRevision = revision;
