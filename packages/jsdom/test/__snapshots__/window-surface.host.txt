@@ -156,99 +156,99 @@ window [[Prototype]]=Window.prototype
   XMLDocument: data -cw fn("XMLDocument",3,own)
   DocumentType: data -cw fn("DocumentType",0,own)
   DOMImplementation: data -cw fn("DOMImplementation",2,own)
-  CSS: accessor -c get=fn("get CSS",0,own) set=-
-  CSSRule: accessor -c get=fn("get CSSRule",0,own) set=-
-  CSSRuleList: accessor -c get=fn("get CSSRuleList",0,own) set=-
-  CSSStyleRule: accessor -c get=fn("get CSSStyleRule",0,own) set=-
-  CSSNestedDeclarations: accessor -c get=fn("get CSSNestedDeclarations",0,own) set=-
-  CSSImportRule: accessor -c get=fn("get CSSImportRule",0,own) set=-
-  CSSGroupingRule: accessor -c get=fn("get CSSGroupingRule",0,own) set=-
-  CSSConditionRule: accessor -c get=fn("get CSSConditionRule",0,own) set=-
-  CSSScopeRule: accessor -c get=fn("get CSSScopeRule",0,own) set=-
-  CSSContainerRule: accessor -c get=fn("get CSSContainerRule",0,own) set=-
-  CSSSupportsRule: accessor -c get=fn("get CSSSupportsRule",0,own) set=-
-  CSSMediaRule: accessor -c get=fn("get CSSMediaRule",0,own) set=-
-  CSSPropertyRule: accessor -c get=fn("get CSSPropertyRule",0,own) set=-
-  CSSPositionTryDescriptors: accessor -c get=fn("get CSSPositionTryDescriptors",0,own) set=-
-  CSSPositionTryRule: accessor -c get=fn("get CSSPositionTryRule",0,own) set=-
-  CSSViewTransitionRule: accessor -c get=fn("get CSSViewTransitionRule",0,own) set=-
-  CSSFunctionRule: accessor -c get=fn("get CSSFunctionRule",0,own) set=-
-  CSSFunctionDescriptors: accessor -c get=fn("get CSSFunctionDescriptors",0,own) set=-
-  CSSFunctionDeclarations: accessor -c get=fn("get CSSFunctionDeclarations",0,own) set=-
-  CSSFontFaceDescriptors: accessor -c get=fn("get CSSFontFaceDescriptors",0,own) set=-
-  CSSFontFeatureValuesRule: accessor -c get=fn("get CSSFontFeatureValuesRule",0,own) set=-
-  CSSFontFaceRule: accessor -c get=fn("get CSSFontFaceRule",0,own) set=-
-  CSSKeyframesRule: accessor -c get=fn("get CSSKeyframesRule",0,own) set=-
-  CSSKeyframeRule: accessor -c get=fn("get CSSKeyframeRule",0,own) set=-
-  CSSMarginDescriptors: accessor -c get=fn("get CSSMarginDescriptors",0,own) set=-
-  CSSPageDescriptors: accessor -c get=fn("get CSSPageDescriptors",0,own) set=-
-  CSSMarginRule: accessor -c get=fn("get CSSMarginRule",0,own) set=-
-  CSSPageRule: accessor -c get=fn("get CSSPageRule",0,own) set=-
-  CSSCounterStyleRule: accessor -c get=fn("get CSSCounterStyleRule",0,own) set=-
-  CSSNamespaceRule: accessor -c get=fn("get CSSNamespaceRule",0,own) set=-
-  CSSStartingStyleRule: accessor -c get=fn("get CSSStartingStyleRule",0,own) set=-
-  CSSLayerBlockRule: accessor -c get=fn("get CSSLayerBlockRule",0,own) set=-
-  CSSLayerStatementRule: accessor -c get=fn("get CSSLayerStatementRule",0,own) set=-
-  CSSStyleDeclaration: accessor -c get=fn("get CSSStyleDeclaration",0,own) set=-
-  CSSStyleProperties: accessor -c get=fn("get CSSStyleProperties",0,own) set=-
-  StyleSheet: accessor -c get=fn("get StyleSheet",0,own) set=-
-  WebSocket: accessor -c get=fn("get WebSocket",0,own) set=-
-  MediaList: accessor -c get=fn("get MediaList",0,own) set=-
-  StyleSheetList: accessor -c get=fn("get StyleSheetList",0,own) set=-
-  CSSStyleSheet: accessor -c get=fn("get CSSStyleSheet",0,own) set=-
-  Storage: accessor -c get=fn("get Storage",0,own) set=-
+  CSS: accessor -c get=fn("get CSS",0,own) set=fn("",1,own)
+  CSSRule: accessor -c get=fn("get CSSRule",0,own) set=fn("",1,own)
+  CSSRuleList: accessor -c get=fn("get CSSRuleList",0,own) set=fn("",1,own)
+  CSSStyleRule: accessor -c get=fn("get CSSStyleRule",0,own) set=fn("",1,own)
+  CSSNestedDeclarations: accessor -c get=fn("get CSSNestedDeclarations",0,own) set=fn("",1,own)
+  CSSImportRule: accessor -c get=fn("get CSSImportRule",0,own) set=fn("",1,own)
+  CSSGroupingRule: accessor -c get=fn("get CSSGroupingRule",0,own) set=fn("",1,own)
+  CSSConditionRule: accessor -c get=fn("get CSSConditionRule",0,own) set=fn("",1,own)
+  CSSScopeRule: accessor -c get=fn("get CSSScopeRule",0,own) set=fn("",1,own)
+  CSSContainerRule: accessor -c get=fn("get CSSContainerRule",0,own) set=fn("",1,own)
+  CSSSupportsRule: accessor -c get=fn("get CSSSupportsRule",0,own) set=fn("",1,own)
+  CSSMediaRule: accessor -c get=fn("get CSSMediaRule",0,own) set=fn("",1,own)
+  CSSPropertyRule: accessor -c get=fn("get CSSPropertyRule",0,own) set=fn("",1,own)
+  CSSPositionTryDescriptors: accessor -c get=fn("get CSSPositionTryDescriptors",0,own) set=fn("",1,own)
+  CSSPositionTryRule: accessor -c get=fn("get CSSPositionTryRule",0,own) set=fn("",1,own)
+  CSSViewTransitionRule: accessor -c get=fn("get CSSViewTransitionRule",0,own) set=fn("",1,own)
+  CSSFunctionRule: accessor -c get=fn("get CSSFunctionRule",0,own) set=fn("",1,own)
+  CSSFunctionDescriptors: accessor -c get=fn("get CSSFunctionDescriptors",0,own) set=fn("",1,own)
+  CSSFunctionDeclarations: accessor -c get=fn("get CSSFunctionDeclarations",0,own) set=fn("",1,own)
+  CSSFontFaceDescriptors: accessor -c get=fn("get CSSFontFaceDescriptors",0,own) set=fn("",1,own)
+  CSSFontFeatureValuesRule: accessor -c get=fn("get CSSFontFeatureValuesRule",0,own) set=fn("",1,own)
+  CSSFontFaceRule: accessor -c get=fn("get CSSFontFaceRule",0,own) set=fn("",1,own)
+  CSSKeyframesRule: accessor -c get=fn("get CSSKeyframesRule",0,own) set=fn("",1,own)
+  CSSKeyframeRule: accessor -c get=fn("get CSSKeyframeRule",0,own) set=fn("",1,own)
+  CSSMarginDescriptors: accessor -c get=fn("get CSSMarginDescriptors",0,own) set=fn("",1,own)
+  CSSPageDescriptors: accessor -c get=fn("get CSSPageDescriptors",0,own) set=fn("",1,own)
+  CSSMarginRule: accessor -c get=fn("get CSSMarginRule",0,own) set=fn("",1,own)
+  CSSPageRule: accessor -c get=fn("get CSSPageRule",0,own) set=fn("",1,own)
+  CSSCounterStyleRule: accessor -c get=fn("get CSSCounterStyleRule",0,own) set=fn("",1,own)
+  CSSNamespaceRule: accessor -c get=fn("get CSSNamespaceRule",0,own) set=fn("",1,own)
+  CSSStartingStyleRule: accessor -c get=fn("get CSSStartingStyleRule",0,own) set=fn("",1,own)
+  CSSLayerBlockRule: accessor -c get=fn("get CSSLayerBlockRule",0,own) set=fn("",1,own)
+  CSSLayerStatementRule: accessor -c get=fn("get CSSLayerStatementRule",0,own) set=fn("",1,own)
+  CSSStyleDeclaration: accessor -c get=fn("get CSSStyleDeclaration",0,own) set=fn("",1,own)
+  CSSStyleProperties: accessor -c get=fn("get CSSStyleProperties",0,own) set=fn("",1,own)
+  StyleSheet: accessor -c get=fn("get StyleSheet",0,own) set=fn("",1,own)
+  WebSocket: accessor -c get=fn("get WebSocket",0,own) set=fn("",1,own)
+  MediaList: accessor -c get=fn("get MediaList",0,own) set=fn("",1,own)
+  StyleSheetList: accessor -c get=fn("get StyleSheetList",0,own) set=fn("",1,own)
+  CSSStyleSheet: accessor -c get=fn("get CSSStyleSheet",0,own) set=fn("",1,own)
+  Storage: accessor -c get=fn("get Storage",0,own) set=fn("",1,own)
   localStorage: accessor ec get=fn("get localStorage",0,own) set=-
   sessionStorage: accessor ec get=fn("get sessionStorage",0,own) set=-
-  Request: accessor -c get=fn("",0,own) set=fn("set",1,own)
-  Response: accessor -c get=fn("",0,own) set=fn("set",1,own)
-  Headers: accessor -c get=fn("",0,own) set=fn("set",1,own)
-  ReadableStream: accessor -c get=fn("get ReadableStream",0,own) set=-
-  WritableStream: accessor -c get=fn("get WritableStream",0,own) set=-
-  TransformStream: accessor -c get=fn("get TransformStream",0,own) set=-
-  XMLHttpRequest: accessor -c get=fn("get XMLHttpRequest",0,own) set=-
-  XMLHttpRequestEventTarget: accessor -c get=fn("get XMLHttpRequestEventTarget",0,own) set=-
-  XMLHttpRequestUpload: accessor -c get=fn("get XMLHttpRequestUpload",0,own) set=-
-  ProgressEvent: accessor -c get=fn("get ProgressEvent",0,own) set=-
-  XPathEvaluator: accessor -c get=fn("get XPathEvaluator",0,own) set=-
-  XPathExpression: accessor -c get=fn("get XPathExpression",0,own) set=-
-  XPathResult: accessor -c get=fn("get XPathResult",0,own) set=-
-  Plugin: accessor -c get=fn("get Plugin",0,own) set=-
-  MimeType: accessor -c get=fn("get MimeType",0,own) set=-
-  PluginArray: accessor -c get=fn("get PluginArray",0,own) set=-
-  MimeTypeArray: accessor -c get=fn("get MimeTypeArray",0,own) set=-
+  Request: accessor -c get=fn("get Request",0,own) set=fn("",1,own)
+  Response: accessor -c get=fn("get Response",0,own) set=fn("",1,own)
+  Headers: accessor -c get=fn("get Headers",0,own) set=fn("",1,own)
+  ReadableStream: accessor -c get=fn("get ReadableStream",0,own) set=fn("",1,own)
+  WritableStream: accessor -c get=fn("get WritableStream",0,own) set=fn("",1,own)
+  TransformStream: accessor -c get=fn("get TransformStream",0,own) set=fn("",1,own)
+  XMLHttpRequest: accessor -c get=fn("get XMLHttpRequest",0,own) set=fn("",1,own)
+  XMLHttpRequestEventTarget: accessor -c get=fn("get XMLHttpRequestEventTarget",0,own) set=fn("",1,own)
+  XMLHttpRequestUpload: accessor -c get=fn("get XMLHttpRequestUpload",0,own) set=fn("",1,own)
+  ProgressEvent: accessor -c get=fn("get ProgressEvent",0,own) set=fn("",1,own)
+  XPathEvaluator: accessor -c get=fn("get XPathEvaluator",0,own) set=fn("",1,own)
+  XPathExpression: accessor -c get=fn("get XPathExpression",0,own) set=fn("",1,own)
+  XPathResult: accessor -c get=fn("get XPathResult",0,own) set=fn("",1,own)
+  Plugin: accessor -c get=fn("get Plugin",0,own) set=fn("",1,own)
+  MimeType: accessor -c get=fn("get MimeType",0,own) set=fn("",1,own)
+  PluginArray: accessor -c get=fn("get PluginArray",0,own) set=fn("",1,own)
+  MimeTypeArray: accessor -c get=fn("get MimeTypeArray",0,own) set=fn("",1,own)
   navigator: accessor ec get=fn("get navigator",0,own) set=-
   top: accessor e- get=fn("get",0,own) set=-
   location: accessor e- get=fn("getLocation",0,own) set=fn("set",1,own)
   console: accessor ec get=fn("getConsole",0,own) set=fn("set",1,own)
-  Location: accessor -c get=fn("get Location",0,own) set=-
+  Location: accessor -c get=fn("get Location",0,own) set=fn("",1,own)
   document: accessor e- get=fn("get",0,own) set=-
   customElements: accessor ec get=fn("get customElements",0,own) set=-
-  FormData: accessor -c get=fn("get FormData",0,own) set=-
-  Blob: accessor -c get=fn("get Blob",0,own) set=-
-  FileReader: accessor -c get=fn("",0,own) set=fn("set",1,own)
-  FileList: accessor -c get=fn("get FileList",0,own) set=-
-  DataTransfer: accessor -c get=fn("get DataTransfer",0,own) set=-
-  DataTransferItem: accessor -c get=fn("get DataTransferItem",0,own) set=-
-  DataTransferItemList: accessor -c get=fn("get DataTransferItemList",0,own) set=-
-  File: accessor -c get=fn("get File",0,own) set=-
-  URL: accessor -c get=fn("",0,own) set=fn("set",1,own)
-  MessageChannel: accessor -c get=fn("get MessageChannel",0,own) set=-
-  MessagePort: accessor -c get=fn("get MessagePort",0,own) set=-
-  MutationObserver: accessor -c get=fn("",0,own) set=fn("set",1,own)
-  MutationRecord: accessor -c get=fn("get MutationRecord",0,own) set=-
-  ElementInternals: accessor -c get=fn("get ElementInternals",0,own) set=-
-  AbortController: accessor -c get=fn("",0,own) set=fn("set",1,own)
-  AbortSignal: accessor -c get=fn("",0,own) set=fn("set",1,own)
+  FormData: accessor -c get=fn("get FormData",0,own) set=fn("",1,own)
+  Blob: accessor -c get=fn("get Blob",0,own) set=fn("",1,own)
+  FileReader: accessor -c get=fn("get FileReader",0,own) set=fn("",1,own)
+  FileList: accessor -c get=fn("get FileList",0,own) set=fn("",1,own)
+  DataTransfer: accessor -c get=fn("get DataTransfer",0,own) set=fn("",1,own)
+  DataTransferItem: accessor -c get=fn("get DataTransferItem",0,own) set=fn("",1,own)
+  DataTransferItemList: accessor -c get=fn("get DataTransferItemList",0,own) set=fn("",1,own)
+  File: accessor -c get=fn("get File",0,own) set=fn("",1,own)
+  URL: accessor -c get=fn("get URL",0,own) set=fn("",1,own)
+  MessageChannel: accessor -c get=fn("get MessageChannel",0,own) set=fn("",1,own)
+  MessagePort: accessor -c get=fn("get MessagePort",0,own) set=fn("",1,own)
+  MutationObserver: accessor -c get=fn("get MutationObserver",0,own) set=fn("",1,own)
+  MutationRecord: accessor -c get=fn("get MutationRecord",0,own) set=fn("",1,own)
+  ElementInternals: accessor -c get=fn("get ElementInternals",0,own) set=fn("",1,own)
+  AbortController: accessor -c get=fn("get AbortController",0,own) set=fn("",1,own)
+  AbortSignal: accessor -c get=fn("get AbortSignal",0,own) set=fn("",1,own)
   frames: accessor ec get=fn("",0,own) set=fn("set",1,own)
   length: accessor ec get=fn("",0,own) set=fn("set",1,own)
   parent: accessor ec get=fn("",0,own) set=fn("set",1,own)
   getComputedStyle: data ecw fn("getComputedStyle",1,own)
   getSelection: data ecw fn("getSelection",0,own)
-  NodeIterator: accessor -c get=fn("get NodeIterator",0,own) set=-
-  TreeWalker: accessor -c get=fn("get TreeWalker",0,own) set=-
-  NodeFilter: accessor -c get=fn("get NodeFilter",0,own) set=-
+  NodeIterator: accessor -c get=fn("get NodeIterator",0,own) set=fn("",1,own)
+  TreeWalker: accessor -c get=fn("get TreeWalker",0,own) set=fn("",1,own)
+  NodeFilter: accessor -c get=fn("get NodeFilter",0,own) set=fn("",1,own)
   history: accessor ec get=fn("get history",0,own) set=-
-  History: accessor -c get=fn("get History",0,own) set=-
+  History: accessor -c get=fn("get History",0,own) set=fn("",1,own)
   window: accessor e- get=fn("get",0,own) set=-
   self: accessor ec get=fn("",0,own) set=fn("set",1,own)
   stop: data ecw fn("stop",0,own)

@@ -21166,7 +21166,20 @@ function buildWindow(
     if (name === "constructor" || Object.hasOwn(window, name)) continue;
     const descriptor = Object.getOwnPropertyDescriptor(windowMembers, name);
     if (!descriptor) continue;
-    descriptor.enumerable = name === "XPathException" || !/^[A-Z]/.test(name);
+    const isInterface = /^[A-Z]/.test(name);
+    descriptor.enumerable = name === "XPathException" || !isInterface;
+    // jsdom's interface objects are writable data properties, and test setups
+    // replace them; a lazily created one becomes that on its first assignment.
+    if (isInterface && descriptor.get && !descriptor.set) {
+      descriptor.set = (value: unknown) => {
+        Object.defineProperty(window, name, {
+          configurable: true,
+          enumerable: descriptor.enumerable ?? false,
+          writable: true,
+          value,
+        });
+      };
+    }
     Object.defineProperty(window, name, descriptor);
   }
   if (options.pretendToBeVisual) {
@@ -21374,21 +21387,6 @@ function buildWindow(
   });
   defineReplaceable("origin", () => windowOrigin);
   defineReplaceable("event", events.currentEvent);
-  for (const name of [
-    "Request",
-    "URL",
-    "AbortController",
-    "AbortSignal",
-    "Response",
-    "Headers",
-    "MutationObserver",
-    "FileReader",
-  ]) {
-    const descriptor = Object.getOwnPropertyDescriptor(windowMembers, name);
-    if (!descriptor?.get) throw new Error(`Missing Window ${name} getter`);
-    const get = descriptor.get;
-    defineReplaceable(name, () => Reflect.apply(get, window, []));
-  }
   Object.defineProperty(window, "frameElement", {
     configurable: true,
     enumerable: true,

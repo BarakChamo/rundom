@@ -223,7 +223,10 @@ function requestTransport(options: TransportOptions, lifetime: AbortController) 
       };
     }
     if (url.protocol === "data:") {
-      const response = await fetch(url, { method, ...(signal ? { signal } : {}) });
+      // Node's fetch throws from its abort listener while a data: response body
+      // is unread, which a closing Window triggers. Decoding has nothing to abort.
+      signal?.throwIfAborted();
+      const response = await fetch(url, { method });
       return {
         status: response.status,
         statusText: response.statusText,

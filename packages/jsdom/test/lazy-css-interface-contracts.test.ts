@@ -75,7 +75,7 @@ function describeConstructor(window: Win, name: LazyName) {
   return {
     type: typeof C,
     stable: window[name] === C,
-    global: [window$.get?.name, window$.set, window$.enumerable, window$.configurable],
+    global: [window$.get?.name, typeof window$.set, window$.enumerable, window$.configurable],
     name: C.name,
     length: C.length,
     ownKeys: Reflect.ownKeys(C).map(String),
@@ -365,7 +365,7 @@ describe("lazily published CSS interface objects", () => {
       expect(constructors[name]).toMatchObject({
         type: "function",
         stable: true,
-        global: [`get ${name}`, undefined, false, true],
+        global: [`get ${name}`, "function", false, true],
         name,
         length: 0,
         ownKeys: ["length", "name", "prototype"],
