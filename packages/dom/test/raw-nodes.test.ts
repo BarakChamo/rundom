@@ -61,6 +61,12 @@ const paths: Record<string, () => Raw.Node> = {
       markup: "<p>one<!--c--></p><template><b>t</b></template>two",
       options: { scriptingEnabled: false },
     }),
+  "one-pass fragment scanner": () =>
+    parseOwnedHTMLFragment({
+      context: createRawElement("div", html.NS.HTML, []),
+      markup: "<p class=a>one &amp; two<!--c--><b>x</b></p><style>p{}</style>text",
+      options: { scriptingEnabled: false },
+    }),
   "XML document": () => {
     const document = createRawDocument();
     parseXML({

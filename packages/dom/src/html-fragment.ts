@@ -7,6 +7,7 @@ import {
   type ParserOptions,
   type TreeAdapter,
 } from "parse5";
+import { scanFragment } from "./fast-fragment.js";
 
 import { rawTreeAdapter as tree, withRawTreeAdapter } from "./raw-nodes.js";
 
@@ -19,9 +20,15 @@ function invariant(value: unknown, message: string): asserts value {
   assert(value, message);
 }
 
-const ownedAdapters = new WeakSet<TreeAdapter<Raw.DefaultTreeAdapterMap>>();
+// Project-owned adapters and the composed element callbacks they add to the default adapter.
+const elementCallbacks = new WeakMap<
+  TreeAdapter<Raw.DefaultTreeAdapterMap>,
+  (node: Raw.Element) => void
+>();
 /** Adds a project-owned metadata callback without exposing private parser arrays to author code.
- * The callback must keep raw storage private. Foreign/custom base adapters retain their full protocol.
+ * The callback must keep raw storage private and only read the element it is given, because the
+ * one-pass scanner calls it after building the whole tree. Foreign/custom base adapters retain
+ * their full protocol.
  */
 export function createOwnedElementAdapter({
   adapter,
@@ -38,7 +45,13 @@ export function createOwnedElementAdapter({
       return node;
     },
   };
-  if (adapter === tree || ownedAdapters.has(adapter)) ownedAdapters.add(result);
+  const inner = elementCallbacks.get(adapter);
+  if (inner)
+    elementCallbacks.set(result, (node) => {
+      inner(node);
+      onElement(node);
+    });
+  else if (adapter === tree) elementCallbacks.set(result, onElement);
   return result;
 }
 
@@ -68,12 +81,13 @@ export function parseOwnedHTMLFragment({
   markup: string;
   options: ParserOptions<Raw.DefaultTreeAdapterMap>;
 }): Raw.DocumentFragment {
-  if (
-    options.treeAdapter &&
-    options.treeAdapter !== tree &&
-    !ownedAdapters.has(options.treeAdapter)
-  )
-    return parseFragment(context, markup, options);
+  const adapter = options.treeAdapter ?? tree;
+  const onElement = elementCallbacks.get(adapter);
+  if (adapter !== tree && !onElement) return parseFragment(context, markup, options);
+  if (!options.sourceCodeLocationInfo && !options.onParseError && tree.isElementNode(context)) {
+    const fragment = scanFragment({ context, markup, onElement });
+    if (fragment) return fragment;
+  }
   const parser = Parser.getFragmentParser<Raw.DefaultTreeAdapterMap>(
     context,
     withRawTreeAdapter(options),
@@ -136,7 +150,7 @@ export function parseHTMLReplacement({
   // NUL handling) becomes exactly one text node wherever the context's insertion mode inserts
   // characters as they come; the listed contexts move or drop text instead.
   if (
-    (base === tree || ownedAdapters.has(base)) &&
+    (base === tree || elementCallbacks.has(base)) &&
     !options.sourceCodeLocationInfo &&
     tree.isElementNode(context) &&
     !(isHTMLContext && textMovingContexts.has(context.tagName)) &&
