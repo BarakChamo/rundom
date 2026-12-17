@@ -1579,14 +1579,26 @@ function treeParent(node: Raw.Node, composed: boolean): Raw.ParentNode | null {
 interface CollectionMemo {
   /** The root's node document when the entries were made; adoption voids them, as in jsdom. */
   owner: Raw.Node;
-  /** The first entry, kept inline because most roots are queried with one argument. */
+  /**
+   * The first entry, kept inline because most roots are queried with one argument: its query kind,
+   * its argument, the collection and the Window that made it.
+   */
+  kind: string | undefined;
   key: string | undefined;
   collection: object | undefined;
-  /** Every further entry, allocated on a second distinct argument. */
-  more: Map<string, object> | undefined;
+  realm: symbol | undefined;
+  /** Every further entry by argument, then kind, allocated on a second distinct argument. */
+  more: Map<string, MoreMemoEntry> | undefined;
   /** The count of non-empty memos made under owner, which this memo joins while non-empty. */
   count: MemoCount;
 }
+/** A further memo entry; `next` holds an entry of another kind with the same argument. */
+type MoreMemoEntry = {
+  kind: string;
+  collection: object;
+  realm: symbol;
+  next: MoreMemoEntry | undefined;
+};
 /** Shared with collectedMemoOwners, so it must not reach its document. */
 type MemoCount = { filled: number };
 // Module-level so every Window's mutation primitives clear entries for adopted and foreign roots.
@@ -1641,49 +1653,67 @@ function forgetRootCollections(node: Raw.Node): void {
 
 /** Empties a non-empty memo in place. */
 function emptyMemo(memo: CollectionMemo): void {
-  memo.key = memo.collection = memo.more = undefined;
+  memo.kind = memo.key = memo.collection = memo.realm = memo.more = undefined;
   memo.count.filled--;
   memoizedRoots--;
 }
 
-/** The collection memo's root returned for key under owner, voiding entries made under another. */
+/**
+ * The collection memo's root returned for kind and key under owner, voiding entries made under
+ * another. An entry answers only for the Window `realm` that made it.
+ */
 function memoizedCollectionFor(
   memo: CollectionMemo,
   owner: Raw.Node,
+  kind: string,
   key: string,
+  realm: symbol,
 ): object | undefined {
   if (memo.key === undefined) return undefined;
   if (memo.owner !== owner) {
     emptyMemo(memo);
     return undefined;
   }
-  return memo.key === key ? memo.collection : memo.more?.get(key);
+  if (memo.key === key && memo.kind === kind)
+    return memo.realm === realm ? memo.collection : undefined;
+  let entry = memo.more?.get(key);
+  while (entry !== undefined && entry.kind !== kind) entry = entry.next;
+  return entry?.realm === realm ? entry.collection : undefined;
 }
 
-/** Remembers root's collection for key under owner, after a lookup for key found nothing. */
+/** Remembers root's collection for kind and key under owner, after a lookup for them found nothing. */
 function rememberCollection(
   memo: CollectionMemo | undefined,
-  root: Raw.Node,
-  owner: Raw.Node,
-  key: string,
+  input: { root: Raw.Node; owner: Raw.Node; kind: string; key: string; realm: symbol },
   collection: object,
 ): void {
+  const { root, owner, kind, key, realm } = input;
   if (!memo) {
     const count = memoCountFor(owner);
     count.filled++;
     memoizedRoots++;
-    collectionMemos.set(root, { owner, key, collection, more: undefined, count });
+    collectionMemos.set(root, { owner, kind, key, collection, realm, more: undefined, count });
   } else if (memo.key === undefined) {
     if (memo.owner !== owner) memo.count = memoCountFor(owner);
     memo.count.filled++;
     memoizedRoots++;
     memo.owner = owner;
+    memo.kind = kind;
     memo.key = key;
     memo.collection = collection;
+    memo.realm = realm;
   } else {
     const more = (memo.more ??= new Map());
     if (more.size >= maxMemoizedCollections) more.clear();
-    more.set(key, collection);
+    // A lookup found no entry of this kind for realm; another Window's entry is replaced in place.
+    const first = more.get(key);
+    let entry = first;
+    while (entry !== undefined && entry.kind !== kind) entry = entry.next;
+    if (entry === undefined) more.set(key, { kind, collection, realm, next: first });
+    else {
+      entry.collection = collection;
+      entry.realm = realm;
+    }
   }
 }
 
@@ -3559,6 +3589,10 @@ function buildWindow(
   const changeEpochs = createChangeEpochs();
   // Counts calls that bump the epochs, a cheap first test that nothing changed at all.
   let changes = 0;
+  // The last node whose event path bindPath recorded, and whether through shadow hosts. Structure
+  // changes clear it, so a repeated dispatch skips an unchanged walk and no removed node is kept.
+  let boundStart: Raw.Node | undefined;
+  let boundComposed = false;
   const memberDependencies: Record<MemberDependency, ChangeDependency> = {
     structure: changeEpochs.dependency(["structure"]),
     class: changeEpochs.dependency(["structure", "class"]),
@@ -3589,6 +3623,7 @@ function buildWindow(
     // Every member list, index and remembered query reads child lists, so they go at once and
     // removed nodes are not kept.
     liveMembers = undefined;
+    boundStart = undefined;
     tablePositions = undefined;
     resetQueryIndices();
     forgetQueryResults();
@@ -3613,18 +3648,25 @@ function buildWindow(
     if (attr.name === "id") changeEpochs.bump("id");
     else if (attr.name === "class") changeEpochs.bump("class");
   }
-  let liveMembers: WeakMap<object, { members: Raw.Element[]; stamp: number }> | undefined;
+  let liveMembers:
+    | WeakMap<object, { members: Raw.Element[]; stamp: number; changes: number }>
+    | undefined;
   /** The member list stored under key while what it depends on is unchanged, else a new one from fill. */
   function cachedMembers(
     key: object,
     dependency: MemberDependency,
     fill: () => Raw.Element[],
   ): Raw.Element[] {
-    const stamp = memberDependencies[dependency].stamp();
     const known = liveMembers?.get(key);
-    if (known?.stamp === stamp) return known.members;
+    // An unchanged `changes` count proves the stamp unchanged without summing the counters.
+    if (known?.changes === changes) return known.members;
+    const stamp = memberDependencies[dependency].stamp();
+    if (known?.stamp === stamp) {
+      known.changes = changes;
+      return known.members;
+    }
     const members = fill();
-    (liveMembers ??= new WeakMap()).set(key, { members, stamp });
+    (liveMembers ??= new WeakMap()).set(key, { members, stamp, changes });
     return members;
   }
   type TablePositions = {
@@ -5609,7 +5651,13 @@ function buildWindow(
     const related = events.relatedTargetOf(event);
     const relatedRecord = related && nodeRecord(related);
     if (relatedRecord) bindPath(relatedRecord.node, true);
-    bindPath(raw(node), event.composed || Boolean(relatedRecord));
+    const start = raw(node);
+    const composed = event.composed || Boolean(relatedRecord);
+    // A related target's walk may rewrite links of this path, so only a lone path is remembered.
+    if (start === boundStart && composed === boundComposed && !relatedRecord) return;
+    bindPath(start, composed);
+    boundStart = relatedRecord ? undefined : start;
+    boundComposed = composed;
   }
   // EventTarget.prototype.dispatchEvent called directly on a node, from any Window, builds the
   // same event path as Node dispatch; the node's own Window prepares it.
@@ -5712,9 +5760,19 @@ function buildWindow(
       const state = collectionStates.read(owner) as CollectionState;
       if (property === collectionBrand) return receiver === state.view ? state : undefined;
       const index = indexedProperty(property);
-      if (index !== undefined && index < state.members.length()) return state.members.at(index);
-      const named = visibleName(state, owner, property);
-      if (named !== undefined) return named;
+      if (index !== undefined) {
+        if (index < state.members.length()) return state.members.at(index);
+      } else if (
+        state.kind === "elements" &&
+        typeof property === "string" &&
+        !Reflect.has(owner, property)
+      ) {
+        // visibleName, inlined for the index already parsed.
+        const named = state.lookupName
+          ? state.lookupName(property)
+          : namedMember(state.members as Members<Node>, property);
+        if (named !== undefined) return named;
+      }
       if (receiver !== state.view) return Reflect.get(owner, property, receiver);
       handedView = receiver;
       handedState = state;
@@ -5885,7 +5943,8 @@ function buildWindow(
       collectQueryDescendants({ root, matches, skipPackedText, wrap: (node) => node });
     // The list is kept by the Window owning root now, which a move between Windows changes.
     function current(): Raw.Element[] {
-      const realm = owningRealm(root);
+      // Without other documents every node is owned by this Window's document.
+      const realm = hasAdditionalDocuments ? owningRealm(root) : token;
       return realm === token
         ? cachedMembers(current, dependency, fill)
         : (realmTreeOperations.get(realm)?.cachedMembers(current, dependency, fill) ?? fill());
@@ -5910,33 +5969,37 @@ function buildWindow(
    */
   function memoizedCollection(
     root: Raw.ParentNode,
+    kind: string,
     key: string,
-    create: () => HTMLCollection,
+    create: (root: Raw.ParentNode, key: string) => HTMLCollection,
   ): HTMLCollection {
     const owner = ownerRecord(root);
     const memo = collectionMemos.get(root);
-    const known = memo && memoizedCollectionFor(memo, owner, key);
-    if (known instanceof HTMLCollection) return known;
-    const collection = create();
-    rememberCollection(memo, root, owner, key, collection);
+    const known = memo && memoizedCollectionFor(memo, owner, kind, key, token);
+    // Only this Window's HTMLCollection constructor makes the entries returned for token.
+    if (known !== undefined) return known as HTMLCollection;
+    const collection = create(root, key);
+    rememberCollection(memo, { root, owner, kind, key, realm: token }, collection);
     return collection;
   }
 
+  function tagCollection(root: Raw.ParentNode, name: string): HTMLCollection {
+    const lower = asciiLower(name);
+    // The collection's matching rule is chosen at creation, even if its live root is adopted.
+    const isHTMLDocument = !xmlDocumentFor(root);
+    return new HTMLCollection(
+      token,
+      descendantMembers(root, "structure", (node) => {
+        if (name === "*") return true;
+        return (
+          node.tagName === (isHTMLDocument && node.namespaceURI === html.NS.HTML ? lower : name)
+        );
+      }),
+    );
+  }
+
   function elementsByTag(root: Raw.ParentNode, name: string): HTMLCollection {
-    return memoizedCollection(root, `t${name}`, () => {
-      const lower = asciiLower(name);
-      // The collection's matching rule is chosen at creation, even if its live root is adopted.
-      const isHTMLDocument = !xmlDocumentFor(root);
-      return new HTMLCollection(
-        token,
-        descendantMembers(root, "structure", (node) => {
-          if (name === "*") return true;
-          return (
-            node.tagName === (isHTMLDocument && node.namespaceURI === html.NS.HTML ? lower : name)
-          );
-        }),
-      );
-    });
+    return memoizedCollection(root, "t", name, tagCollection);
   }
 
   function elementsByNamespace(
@@ -5948,7 +6011,8 @@ function buildWindow(
     const space = namespace || "";
     return memoizedCollection(
       root,
-      `n${space.length}:${space}${localName}`,
+      "n",
+      `${space.length}:${space}${localName}`,
       () =>
         new HTMLCollection(
           token,
@@ -5962,7 +6026,7 @@ function buildWindow(
   }
 
   function elementsByClass(root: Raw.ParentNode, value: string): HTMLCollection {
-    return memoizedCollection(root, `c${value}`, () => classCollection(root, value));
+    return memoizedCollection(root, "c", value, classCollection);
   }
 
   function classCollection(root: Raw.ParentNode, value: string): HTMLCollection {
@@ -6706,7 +6770,7 @@ function buildWindow(
       // collection neither serves a stale list nor keeps removed children alive.
       const fill = (): Raw.Element[] => owner.childNodes.filter(tree.isElementNode);
       const current = (): Raw.Element[] => {
-        const realm = owningRealm(owner);
+        const realm = hasAdditionalDocuments ? owningRealm(owner) : token;
         return realm === token
           ? cachedMembers(current, "structure", fill)
           : (realmTreeOperations.get(realm)?.cachedMembers(current, "structure", fill) ?? fill());

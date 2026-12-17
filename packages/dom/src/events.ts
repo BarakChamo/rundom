@@ -13,6 +13,7 @@ function listenerOptions(options: Options | undefined): Exclude<Options, boolean
 }
 
 type Entry = {
+  type: string;
   listener: object;
   once: boolean;
   passive: boolean;
@@ -41,9 +42,14 @@ function signalAborted(signal: AbortSignal): boolean {
   return Reflect.get(AbortSignal.prototype, "aborted", signal);
 }
 
+// Live entries per event type across every Window. A target collected with live entries leaves
+// its count raised, so a zero is exact and anything else only means "maybe".
+const typeListenerCounts = new Map<string, number>();
+
 function removeEntry(list: ListenerList, entry: Entry): void {
   if (entry.removed) return;
   entry.removed = true;
+  typeListenerCounts.set(entry.type, (typeListenerCounts.get(entry.type) ?? 1) - 1);
   if (list.holds) list.removed++;
   else {
     const index = list.entries.indexOf(entry);
@@ -92,6 +98,8 @@ const emptyPath: readonly object[] = Object.freeze([]);
 // DOM wrappers keep their identity when adopted, so dispatch records follow the objects.
 const parent = new WeakMap<object, object>();
 const shadowParents = new WeakMap<object, { host: object; closed: boolean }>();
+// False until any Window links a shadow root; until then no path crosses or ends at a boundary.
+let hasShadowParents = false;
 type ListenerPhases = { capture?: ListenerList; bubble?: ListenerList };
 const listeners = new WeakMap<object, Map<string, ListenerPhases>>();
 type EventRecord = {
@@ -1492,6 +1500,7 @@ export function createEvents(
   }
 
   function hasPathListeners(path: readonly object[], type: string): boolean {
+    if (!typeListenerCounts.get(type)) return false;
     for (const node of path) {
       const phases = listeners.get(node)?.get(type);
       if (hasEntries(phases?.capture) || hasEntries(phases?.bubble)) return true;
@@ -1527,6 +1536,7 @@ export function createEvents(
         break;
       }
       const entry: Entry = {
+        type,
         listener,
         once,
         passive:
@@ -1543,6 +1553,7 @@ export function createEvents(
       };
       if (signal) entry.abortCleanup = watchAbort(signal, list, entry);
       writableEntries(list).push(entry);
+      typeListenerCounts.set(type, (typeListenerCounts.get(type) ?? 0) + 1);
     }
 
     removeEventListener(type: string, listener: Listener | null, options?: Options): void {
@@ -1597,8 +1608,15 @@ export function createEvents(
       // initEvent is ignored while dispatching, so the type cannot change below.
       const type = event.type;
       const isLoad = type === "load";
+      // With no listener of this type anywhere, no shadow boundary and no click activation, the
+      // path is read by nothing: propagation is skipped below and the target needs no adjustment.
+      const isUnobserved =
+        !related &&
+        !hasShadowParents &&
+        !typeListenerCounts.get(type) &&
+        !(type === "click" && record.mouse);
       // Snapshot the path before any listener can change the tree.
-      for (;;) {
+      for (; !isUnobserved;) {
         const slot = assignedSlot?.(current);
         const direct = slot ?? parent.get(current);
         if (direct) {
@@ -1881,6 +1899,7 @@ export function createEvents(
     relatedTargetOf,
     linkShadow(root: EventTarget, host: EventTarget, closed: boolean): void {
       shadowParents.set(root, { host, closed });
+      hasShadowParents = true;
     },
     trusted<T extends Event>(event: T, legacyTarget?: object): T {
       eventRecord(event).trust = false;
