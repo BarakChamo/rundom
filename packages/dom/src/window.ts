@@ -3784,6 +3784,7 @@ function buildWindow(
     // Every member list, index and remembered query reads child lists, so they go at once and
     // removed nodes are not kept, unless the change was applied to the query indices in place.
     liveMembers = undefined;
+    lastMembersKey = lastMembers = undefined;
     boundStart = undefined;
     tablePositions = undefined;
     if (kind === "everything" || !queryIndicesKept) resetQueryIndices();
@@ -3818,18 +3819,31 @@ function buildWindow(
     dependency: MemberDependency,
     fill: () => Raw.Element[],
   ): Raw.Element[] {
+    // An indexed loop reads the same list several times per index; skip the WeakMap for it.
+    if (lastMembersKey === key && lastMembersChanges === changes && lastMembers) return lastMembers;
     const known = liveMembers?.get(key);
+    let members: Raw.Element[];
     // An unchanged `changes` count proves the stamp unchanged without summing the counters.
-    if (known?.changes === changes) return known.members;
-    const stamp = memberDependencies[dependency].stamp();
-    if (known?.stamp === stamp) {
-      known.changes = changes;
-      return known.members;
+    if (known?.changes === changes) members = known.members;
+    else {
+      const stamp = memberDependencies[dependency].stamp();
+      if (known?.stamp === stamp) {
+        known.changes = changes;
+        members = known.members;
+      } else {
+        members = fill();
+        (liveMembers ??= new WeakMap()).set(key, { members, stamp, changes });
+      }
     }
-    const members = fill();
-    (liveMembers ??= new WeakMap()).set(key, { members, stamp, changes });
+    lastMembersKey = key;
+    lastMembers = members;
+    lastMembersChanges = changes;
     return members;
   }
+  // The list cachedMembers returned last, dropped with liveMembers so removed nodes are not kept.
+  let lastMembersKey: object | undefined;
+  let lastMembers: Raw.Element[] | undefined;
+  let lastMembersChanges = -1;
   type TablePositions = {
     stamp: number;
     members: Raw.Element[];
