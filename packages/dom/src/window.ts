@@ -376,7 +376,13 @@ let plainAttributeName: string | undefined;
 let plainElementName: string | undefined;
 
 function attribute(element: Raw.Element, name: string): string | null {
-  return element.attrs.find((attr) => !attr.namespace && attr.name === name)?.value ?? null;
+  // An indexed loop: `find` allocates its callback and `for...of` an iterator until the caller is optimized.
+  const { attrs } = element;
+  for (let index = 0; index < attrs.length; index++) {
+    const attr = attrs[index];
+    if (attr && !attr.namespace && attr.name === name) return attr.value;
+  }
+  return null;
 }
 
 // Same result as attribute(node, "id") without allocating a predicate per element.
@@ -1334,13 +1340,9 @@ function rememberCreationRealm({
 
 const realmWrappers = new WeakMap<symbol, (node: Raw.Node) => { nodeType: number }>();
 const records = createNodeRecords();
-// Tree-walk bodies shared by every Window, so one feedback vector and optimized version serve them
-// all. Each Window passes its own `raw`/`element` (brand errors, foreign-node bookkeeping) and
-// `wrap`, used only for receivers from another realm or targets without a handle yet.
-function localNode<N extends object>(self: N, token: symbol, raw: (node: N) => Raw.Node): Raw.Node {
-  const record = records.read(self);
-  return record !== undefined && record.realm === token ? record.node : raw(self);
-}
+// Element-walk bodies shared by every Window. Each Window passes its own `element` (brand errors,
+// foreign-node bookkeeping) and `wrapElement`, used only for receivers from another realm or
+// targets without a handle yet.
 function localElement<N extends object>(
   self: N,
   token: symbol,
@@ -1357,36 +1359,6 @@ function handleOf<R extends Raw.Node, H>(
 ): H | null {
   return node ? ((wrappers.get(node) as H | undefined) ?? wrap(node)) : null;
 }
-function walkParentNode<N extends object, H>(
-  self: N,
-  token: symbol,
-  raw: (node: N) => Raw.Node,
-  wrap: (node: Raw.Node) => H,
-): H | null {
-  const record = localNode(self, token, raw);
-  return handleOf("parentNode" in record ? record.parentNode : null, wrap);
-}
-function walkParentElement<N extends object, H>(
-  self: N,
-  token: symbol,
-  raw: (node: N) => Raw.Node,
-  wrapElement: (node: Raw.Element) => H,
-): H | null {
-  const record = localNode(self, token, raw);
-  const owner = "parentNode" in record ? record.parentNode : null;
-  return owner && tree.isElementNode(owner) ? handleOf(owner, wrapElement) : null;
-}
-function walkChild<N extends object, H>(
-  self: N,
-  token: symbol,
-  raw: (node: N) => Raw.Node,
-  wrap: (node: Raw.Node) => H,
-  last: boolean,
-): H | null {
-  const record = localNode(self, token, raw);
-  if (!("childNodes" in record)) return null;
-  return handleOf(last ? record.childNodes.at(-1) : record.childNodes[0], wrap);
-}
 /** The tree adapter's `detachNode`, finding the child's slot through its position hint instead of a scan. */
 function detachChild(node: Raw.ChildNode): void {
   const parent = node.parentNode;
@@ -1396,18 +1368,6 @@ function detachChild(node: Raw.ChildNode): void {
   if (children[children.length - 1] === node) children.pop();
   else children.splice(positionOf(children, node), 1);
   node.parentNode = null;
-}
-function walkSibling<N extends object, H>(
-  self: N,
-  token: symbol,
-  raw: (node: N) => Raw.Node,
-  wrap: (node: Raw.Node) => H,
-  direction: 1 | -1,
-): H | null {
-  const record = localNode(self, token, raw);
-  if (!("parentNode" in record) || !record.parentNode) return null;
-  const siblings = record.parentNode.childNodes;
-  return handleOf(siblingAt(siblings, record, direction), wrap);
 }
 function walkElementChild<N extends object, H>(
   self: N,
@@ -3962,9 +3922,12 @@ function buildWindow(
     return record;
   }
 
+  // `raw` and `element` repeat `nodeRecord`'s body: every accessor calls them, and before a caller
+  // is optimized each nested call costs more than the private read itself.
   function raw(node: Node): Raw.Node {
-    const record = nodeRecord(node);
-    if (!record) throw new TypeError("Expected a Node");
+    const record = records.read(node);
+    if (record === undefined) throw new TypeError("Expected a Node");
+    if (record.realm !== token) enableForeignCapabilities(record.realm);
     return record.node;
   }
 
@@ -4095,8 +4058,9 @@ function buildWindow(
   }
 
   function element(node: Node): Raw.Element {
-    const record = nodeRecord(node);
-    if (!record) throw new TypeError("Expected a Node");
+    const record = records.read(node);
+    if (record === undefined) throw new TypeError("Expected a Node");
+    if (record.realm !== token) enableForeignCapabilities(record.realm);
     if (record.kind !== "element") throw new TypeError("Expected an Element");
     return record.node;
   }
@@ -5726,7 +5690,9 @@ function buildWindow(
       return (container(this)?.childNodes.length ?? 0) > 0;
     }
     get parentElement(): Element | null {
-      return walkParentElement(this, token, raw, wrapElement);
+      const record = raw(this);
+      const owner = "parentNode" in record ? record.parentNode : null;
+      return owner && tree.isElementNode(owner) ? handleOf(owner, wrapElement) : null;
     }
 
     get nodeName(): string {
@@ -5769,7 +5735,8 @@ function buildWindow(
       return owner === source ? document : (wrap(owner) as Document);
     }
     get parentNode(): Node | null {
-      return walkParentNode(this, token, raw, wrap);
+      const record = raw(this);
+      return handleOf("parentNode" in record ? record.parentNode : null, wrap);
     }
     get childNodes(): NodeList<Node> {
       return childLists.get(this) ?? createChildList(this);
@@ -5781,21 +5748,28 @@ function buildWindow(
       return wrap(treeRoot(raw(this), options?.composed));
     }
     get lastChild(): Node | null {
-      return walkChild(this, token, raw, wrap, true);
+      const record = raw(this);
+      return "childNodes" in record ? handleOf(record.childNodes.at(-1), wrap) : null;
     }
     get nextSibling(): Node | null {
-      return walkSibling(this, token, raw, wrap, 1);
+      const record = raw(this);
+      if (!("parentNode" in record) || !record.parentNode) return null;
+      return handleOf(siblingAt(record.parentNode.childNodes, record, 1), wrap);
     }
     get previousSibling(): Node | null {
-      return walkSibling(this, token, raw, wrap, -1);
+      const record = raw(this);
+      if (!("parentNode" in record) || !record.parentNode) return null;
+      return handleOf(siblingAt(record.parentNode.childNodes, record, -1), wrap);
     }
     get firstChild(): Node | null {
-      return walkChild(this, token, raw, wrap, false);
+      const record = raw(this);
+      return "childNodes" in record ? handleOf(record.childNodes[0], wrap) : null;
     }
 
     get nodeValue(): string | null {
       const record = raw(this);
-      return isCharacterData(record) ? dataOf(record) : null;
+      if (tree.isTextNode(record)) return record.value;
+      return tree.isCommentNode(record) ? record.data : null;
     }
     set nodeValue(value: string | null) {
       const record = raw(this);
@@ -5925,6 +5899,8 @@ function buildWindow(
     const type = event.type;
     if (type === "click" || type === "mousedown" || type === "pointerdown" || type === "keydown")
       noteFocusInput(raw(node), event);
+    // Nothing reads the path of an event no listener, shadow root or activation can observe.
+    if (events.pathUnobserved(event, type)) return;
     // Only dispatch needs wrappers for ancestors; parsing never allocates them.
     const related = events.relatedTargetOf(event);
     const relatedRecord = related && nodeRecord(related);
@@ -10045,6 +10021,8 @@ function buildWindow(
     );
   }
 
+  // Each activation behaviour is built by its own function, so the scan below captures nothing and
+  // allocates no closure context on the common click that activates nothing.
   function clickActivation(
     path: readonly object[],
     event: { readonly bubbles: boolean; readonly offsetX: number; readonly offsetY: number },
@@ -10057,55 +10035,71 @@ function buildWindow(
       if (!node || !tree.isElementNode(node) || node.namespaceURI !== html.NS.HTML) continue;
       const type = isInput(node) ? inputType(node) : null;
       if (type === "checkbox" || type === "radio") return checkableActivation(node, type);
-      if (node.tagName === "label") {
-        return (canceled) => {
-          if (!canceled) activateLabel(node, path[0] && nodeRecord(path[0])?.node);
-        };
-      }
-      if (node.tagName === "button" || (type !== null && type !== "hidden")) {
-        return (canceled) => {
-          if (canceled) return;
-          // Cheapest conjuncts first: most clicked buttons have no form owner.
-          const currentType = node.tagName === "button" ? buttonType(node) : inputType(node);
-          const reset = currentType === "reset";
-          if (!reset && !isSubmitButton(node)) return;
-          const owner = formOwner(node);
-          if (!owner || isDisabledControl(node) || !isDocumentRecord(treeRoot(node, true))) return;
-          const form = wrapElement(owner) as HTMLFormElement;
-          if (reset) {
-            resetForm(form, "activation");
-          } else {
-            if (currentType === "image") {
-              imageSubmitCoordinates.set(node, { x: event.offsetX, y: event.offsetY });
-            }
-            HTMLFormElement.prototype.requestSubmit.call(form, wrapElement(node));
-          }
-        };
-      }
+      if (node.tagName === "label") return labelActivation(node, path);
+      if (node.tagName === "button" || (type !== null && type !== "hidden"))
+        return buttonActivation(node, event);
       if (node.tagName === "summary") {
         const details = summaryDetails(node);
-        if (details) {
-          return (canceled) => {
-            if (!canceled && summaryDetails(node) === details) {
-              Element.prototype.toggleAttribute.call(wrapElement(details), "open");
-            }
-          };
-        }
+        if (details) return summaryActivation(node, details);
       }
-      if ((node.tagName === "a" || node.tagName === "area") && attribute(node, "href") !== null) {
-        return (canceled) => {
-          if (canceled) return;
-          const href = attribute(node, "href");
-          const target = attribute(node, "target")?.toLowerCase();
-          if (href === null || (target && target !== "_self")) return;
-          const destination = parseElementURL(node, href);
-          const view = documentViews.get(ownerRecord(node));
-          const control = view && windowControls.get(view);
-          if (destination && control) control.navigate(destination);
-        };
-      }
+      if ((node.tagName === "a" || node.tagName === "area") && attribute(node, "href") !== null)
+        return anchorActivation(node);
     }
     return undefined;
+  }
+
+  function labelActivation(
+    node: Raw.Element,
+    path: readonly object[],
+  ): (canceled: boolean) => void {
+    return (canceled) => {
+      if (!canceled) activateLabel(node, path[0] && nodeRecord(path[0])?.node);
+    };
+  }
+
+  function buttonActivation(
+    node: Raw.Element,
+    event: { readonly offsetX: number; readonly offsetY: number },
+  ): (canceled: boolean) => void {
+    return (canceled) => {
+      if (canceled) return;
+      // Cheapest conjuncts first: most clicked buttons have no form owner.
+      const currentType = node.tagName === "button" ? buttonType(node) : inputType(node);
+      const reset = currentType === "reset";
+      if (!reset && !isSubmitButton(node)) return;
+      const owner = formOwner(node);
+      if (!owner || isDisabledControl(node) || !isDocumentRecord(treeRoot(node, true))) return;
+      const form = wrapElement(owner) as HTMLFormElement;
+      if (reset) {
+        resetForm(form, "activation");
+      } else {
+        if (currentType === "image") {
+          imageSubmitCoordinates.set(node, { x: event.offsetX, y: event.offsetY });
+        }
+        HTMLFormElement.prototype.requestSubmit.call(form, wrapElement(node));
+      }
+    };
+  }
+
+  function summaryActivation(node: Raw.Element, details: Raw.Element): (canceled: boolean) => void {
+    return (canceled) => {
+      if (!canceled && summaryDetails(node) === details) {
+        Element.prototype.toggleAttribute.call(wrapElement(details), "open");
+      }
+    };
+  }
+
+  function anchorActivation(node: Raw.Element): (canceled: boolean) => void {
+    return (canceled) => {
+      if (canceled) return;
+      const href = attribute(node, "href");
+      const target = attribute(node, "target")?.toLowerCase();
+      if (href === null || (target && target !== "_self")) return;
+      const destination = parseElementURL(node, href);
+      const view = documentViews.get(ownerRecord(node));
+      const control = view && windowControls.get(view);
+      if (destination && control) control.navigate(destination);
+    };
   }
 
   function checkableActivation(
@@ -10134,9 +10128,13 @@ function buildWindow(
           setChecked(previous, true);
         } else setChecked(node, before);
       } else if ((type === "checkbox" || !before) && isDocumentRecord(treeRoot(node, true))) {
-        const input = wrapElement(node);
-        input.dispatchEvent(events.trusted(new Event("input", { bubbles: true, composed: true })));
-        input.dispatchEvent(events.trusted(new Event("change", { bubbles: true })));
+        // Like jsdom's internal fire, these reach only listeners, so each is built only for one.
+        if (events.typeObserved("input"))
+          wrapElement(node).dispatchEvent(
+            events.trusted(new Event("input", { bubbles: true, composed: true })),
+          );
+        if (events.typeObserved("change"))
+          wrapElement(node).dispatchEvent(events.trusted(new Event("change", { bubbles: true })));
       }
     };
   }

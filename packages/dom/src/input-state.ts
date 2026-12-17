@@ -29,7 +29,12 @@ const inputTypes = new Set([
 ]);
 
 function attribute(node: Raw.Element, name: string): string | undefined {
-  return node.attrs.find((attr) => !attr.namespace && attr.name === name)?.value;
+  const { attrs } = node;
+  for (let index = 0; index < attrs.length; index++) {
+    const attr = attrs[index];
+    if (attr && !attr.namespace && attr.name === name) return attr.value;
+  }
+  return undefined;
 }
 
 /** Identifies an HTML input record without allocating its wrapper. */

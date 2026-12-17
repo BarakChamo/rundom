@@ -144,6 +144,20 @@ function eventRecord(event: unknown): EventRecord {
   return record;
 }
 
+/**
+ * True when dispatching an event with this record and type would read no event path: no listener of
+ * the type exists anywhere, no shadow root was ever linked, there is no related target and it is
+ * not a mouse click (which runs activation behaviour).
+ */
+function pathUnobserved(record: EventRecord, type: string): boolean {
+  return (
+    !record.related &&
+    !hasShadowParents &&
+    !typeListenerCounts.get(type) &&
+    !(type === "click" && record.mouse)
+  );
+}
+
 function eventCanceled(event: object): boolean {
   return eventRecord(event).canceled;
 }
@@ -1610,11 +1624,7 @@ export function createEvents(
       const isLoad = type === "load";
       // With no listener of this type anywhere, no shadow boundary and no click activation, the
       // path is read by nothing: propagation is skipped below and the target needs no adjustment.
-      const isUnobserved =
-        !related &&
-        !hasShadowParents &&
-        !typeListenerCounts.get(type) &&
-        !(type === "click" && record.mouse);
+      const isUnobserved = pathUnobserved(record, type);
       // Snapshot the path before any listener can change the tree.
       for (; !isUnobserved;) {
         const slot = assignedSlot?.(current);
@@ -1897,6 +1907,18 @@ export function createEvents(
     currentEvent: () => eventContext.current as Event | undefined,
     parent,
     relatedTargetOf,
+    /**
+     * Whether a listener of `type` exists on any target. Without one, an event built and
+     * dispatched only by internal activation reaches no script and need not be built at all.
+     */
+    typeObserved(type: string): boolean {
+      return Boolean(typeListenerCounts.get(type));
+    },
+    /** Whether dispatching `event` as `type` now would read no event path, so none needs binding. */
+    pathUnobserved(event: object, type: string): boolean {
+      const record = EventSlot.read(event);
+      return record !== undefined && pathUnobserved(record, type);
+    },
     linkShadow(root: EventTarget, host: EventTarget, closed: boolean): void {
       shadowParents.set(root, { host, closed });
       hasShadowParents = true;

@@ -296,6 +296,163 @@ describe("dispatch shortcuts without shadow roots", () => {
       trace.push(window.location.hash);
     });
   });
+
+  it("should fire activation input and change events to exactly the listeners present when each fires", () => {
+    // Given: checkbox, radio and label activations with input and change listeners added and removed
+    // When: the controls are clicked between each change of listeners
+    // Then: which events arrive, in which order, and checkedness match jsdom
+    expectSame((window, trace) => {
+      const document = window.document;
+      const byId = (id: string) =>
+        document.getElementById(id) as InstanceType<Window["HTMLInputElement"]>;
+      const states = () => trace.push(["cb", "r1", "r2"].map((id) => byId(id).checked).join(","));
+      const heard = (event: DomEvent) =>
+        trace.push(`${event.type}@${nameOf(window, event.currentTarget)}`);
+      byId("cb").click();
+      states();
+      document.addEventListener("input", heard);
+      byId("cb").click();
+      states();
+      // A listener for input adds the first change listener; change fires right after input.
+      const addChange = () => window.addEventListener("change", heard);
+      document.addEventListener("input", addChange, { once: true });
+      byId("cb").click();
+      states();
+      document.removeEventListener("input", heard);
+      window.removeEventListener("change", heard);
+      byId("r2").click();
+      states();
+      byId("cb").onchange = heard;
+      byId("cb").click();
+      byId("l").click();
+      states();
+      byId("cb").onchange = null;
+      byId("r1").oninput = heard;
+      byId("r1").click();
+      byId("r1").click();
+      states();
+      byId("r1").oninput = null;
+      byId("cb").setAttribute("onchange", "void 0");
+      byId("cb").click();
+      states();
+    });
+  });
+
+  it("should walk the current tree after unobserved dispatches between moves", () => {
+    // Given: a target that dispatches a type nobody listens to between observed dispatches
+    // When: the target and its ancestors move in between
+    // Then: each observed path is the tree at dispatch time, as in jsdom
+    expectSame((window, trace) => {
+      const document = window.document;
+      const target = document.getElementById("t")!;
+      const quiet = (composed: boolean) => {
+        const event = new window.Event("never-heard", { bubbles: true, composed });
+        trace.push(settle(window, event, target.dispatchEvent(event)));
+      };
+      const loud = (label: string) => {
+        trace.push(label);
+        const event = new window.Event("heard", { bubbles: true });
+        trace.push(settle(window, event, target.dispatchEvent(event)));
+      };
+      quiet(false);
+      listenAll(window, trace, "heard", ["m", "s", "x", "t", "f"]);
+      loud("first");
+      quiet(true);
+      document.getElementById("x")!.append(target);
+      quiet(false);
+      loud("moved");
+      quiet(true);
+      loud("again");
+      document.getElementById("m")!.remove();
+      quiet(false);
+      loud("ancestor removed");
+      document.body!.append(target);
+      loud("reinserted");
+    });
+  });
+
+  it("should run every activation behaviour, its cancellation in each phase and click re-entrancy", () => {
+    // Given: labels, form buttons, an image input, summary, anchors and disabled controls
+    // When: each is clicked plainly, with preventDefault in each phase, and re-entrantly
+    // Then: events, form state, details state and checkedness match jsdom (jsdom applies the
+    // anchor's fragment navigation in a later task and RunDOM at once, so the hash is not read)
+    expectSame((window, trace) => {
+      const document = window.document;
+      const extra = document.createElement("div");
+      extra.innerHTML = `<label id=nl><span id=ns>nested</span><span id=nt tabindex=0>focusable</span><input id=nested type=checkbox></label>
+        <form id=f2><button id=sub>submit</button><button id=res type=reset>reset</button>
+        <input id=txt value=start><input id=img type=image alt=go></form>
+        <button id=loose>loose</button><button id=loosereset type=reset>loose reset</button>
+        <input id=loosesubmit type=submit>
+        <details id=d><summary id=sm>summary</summary>body</details>
+        <input id=file type=file><input id=color type=color><input id=dis type=checkbox disabled>
+        <button id=disb disabled form=f2>disabled</button><a id=a2 href="#two">two</a><a id=noref>none</a>`;
+      document.body!.append(extra);
+      const byId = (id: string) =>
+        document.getElementById(id) as InstanceType<Window["HTMLInputElement"]>;
+      for (const type of ["click", "submit", "reset", "input", "change"])
+        document.addEventListener(type, (event) => {
+          trace.push(
+            `${type}@${nameOf(window, event.target)} phase=${event.eventPhase} prevented=${event.defaultPrevented}`,
+          );
+          if (type === "submit") event.preventDefault();
+        });
+      const state = (label: string) =>
+        trace.push(
+          `${label}: nested=${byId("nested").checked} cb=${byId("cb").checked} dis=${byId("dis").checked}` +
+            ` txt=${byId("txt").value} open=${byId("d").hasAttribute("open")}`,
+        );
+      byId("ns").click();
+      state("nested label text");
+      byId("nl").click();
+      state("nested label");
+      byId("nt").click();
+      state("interactive content in label");
+      byId("txt").value = "edited";
+      byId("res").click();
+      state("reset");
+      byId("sub").click();
+      byId("img").click();
+      byId("loose").click();
+      byId("loosereset").click();
+      byId("loosesubmit").click();
+      state("buttons");
+      byId("sm").click();
+      state("summary");
+      byId("sm").click();
+      state("summary again");
+      byId("file").click();
+      byId("color").click();
+      byId("dis").click();
+      byId("disb").click();
+      state("inert controls");
+      byId("a2").click();
+      byId("noref").click();
+      state("anchors");
+      const cancel = (event: DomEvent) => event.preventDefault();
+      for (const [target, capture] of [
+        [document, true],
+        [byId("cb"), false],
+        [document.body!, false],
+      ] as const) {
+        target.addEventListener("click", cancel, capture);
+        byId("cb").click();
+        byId("l").click();
+        byId("sm").click();
+        state(`canceled at ${nameOf(window, target)} capture=${capture}`);
+        target.removeEventListener("click", cancel, capture);
+      }
+      const again = () => {
+        trace.push("re-entered");
+        byId("cb").click();
+        byId("nested").click();
+      };
+      byId("cb").addEventListener("click", again);
+      byId("cb").click();
+      state("re-entrant");
+      byId("cb").removeEventListener("click", again);
+    });
+  });
 });
 
 describe("live collection reads", () => {
@@ -469,6 +626,46 @@ describe("dispatch with shadow roots", () => {
         );
         const event = new window.Event("shadowed", { bubbles: true, composed: true });
         trace.push(settle(window, event, inner.dispatchEvent(event)));
+      });
+    });
+
+    it(`should run checkbox activation and related targets through a ${mode} shadow root`, () => {
+      // Given: a checkbox and label inside a shadow tree, with change listeners inside and outside
+      // When: they are clicked and a mouse event with a related target is dispatched across the boundary
+      // Then: targets, related targets, paths and checkedness match jsdom
+      expectSame((window, trace) => {
+        const host = window.document.getElementById("x")!;
+        const shadow = host.attachShadow({ mode });
+        shadow.innerHTML =
+          "<input id=sc type=checkbox><label id=sl for=sc>in</label><span id=sp>s</span>";
+        const box = shadow.getElementById("sc") as InstanceType<Window["HTMLInputElement"]>;
+        const report = (event: DomEvent) =>
+          trace.push(
+            `${event.type}@${nameOf(window, event.currentTarget)} target=${nameOf(window, event.target)}` +
+              ` related=${nameOf(window, (event as InstanceType<Window["MouseEvent"]>).relatedTarget ?? null)}` +
+              ` path=${event.composedPath().length}`,
+          );
+        box.click();
+        trace.push(box.checked);
+        window.document.addEventListener("change", report);
+        shadow.addEventListener("change", report);
+        (shadow.getElementById("sl") as InstanceType<Window["HTMLElement"]>).click();
+        trace.push(box.checked);
+        for (const type of ["mouseover", "mouseout"]) {
+          window.document.addEventListener(type, report);
+          shadow.addEventListener(type, report);
+        }
+        const outside = window.document.getElementById("t")!;
+        shadow.getElementById("sp")!.dispatchEvent(
+          new window.MouseEvent("mouseover", {
+            bubbles: true,
+            composed: true,
+            relatedTarget: outside,
+          }),
+        );
+        outside.dispatchEvent(
+          new window.MouseEvent("mouseout", { bubbles: true, composed: true, relatedTarget: box }),
+        );
       });
     });
   }
