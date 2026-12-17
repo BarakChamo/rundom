@@ -1,10 +1,11 @@
 // Answers a raw child's index among its siblings from a validated per-node hint instead of a linear scan.
 import type { DefaultTreeAdapterTypes as Raw } from "parse5";
 
-// A module-private symbol key on raw nodes, which never reach script: unlike `#hint in node`, a
-// missing symbol key is cached by V8, so a node's first lookup costs about 1 ns rather than 13.
-// Every read is checked against the live array, so no mutation path ever updates or clears it.
-const hintKey = Symbol("hint");
+import { hintSlot as hintKey } from "./raw-nodes.js";
+
+// A symbol slot every raw-node creator declares, on nodes that never reach script: unlike
+// `#hint in node`, a symbol key is cached by V8, so a node's first lookup costs about 1 ns rather
+// than 13. Every read is checked against the live array, so no mutation path updates or clears it.
 type Hinted = Raw.ChildNode & { [hintKey]?: number };
 const shortList = 16;
 

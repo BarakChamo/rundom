@@ -15,7 +15,6 @@ import {
 } from "./query-index.js";
 import { createChangeEpochs, type ChangeDependency, type ChangeKind } from "./change-epochs.js";
 import {
-  defaultTreeAdapter as tree,
   html,
   parse,
   Parser,
@@ -45,6 +44,13 @@ import {
   packedLeafText,
 } from "./private-template-copy.js";
 import { createWrapperHandles } from "./wrapper-handles.js";
+import {
+  createRawDoctype,
+  createRawDocument,
+  createRawText,
+  rawTreeAdapter as tree,
+  withRawTreeAdapter,
+} from "./raw-nodes.js";
 import { createSlotTable } from "./slot-table.js";
 import { randomFillSync, randomUUID } from "node:crypto";
 import {
@@ -718,7 +724,13 @@ function parseRecurringHTML(
   const settings = parserFormOptions(markup, options);
   // Form ownership and source locations are attached during parsing and must be preserved.
   if (settings.treeAdapter || settings.sourceCodeLocationInfo || markup.length > parseTemplateLimit)
-    return parseLiteralDocument(markup, settings, options.treeAdapter === undefined);
+    return parseLiteralDocument(
+      markup,
+      withRawTreeAdapter(settings),
+      options.treeAdapter === undefined,
+    );
+  // No adapter reached this point, so the raw-node adapter keeps the default text insertion.
+  const literalSettings = withRawTreeAdapter(settings);
   const scriptingEnabled = settings.scriptingEnabled ?? true;
   let entry = recentParseTemplate;
   if (entry?.markup !== markup || entry.scriptingEnabled !== scriptingEnabled) {
@@ -728,13 +740,13 @@ function parseRecurringHTML(
   }
   if (!entry) {
     retainParseTemplate({ kind: "pending", markup, scriptingEnabled });
-    return parseLiteralDocument(markup, settings);
+    return parseLiteralDocument(markup, literalSettings, true);
   }
   if (entry !== recentParseTemplate) retainParseTemplate(entry);
   // Only repeated inputs acquire a private graph. No exposed document becomes a cache template.
-  if (entry.kind === "rejected") return parseLiteralDocument(markup, settings);
+  if (entry.kind === "rejected") return parseLiteralDocument(markup, literalSettings, true);
   if (entry.kind === "pending") {
-    const parsed = parseLiteralDocument(markup, settings);
+    const parsed = parseLiteralDocument(markup, literalSettings, true);
     const nodes = boundedParseTemplate(parsed);
     if (nodes === undefined) {
       retainParseTemplate({ kind: "rejected", markup, scriptingEnabled });
@@ -2331,17 +2343,15 @@ function cloneRawNode(node: Raw.Node): Raw.Node {
     }
     return copy;
   }
-  if (tree.isTextNode(node)) return { nodeName: "#text", value: node.value, parentNode: null };
+  if (tree.isTextNode(node)) return createRawText(node.value);
   if (tree.isCommentNode(node)) {
     const special = xmlSpecial(node);
     return special ? createXMLData(node.data, special) : tree.createCommentNode(node.data);
   }
   if (tree.isDocumentTypeNode(node)) {
-    const { nodeName, name, publicId, systemId } = node;
-    return { nodeName, name, publicId, systemId, parentNode: null };
+    return createRawDoctype(node.name, node.publicId, node.systemId);
   }
-  if (node.nodeName === "#document")
-    return { nodeName: "#document", mode: node.mode, childNodes: [] };
+  if (node.nodeName === "#document") return createRawDocument(node.mode);
   return tree.createDocumentFragment();
 }
 
@@ -5291,7 +5301,7 @@ function buildWindow(
       if (typeof value === "object" && value && records.has(value))
         return { record: raw(value), handle: value };
       if (typeof value === "symbol") throw new TypeError("Cannot convert a Symbol to a string");
-      const text: Raw.TextNode = { nodeName: "#text", value: String(value), parentNode: null };
+      const text = createRawText(String(value));
       if (owner !== source) setOwner(text, owner);
       return { record: text, handle: undefined };
     });
@@ -5775,9 +5785,7 @@ function buildWindow(
       if (isCharacterData(record)) {
         replaceData(record, 0, dataOf(record).length, text);
       } else if (!isDocumentRecord(record) && "childNodes" in record) {
-        const children: Raw.ChildNode[] = text
-          ? [{ nodeName: "#text", value: text, parentNode: record }]
-          : [];
+        const children: Raw.ChildNode[] = text ? [createRawText(text, record)] : [];
         replaceChildren(record, children);
       }
     }
@@ -6329,7 +6337,7 @@ function buildWindow(
 
   function setChildTextContent(node: Raw.Element, value: string): void {
     const text = `${value}`;
-    replaceChildren(node, text ? [{ nodeName: "#text", value: text, parentNode: node }] : []);
+    replaceChildren(node, text ? [createRawText(text, node)] : []);
   }
 
   function checkedOffset(value: number, length: number): number {
@@ -6513,7 +6521,7 @@ function buildWindow(
     constructor(key: symbol, node: DataNode);
     constructor(value: string | symbol = "", node?: DataNode) {
       if (node && typeof value === "symbol") super(value, node);
-      else super(token, { nodeName: "#text", value: domString(value), parentNode: null });
+      else super(token, createRawText(domString(value)));
     }
     get assignedSlot(): HTMLSlotElement | null {
       return visibleAssignedSlot(this);
@@ -9561,7 +9569,7 @@ function buildWindow(
     const children: Raw.ChildNode[] = [];
     for (const [index, line] of text.split(/\r\n|[\r\n]/).entries()) {
       if (index) children.push(tree.createElement("br", html.NS.HTML, []));
-      if (line) children.push({ nodeName: "#text", value: line, parentNode: null });
+      if (line) children.push(createRawText(line));
     }
     return children;
   }
@@ -9696,7 +9704,7 @@ function buildWindow(
       const record = raw(fragment);
       if (record.nodeName !== "#document-fragment" || !("childNodes" in record))
         throw new Error("Expected a document fragment");
-      if (!children.length) children.push({ nodeName: "#text", value: "", parentNode: null });
+      if (!children.length) children.push(createRawText(""));
       for (const child of children) tree.appendChild(record, child);
       Node.prototype.replaceChild.call(wrap(owner), fragment, this);
       if (next?.parentNode) {
@@ -17795,13 +17803,10 @@ function buildWindow(
       if (/[\0\t\n\f\r >]/u.test(qualifiedName))
         throw new DOMException("Invalid doctype name", "InvalidCharacterError");
       return owned(
-        new DocumentType(token, {
-          nodeName: "#documentType",
-          parentNode: null,
-          name: qualifiedName,
-          publicId: String(publicId),
-          systemId: String(systemId),
-        }),
+        new DocumentType(
+          token,
+          createRawDoctype(qualifiedName, String(publicId), String(systemId)),
+        ),
         implementationOwners.get(this)?.owner ?? source,
       );
     }
@@ -17838,7 +17843,10 @@ function buildWindow(
     createHTMLDocument(title?: string): Document {
       const foreign = foreignImplementationFactory(this, "createHTMLDocument", arguments);
       if (foreign) return foreign as Document;
-      const record = parse("<!doctype html><html><head></head><body></body></html>", inertParsing);
+      const record = parse(
+        "<!doctype html><html><head></head><body></body></html>",
+        withRawTreeAdapter(inertParsing),
+      );
       const result = new Document(token, record, {
         ...defaultDetachedSettings,
         isXML: false,
@@ -18822,7 +18830,12 @@ function buildWindow(
       ? tree.createDocument()
       : recurring
         ? parseRecurringHTML(markup, inertParsing)
-        : parse(markup, detailsParserOptions(markup, parserFormOptions(markup, inertParsing)));
+        : parse(
+            markup,
+            withRawTreeAdapter(
+              detailsParserOptions(markup, parserFormOptions(markup, inertParsing)),
+            ),
+          );
     if (settings.isXML) parseXML({ document: record, markup, url: settings.url });
     // HTML element names are literal source text, so markup without "script" has no script element.
     if (settings.isXML || /script/i.test(markup)) markScriptsInert(record);

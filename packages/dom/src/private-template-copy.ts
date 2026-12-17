@@ -1,6 +1,15 @@
 // Stores reusable inactive markup in immutable spans and materializes independently editable child lists.
-import { defaultTreeAdapter as tree, html, type DefaultTreeAdapterTypes as Raw } from "parse5";
+import { html, type DefaultTreeAdapterTypes as Raw } from "parse5";
 
+import {
+  createRawComment,
+  createRawDoctype,
+  createRawText,
+  handleSlot,
+  hintSlot,
+  rawTreeAdapter as tree,
+  type Slots,
+} from "./raw-nodes.js";
 import { hasClassToken } from "./selectors.js";
 
 // node:assert/strict loads seven built-in modules at start-up; an invariant only fails on a
@@ -45,6 +54,8 @@ class PackedLeaf implements Raw.Element {
   parentNode: Raw.ParentNode | null;
   [packedText]: string | undefined;
   #children: Raw.ChildNode[] | undefined;
+  [handleSlot]: object | undefined = undefined;
+  [hintSlot]: number | undefined = undefined;
 
   constructor(
     name: string,
@@ -62,8 +73,7 @@ class PackedLeaf implements Raw.Element {
   get childNodes(): Raw.ChildNode[] {
     if (!this.#children) {
       const text = this[packedText];
-      this.#children =
-        text === undefined ? [] : [{ nodeName: "#text", value: text, parentNode: this }];
+      this.#children = text === undefined ? [] : [createRawText(text, this)];
       this[packedText] = undefined;
     }
     return this.#children;
@@ -172,6 +182,8 @@ class PackedBranch implements Raw.Element {
   #recipe: CopyRecipe | undefined;
   #position: number;
   #children: Raw.ChildNode[] | undefined;
+  [handleSlot]: object | undefined = undefined;
+  [hintSlot]: number | undefined = undefined;
 
   constructor(
     name: string,
@@ -603,8 +615,10 @@ function copyChildren(
 function copyTemplateContent(recipe: CopyRecipe, position: number): Raw.DocumentFragment {
   let pending: CopyRecipe | undefined = recipe;
   let children: Raw.ChildNode[] | undefined;
-  return {
+  const fragment: Raw.DocumentFragment & Slots = {
     nodeName: "#document-fragment",
+    [handleSlot]: undefined,
+    [hintSlot]: undefined,
     get childNodes() {
       // Opening one fragment never recurses through the content of nested templates.
       if (pending) this.childNodes = copyChildren(pending, position, this);
@@ -615,6 +629,7 @@ function copyTemplateContent(recipe: CopyRecipe, position: number): Raw.Document
       pending = undefined;
     },
   };
+  return fragment;
 }
 
 function copyChild(recipe: CopyRecipe, index: number, parent: Raw.ParentNode): Raw.ChildNode {
@@ -623,12 +638,12 @@ function copyChild(recipe: CopyRecipe, index: number, parent: Raw.ParentNode): R
   const kind = slots[position];
   const name = names[index];
   invariant(kind !== undefined && name !== undefined, "A packed child must name a checked slot");
-  if (kind === 2) return { nodeName: "#text", value: name, parentNode: parent };
-  if (kind === 3) return { nodeName: "#comment", data: name, parentNode: parent };
+  if (kind === 2) return createRawText(name, parent);
+  if (kind === 3) return createRawComment(name, parent);
   if (kind === 4) {
     const ids = recipe.doctypes?.get(index);
     invariant(ids, "A packed doctype must own its identifiers");
-    return { nodeName: "#documentType", name, ...ids, parentNode: parent };
+    return createRawDoctype(name, ids.publicId, ids.systemId, parent);
   }
   const namespace = foreignNamespaces?.get(index) ?? html.NS.HTML;
   const attributes = recipeAttributes(recipe, position);

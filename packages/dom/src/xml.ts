@@ -1,7 +1,9 @@
 // Adapts namespace-aware XML parsing and serialization to the shared raw DOM tree.
 import { createRequire } from "node:module";
-import { defaultTreeAdapter as tree, html, type DefaultTreeAdapterTypes as Raw } from "parse5";
+import { html, type DefaultTreeAdapterTypes as Raw } from "parse5";
 import type { SaxesParser as Parser } from "saxes";
+
+import { rawTreeAdapter as tree } from "./raw-nodes.js";
 
 const require = createRequire(import.meta.url);
 type Special = { kind: "cdata" } | { kind: "instruction"; target: string };

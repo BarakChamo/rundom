@@ -2,12 +2,13 @@
 import {
   Parser,
   html,
-  defaultTreeAdapter as tree,
   parseFragment,
   type DefaultTreeAdapterTypes as Raw,
   type ParserOptions,
   type TreeAdapter,
 } from "parse5";
+
+import { rawTreeAdapter as tree, withRawTreeAdapter } from "./raw-nodes.js";
 
 // node:assert/strict loads seven built-in modules at start-up; an invariant only fails on a
 // programmer error, so the module is loaded on that failure and throws the same AssertionError.
@@ -73,7 +74,10 @@ export function parseOwnedHTMLFragment({
     !ownedAdapters.has(options.treeAdapter)
   )
     return parseFragment(context, markup, options);
-  const parser = Parser.getFragmentParser<Raw.DefaultTreeAdapterMap>(context, options);
+  const parser = Parser.getFragmentParser<Raw.DefaultTreeAdapterMap>(
+    context,
+    withRawTreeAdapter(options),
+  );
   parser.tokenizer.write(markup, true);
   return takeOwnedFragment(parser);
 }
