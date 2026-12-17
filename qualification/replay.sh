@@ -31,7 +31,6 @@ Q=${QUAL_DIR:-$HOME/.cache/rundom-qualification-replay}
 mkdir -p "$Q" && ! git -C "$Q" rev-parse 2>/dev/null || { echo "QUAL_DIR $Q is inside a git repository" >&2; exit 1; }
 dir="$Q/$PROJECT"
 out="$Q/results/$PROJECT"
-mkdir -p "$out"
 export CI=1 TZ=UTC
 
 case "$PROJECT" in
@@ -47,8 +46,20 @@ case "$PROJECT" in
   testing-library-dom) scope='whole package: Jest project dom' kind=wide repo=testing-library/dom-testing-library rev=6049cc0bc7cf2201625c476c95fa6299d0e2fa8b budget=300;;
   user-event) scope='whole suite' kind=wide repo=testing-library/user-event rev=166517a3d457b9e5a2a348aaf258e7f290fd4c8b budget=300;;
   jest-dom) scope='whole package: Jest project jsdom' kind=wide repo=testing-library/jest-dom rev=657f78feb109c014964bf33c9cac88b788a7021a budget=300;;
+  zustand) scope='whole suite' kind=wide repo=pmndrs/zustand rev=e76346b36c1e29e4de747996748fda3b22cda6d9 budget=300;;
+  react-redux) scope='whole suite' kind=wide repo=reduxjs/react-redux rev=16e9c9581b973077fd11bdaedc6183474c93353d budget=300;;
+  tanstack-query) scope='whole package: react-query' kind=wide repo=TanStack/query rev=cc65113e3e72b826564659d594241e283c5d5aa4 budget=300;;
+  radix) scope='whole package: Vitest project unit' kind=wide repo=radix-ui/primitives rev=3c6720f26f784c0136162a41419627d0bf7ca6fa budget=300;;
+  element-plus) scope='whole suite' kind=wide repo=element-plus/element-plus rev=82d8e37f9ee129a062119116a4d94de09355dc04 budget=300;;
+  excalidraw) scope='whole suite' kind=wide repo=excalidraw/excalidraw rev=0d0121807d4ba7ec50b87f70f2cfcb9dc8817a91 budget=300;;
+  react-hook-form) scope='whole package: Jest project Web' kind=wide repo=react-hook-form/react-hook-form rev=0f834ae9e97572edde26d39f4f5a2dd389391702 budget=300;;
+  react-router) scope='whole package: react-router' kind=wide repo=remix-run/react-router rev=76e71b6e8a005d9a47e11934edb7fc95fe1e1223 budget=300;;
+  mantine) scope='whole package: @mantine/core' kind=wide repo=mantinedev/mantine rev=5630fbd5433ff6fd6d0c8897b5197c220bf8c0e3 budget=300;;
+  antd) scope='whole suite' kind=wide repo=ant-design/ant-design rev=056ddb047dd689dfb451df6baac91eb9c0efb3f8 budget=300;;
   *) echo "unknown project: $PROJECT" >&2; exit 2;;
 esac
+
+mkdir -p "$out"
 
 if [ "$MODE" = clean ]; then
   # Only paths directly under $Q; results/ survives because it is never a project name.
@@ -79,6 +90,12 @@ if [ "$MODE" = setup ]; then
     drone) (cd web && npm install --legacy-peer-deps --no-audit --no-fund) || exit 1;;
     # No lockfile upstream: dependencies resolve to the newest in-range versions at setup time.
     testing-library-react|testing-library-dom|user-event|jest-dom) npm install --legacy-peer-deps --no-audit --no-fund || exit 1;;
+    zustand|react-redux|radix|element-plus|excalidraw) pm install --frozen-lockfile || exit 1;;
+    react-hook-form) pm install --frozen-lockfile || exit 1;;
+    react-router) pm install --frozen-lockfile && pm --filter react-router build || exit 1;;
+    mantine) corepack yarn install --immutable || exit 1;;
+    antd) npm install --legacy-peer-deps --no-audit --no-fund || exit 1;;
+    tanstack-query) pm --filter '@tanstack/react-query...' install --frozen-lockfile || exit 1;;
   esac
   touch .installed
   exit 0
@@ -118,9 +135,17 @@ case "$PROJECT" in
     cmd=(node node_modules/vitest/vitest.mjs run --project react "${cases[@]}");;
   react) cmd=(node scripts/jest/jest-cli.js CSSPropertyOperations DOMPropertyOperations --runInBand --json);;
   drone) cd web || exit 1; cmd=(node node_modules/jest/bin/jest.js CreateRepositoryButton --runInBand --coverage=false --json);;
-  testing-library-react|user-event) cmd=(node node_modules/jest/bin/jest.js --runInBand --coverage=false --json --no-cache);;
-  testing-library-dom) cmd=(node node_modules/jest/bin/jest.js --selectProjects dom --runInBand --coverage=false --json --no-cache);;
-  jest-dom) cmd=(node node_modules/jest/bin/jest.js --selectProjects jsdom --runInBand --coverage=false --json --no-cache);;
+  testing-library-react|user-event) cmd=(node node_modules/jest/bin/jest.js --runInBand --coverage=false --json --no-cache --forceExit);;
+  testing-library-dom) cmd=(node node_modules/jest/bin/jest.js --selectProjects dom --runInBand --coverage=false --json --no-cache --forceExit);;
+  zustand|react-redux|element-plus|excalidraw) cmd=(node node_modules/vitest/vitest.mjs run);;
+  radix) cmd=(node node_modules/vitest/vitest.mjs run --project unit);;
+  tanstack-query) cd packages/react-query || exit 1; cmd=(node ../../node_modules/vitest/vitest.mjs run);;
+  react-hook-form) cmd=(node node_modules/jest/bin/jest.js --config ./scripts/jest/jest.config.js --selectProjects Web --runInBand --coverage=false --json --no-cache --forceExit);;
+  # Upstream ignores every path containing /.cache/, which includes $QUAL_DIR; the other patterns are kept.
+  react-router) cd packages/react-router || exit 1; cmd=(node --experimental-vm-modules --no-warnings=ExperimentalWarning ../../node_modules/jest/bin/jest.js --modulePathIgnorePatterns '/build/' '/coverage/' '/\.vscode/' '/\.tmp/' --runInBand --coverage=false --json --no-cache --forceExit);;
+  mantine) cmd=(node node_modules/jest/bin/jest.js packages/@mantine/core --runInBand --coverage=false --json --no-cache --forceExit);;
+  antd) cmd=(node node_modules/jest/bin/jest.js --config .jest.ts --runInBand --coverage=false --json --no-cache --forceExit);;
+  jest-dom) export FORCE_COLOR=1; cmd=(node node_modules/jest/bin/jest.js --selectProjects jsdom --runInBand --coverage=false --json --no-cache --forceExit);;
 esac
 case "$PROJECT" in
   react|drone)
@@ -129,7 +154,7 @@ case "$PROJECT" in
     [ -e "$envs/node_modules/@happy-dom/jest-environment" ] || npm install --prefix "$envs" --no-audit --no-fund --legacy-peer-deps "@happy-dom/jest-environment@21.0.4" "jest-environment-node@$jest_version" >"$out/environments.log" 2>&1 || exit 1
     jest_env="$envs/node_modules/@happy-dom/jest-environment/lib/index.js"
     export NODE_PATH="$PWD/node_modules:$envs/node_modules";;
-  testing-library-react|testing-library-dom|user-event|jest-dom) ;;
+  testing-library-react|testing-library-dom|user-event|jest-dom|react-hook-form|react-router|mantine|antd) ;;
   *) cmd+=(--maxWorkers=1 --no-file-parallelism --no-cache --reporter=json);;
 esac
 

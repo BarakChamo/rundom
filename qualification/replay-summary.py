@@ -84,26 +84,27 @@ for out in sorted(p for p in (Q / "results").glob("*") if p.is_dir()):
         summary[project][rival] = dict(common=len(common), mine=total_mine, theirs=total_theirs,
                                        slower=len(slower), material=len(material))
     mine, theirs = rows["candidate"], rows["reference"]
-    if not (mine["walls"] and theirs["walls"] and sum(mine["counts"]) and sum(theirs["counts"])):
-        print("left out of the table: a provider has no runs or ran no tests")
+    # A RunDOM run with no tests stays in the table (every jsdom pass counts as lost); a jsdom run without tests cannot.
+    if not (mine["walls"] and theirs["walls"] and sum(theirs["counts"])):
+        print("left out of the table: a provider has no completed runs or jsdom ran no tests")
     else:
         walls = (statistics.median(theirs["walls"]), min(theirs["walls"]), statistics.median(mine["walls"]), min(mine["walls"]))
         recorded = out / "jsdom-version.txt"
         version = recorded.read_text().strip() if recorded.exists() else jsdom_version(next(out.glob("provider-reference-r*.txt"), out / "-"))
         scope = (out / "scope.txt").read_text().strip() if (out / "scope.txt").exists() else "?"
-        table.append((walls[0] / walls[2], walls[1] / walls[3], project, theirs["runner"], version, scope,
+        table.append((walls[1] / walls[3], walls[0] / walls[2], project, theirs["runner"], version, scope,
                       theirs["files"], sum(theirs["counts"]), *walls, len(lost)))
 
 # A project whose jsdom passes RunDOM loses does not qualify for the headline speedup figures.
-print("\n## All projects, RunDOM vs jsdom wall seconds (median / minimum), by median speedup")
-print(f"{'project':16s} {'runner':6s} {'jsdom':7s} {'scope':30s} {'files':>5s} {'tests':>6s} {'jsdom s':>13s} {'RunDOM s':>13s} "
-      f"{'speedup':>7s} {'by min':>6s} {'lost':>4s}")
-for speedup, by_min, project, runner, version, scope, files, tests, jm, jn, rm, rn, lost in sorted(table, reverse=True):
-    print(f"{project:16s} {runner:6s} {version:7s} {scope:30s} {files:5d} {tests:6d} {jm:6.2f}/{jn:6.2f} {rm:6.2f}/{rn:6.2f} "
-          f"{speedup:6.2f}x {by_min:5.2f}x {lost:4d}")
+print("\n## All projects, RunDOM vs jsdom wall seconds (minimum / median), by speedup at the minimum")
+print(f"{'project':20s} {'runner':6s} {'jsdom':7s} {'scope':35s} {'files':>5s} {'tests':>6s} {'jsdom s':>13s} {'RunDOM s':>13s} "
+      f"{'by min':>6s} {'by med':>6s} {'lost':>5s}")
+for by_min, by_median, project, runner, version, scope, files, tests, jm, jn, rm, rn, lost in sorted(table, reverse=True):
+    print(f"{project:20s} {runner:6s} {version:7s} {scope:35s} {files:5d} {tests:6d} {jn:6.2f}/{jm:6.2f} {rn:6.2f}/{rm:6.2f} "
+          f"{by_min:5.2f}x {by_median:5.2f}x {lost:5d}")
 for label, rows in [("all qualifying", [r for r in table if r[-1] == 0]),
                     ("whole suite/package only", [r for r in table if r[-1] == 0 and r[5] != "pinned subset"])]:
-    for name, index in [("median", 0), ("minimum", 1)]:
+    for name, index in [("minimum", 0), ("median", 1)]:
         values = sorted(r[index] for r in rows)
         if values:
             print(f"{label:25s} by {name:7s} projects={len(values)} max={values[-1]:.2f}x median={statistics.median(values):.2f}x "
