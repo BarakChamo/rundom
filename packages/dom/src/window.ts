@@ -326,6 +326,14 @@ function nullableNamespace(value: string | null): string | null {
   return value == null ? null : String(value) || null;
 }
 
+// parse5's `isElementNode` (an own `tagName`) costs a `hasOwnProperty` call. Every other raw node is
+// named "#text", "#comment", "#document", "#document-fragment" or "#documentType", and no element name
+// can start with "#", so this gives the same answer without reading `tagName` through the prototype.
+const isRawElement = (node: Raw.Node): node is Raw.Element => node.nodeName.charCodeAt(0) !== 35;
+// Only an element whose local name is "style" can be a style source, and its name ends with "style";
+// this skips `invalidateStyleSource`'s own checks for every other insertion and removal parent.
+const mayBeStyleSource = (node: Raw.Node): boolean => node.nodeName.endsWith("style");
+
 function validElementName(name: string): boolean {
   return /^(?:[A-Za-z][^\0\t\n\f\r />]*|[:_\u0080-\u{10FFFF}][A-Za-z0-9-.:_\u0080-\u{10FFFF}]*)$/u.test(
     name,
@@ -1362,7 +1370,10 @@ function walkChild<N extends object, H>(
 function detachChild(node: Raw.ChildNode): void {
   const parent = node.parentNode;
   if (!parent) return;
-  parent.childNodes.splice(positionOf(parent.childNodes, node), 1);
+  const children = parent.childNodes;
+  // `splice` allocates the array of removed items; the newest child is the common removal.
+  if (children[children.length - 1] === node) children.pop();
+  else children.splice(positionOf(children, node), 1);
   node.parentNode = null;
 }
 function walkSibling<N extends object, H>(
@@ -2358,7 +2369,7 @@ function isDocumentRecord(node: Raw.Node): node is Raw.Document {
 }
 
 function templateContent(node: Raw.ParentNode): Raw.DocumentFragment | undefined {
-  return tree.isElementNode(node) && "content" in node ? (node as Raw.Template).content : undefined;
+  return isRawElement(node) && "content" in node ? (node as Raw.Template).content : undefined;
 }
 
 function cloneRawTree(
@@ -3717,7 +3728,7 @@ function buildWindow(
   const documentNamedLocalNames = new Set(["embed", "form", "iframe", "img", "object"]);
   function isDocumentNamedElement(node: Raw.Node): node is Raw.Element {
     return (
-      tree.isElementNode(node) &&
+      isRawElement(node) &&
       node.namespaceURI === html.NS.HTML &&
       documentNamedLocalNames.has(elementLocalName(node))
     );
@@ -3726,7 +3737,7 @@ function buildWindow(
   function contributesDocumentName(node: Raw.Node): boolean {
     // Every contribution needs a name or ID attribute; most inserted elements have neither.
     return (
-      tree.isElementNode(node) &&
+      isRawElement(node) &&
       node.attrs.length > 0 &&
       isDocumentNamedElement(node) &&
       (Boolean(attribute(node, "name")) ||
@@ -4334,7 +4345,7 @@ function buildWindow(
       const foreign = realmWrappers.get(realm);
       if (foreign) return foreign(node) as Node;
     }
-    if (tree.isElementNode(node)) return constructElement(node);
+    if (isRawElement(node)) return constructElement(node);
     if (tree.isTextNode(node)) return new Text(token, node);
     if (tree.isDocumentTypeNode(node)) return new DocumentType(token, node);
     if (tree.isCommentNode(node)) {
@@ -4450,7 +4461,7 @@ function buildWindow(
 
   function updateSlotsAfterChildren(target: Raw.ParentNode): void {
     if (!hasShadowRoots) return;
-    const ownedShadow = tree.isElementNode(target) && shadowRoots.get(target);
+    const ownedShadow = isRawElement(target) && shadowRoots.get(target);
     if (ownedShadow) reconcileSlots(ownedShadow);
     const root = treeRoot(target);
     if (!shadowHosts.has(root)) return;
@@ -4562,7 +4573,7 @@ function buildWindow(
   }
 
   function clearRemovedFocus(node: Raw.ChildNode): void {
-    if (!tree.isElementNode(node)) return;
+    if (!isRawElement(node)) return;
     const owner = hasAdditionalDocuments ? ownerRecord(node) : source;
     const focused = focusStates.get(owner)?.element;
     if (!focused) return;
@@ -4577,13 +4588,13 @@ function buildWindow(
   function clearParserFormOwners(node: Raw.ChildNode): void {
     if (
       !parserFormOwners ||
-      !tree.isElementNode(node) ||
+      !isRawElement(node) ||
       !parserAssociationDocuments.has(ownerRecord(node))
     )
       return;
     clearParserFormOwner(node, node);
     for (const child of descendants(node))
-      if (tree.isElementNode(child)) clearParserFormOwner(child, node);
+      if (isRawElement(child)) clearParserFormOwner(child, node);
   }
 
   // A shared helper keeps the common no-owner disconnect free of per-call closures.
@@ -4636,7 +4647,7 @@ function buildWindow(
     // The two lookup indexes observe the same finite ordinary subtree. Stop once their work is complete.
     for (let index = 0; index < roots.length; index++) {
       const root = roots[index];
-      if (!root || !tree.isElementNode(root)) continue;
+      if (!root || !isRawElement(root)) continue;
       pending.push(root);
       while (pending.length && (documentIdIndex || (checkNames && !namesChanged))) {
         const node = pending.pop();
@@ -4656,7 +4667,7 @@ function buildWindow(
   // Sheet order depends only on style and link elements in the ordinary tree.
   // Shadow and template contents have separate roots and collection snapshots.
   function containsSheetOwner(root: Raw.ChildNode): boolean {
-    if (!tree.isElementNode(root)) return false;
+    if (!isRawElement(root)) return false;
     if (isSheetOwner(root)) return true;
     if (packedLeafText(root) !== undefined || !root.childNodes.length) return false;
     if (!subtreeMayContain(root, SubtreeKind.sheetOwner)) return false;
@@ -4695,12 +4706,13 @@ function buildWindow(
       rangeIndex()?.removed(target, child, 0);
       disconnect(child);
     }
-    invalidateSubtreeSummaries(target, composedParent);
+    // Text and comments add no element kind, and removals may leave summaries stale-true.
+    if (children.some(isRawElement)) invalidateSubtreeSummaries(target, composedParent);
     forgetCollections(target);
     removed.forEach(invalidateDocumentBaseIn);
     children.forEach(invalidateDocumentBaseIn);
     target.childNodes = children;
-    const sourceChanged = invalidateStyleSource(target);
+    const sourceChanged = mayBeStyleSource(target) && invalidateStyleSource(target);
     rangeIndex()?.inserted(target, 0, children.length);
     const destination =
       (exposedTemplateHosts || hasCustomElements || hasAdoptedStylesheets()) && ownerRecord(target);
@@ -4746,12 +4758,12 @@ function buildWindow(
     if (!effects || effects.hasDetails) reconcileInsertedDetails(children, target);
     if (!effects || effects.hasConnectionEffects || effects.hasDetails)
       finishInsertedContent(children, target);
-    else if (tree.isElementNode(target)) activateInsertedScript(target);
+    else if (isRawElement(target)) activateInsertedScript(target);
     reactions?.forEach((react) => react());
     if (hasFormLifecycleCallbacks) refreshCustomFormLifecycle([target, ...removed]);
     if (hasCustomElements)
       for (const child of children)
-        if (tree.isElementNode(child) && isDocumentRecord(treeRoot(child, true)))
+        if (isRawElement(child) && isDocumentRecord(treeRoot(child, true)))
           updateCustomSubtree(child, true);
   }
 
@@ -4861,7 +4873,7 @@ function buildWindow(
     if (!target) return;
     forgetCollections(target);
     invalidateDocumentBaseIn(node);
-    if (invalidateStyleSource(target)) {
+    if (mayBeStyleSource(target) && invalidateStyleSource(target)) {
       stylesheetDiscoveryRevision++;
       styleBinding?.invalidateSheetMembership();
     }
@@ -4905,7 +4917,7 @@ function buildWindow(
       moving !== target &&
       (!("childNodes" in moving) ||
         (!moving.childNodes.length &&
-          !(tree.isElementNode(moving) && shadowRoots.has(moving)) &&
+          !(isRawElement(moving) && shadowRoots.has(moving)) &&
           !templateContent(moving)))
     )
       return false;
@@ -5089,28 +5101,51 @@ function buildWindow(
     reference: Raw.Node | null,
   ): void {
     if (nodeRecord(child)?.realm !== token) hasAdditionalDocuments = true;
+    insertRecord(target, raw(child), reference, attrRecords?.has(child) ?? false);
+  }
+
+  function insertRecord(
+    target: Raw.ParentNode | null,
+    moving: Raw.Node,
+    reference: Raw.Node | null,
+    isAttribute: boolean,
+  ): void {
     const realm = target ? owningRealm(target) : token;
     const insert = realm === token ? insertNodeRecord : realmTreeOperations.get(realm)?.insert;
     if (!insert) throw new Error("A node must have an insertion realm");
-    insert(target, raw(child), reference, attrRecords?.has(child) ?? false);
+    insert(target, moving, reference, isAttribute);
   }
 
+  /** The node to insert, with its wrapper when the caller passed one. */
+  type MutationInput = { record: Raw.Node; handle: Node | undefined };
   function convertMutationNodes(
     nodes: readonly (Node | string)[],
     owner: Raw.Document,
-  ): Node | null {
-    // Web IDL converts every string argument before the DOM algorithm mutates any tree.
-    const converted = nodes.map((value) => {
-      if (typeof value === "object" && value && records.has(value)) return value;
+  ): MutationInput | null {
+    // Web IDL converts every string argument before the DOM algorithm mutates any tree. Strings
+    // become raw Text records, so no wrapper is built unless script later reads the node.
+    const converted = nodes.map((value): MutationInput => {
+      if (typeof value === "object" && value && records.has(value))
+        return { record: raw(value), handle: value };
       if (typeof value === "symbol") throw new TypeError("Cannot convert a Symbol to a string");
-      return owned(new Text(String(value)), owner);
+      const text: Raw.TextNode = { nodeName: "#text", value: String(value), parentNode: null };
+      if (owner !== source) setOwner(text, owner);
+      return { record: text, handle: undefined };
     });
-    if (!converted.length) return null;
-    if (converted.length === 1) return converted[0] ?? null;
-    const fragment = owned(new DocumentFragment(), owner);
-    const target = container(fragment);
-    for (const node of converted) insertHandle(target, node, null);
-    return fragment;
+    if (converted.length < 2) return converted[0] ?? null;
+    const fragment = tree.createDocumentFragment();
+    if (owner !== source) setOwner(fragment, owner);
+    for (const node of converted) insertMutationInput(fragment, node, null);
+    return { record: fragment, handle: undefined };
+  }
+
+  function insertMutationInput(
+    target: Raw.ParentNode,
+    moving: MutationInput,
+    reference: Raw.Node | null,
+  ): void {
+    if (moving.handle) insertHandle(target, moving.handle, reference);
+    else insertRecord(target, moving.record, reference, false);
   }
 
   function firstIdReplacement({
@@ -5226,7 +5261,7 @@ function buildWindow(
     } else {
       for (const member of added) tree.appendChild(target, member);
     }
-    const sourceChanged = invalidateStyleSource(target);
+    const sourceChanged = mayBeStyleSource(target) && invalidateStyleSource(target);
     // Only the source document's ordinary tree is indexed. A subtree entering another tree has its
     // IDs invalidated once it reaches the source document; the root walk is paid only for subtrees.
     if (
@@ -5273,7 +5308,7 @@ function buildWindow(
     if (lifecycleRoots) refreshCustomFormLifecycle([target, ...lifecycleRoots, ...removed]);
     if (hasCustomElements)
       for (const member of added)
-        if (tree.isElementNode(member) && isDocumentRecord(treeRoot(member, true)))
+        if (isRawElement(member) && isDocumentRecord(treeRoot(member, true)))
           updateCustomSubtree(member, true);
   }
 
@@ -5371,8 +5406,8 @@ function buildWindow(
       const handle = wrapHandle ? wrapHandle(this) : this;
       records.set(
         handle,
-        // Same answer as `tree.isElementNode`'s `hasOwnProperty` call: only raw elements carry `tagName`.
-        "tagName" in record
+        // `in` cheaply rules out most non-elements; the name rejects a `tagName` on Object.prototype.
+        "tagName" in record && isRawElement(record)
           ? { kind: "element", node: record, realm: token }
           : { kind: "other", node: record, realm: token },
       );
@@ -5579,24 +5614,24 @@ function buildWindow(
       const target = container(this);
       if (!target) throw new DOMException("Cannot insert this node here", "HierarchyRequestError");
       const moving = convertMutationNodes(nodes, ownerRecord(target));
-      if (moving) insertHandle(target, moving, null);
+      if (moving) insertMutationInput(target, moving, null);
     }
 
     prepend(...nodes: (Node | string)[]): void {
       const target = container(this);
       if (!target) throw new DOMException("Cannot insert this node here", "HierarchyRequestError");
       const moving = convertMutationNodes(nodes, ownerRecord(target));
-      if (moving) insertHandle(target, moving, target.childNodes[0] ?? null);
+      if (moving) insertMutationInput(target, moving, target.childNodes[0] ?? null);
     }
 
     replaceChildren(...nodes: (Node | string)[]): void {
       const target = container(this);
       if (!target) throw new DOMException("Cannot replace these children", "HierarchyRequestError");
       const moving = convertMutationNodes(nodes, ownerRecord(target));
-      const record = moving && raw(moving);
+      const record = moving?.record;
       if (record) {
         if (
-          attrRecords?.has(moving) ||
+          (moving.handle && attrRecords?.has(moving.handle)) ||
           isDocumentRecord(record) ||
           (tree.isDocumentTypeNode(record) && !isDocumentRecord(target))
         )
@@ -12370,7 +12405,7 @@ function buildWindow(
   function reconcileInsertedDetails(added: readonly Raw.ChildNode[], parent: Raw.ParentNode): void {
     let incoming: Map<Raw.Element, string> | undefined;
     for (const child of added) {
-      if (!tree.isElementNode(child) || (!child.childNodes.length && child.tagName !== "details"))
+      if (!isRawElement(child) || (!child.childNodes.length && child.tagName !== "details"))
         continue;
       if (!subtreeMayContain(child, SubtreeKind.details)) continue;
       const rootName = openDetailsName(child);
@@ -15490,12 +15525,12 @@ function buildWindow(
   }
   function invalidateDocumentIdsIn(node: Raw.ChildNode): void {
     earlyDocumentId = undefined;
-    if (!documentIdIndex || !tree.isElementNode(node)) return;
+    if (!documentIdIndex || !isRawElement(node)) return;
     invalidateDocumentId(attribute(node, "id"));
     // The finite affected ordinary subtree determines every ID whose first match could change.
     for (const child of descendants(node)) {
       if (!documentIdIndex) return;
-      if (tree.isElementNode(child)) invalidateDocumentId(attribute(child, "id"));
+      if (isRawElement(child)) invalidateDocumentId(attribute(child, "id"));
     }
   }
   function findDocumentElementById(id: string): Element | null {
@@ -17265,7 +17300,7 @@ function buildWindow(
     return htmlChildNamed(node, "base");
   }
   function containsBaseElement(node: Raw.ChildNode): boolean {
-    if (!tree.isElementNode(node)) return false;
+    if (!isRawElement(node)) return false;
     if (isBaseElement(node)) return true;
     if (!node.childNodes.length || packedLeafText(node) !== undefined) return false;
     return (
@@ -21440,7 +21475,7 @@ function buildWindow(
   }
 
   function disconnectResourcesIn(root: Raw.ChildNode): void {
-    if ((!frameStates.size && !linkRequests) || !tree.isElementNode(root)) return;
+    if ((!frameStates.size && !linkRequests) || !isRawElement(root)) return;
     let frameRemoved = false;
     for (const node of shadowIncludingElements(root)) {
       if (closeFrame(node)) frameRemoved = true;
@@ -21671,7 +21706,7 @@ function buildWindow(
   }
 
   function leafKinds(node: Raw.Element): number | undefined {
-    return shadowRoots.has(node) || node.childNodes.some(tree.isElementNode)
+    return shadowRoots.has(node) || node.childNodes.some(isRawElement)
       ? undefined
       : elementKinds(node);
   }
@@ -21747,7 +21782,7 @@ function buildWindow(
   // style attribute. Leaves are never recorded, so skipping the scan changes no summary either.
   function insertedRootIsInert(root: Raw.ChildNode): boolean {
     return (
-      !tree.isElementNode(root) ||
+      !isRawElement(root) ||
       (leafKinds(root) === 0 && (!root.attrs.length || attribute(root, "style") === null))
     );
   }
@@ -21756,13 +21791,23 @@ function buildWindow(
     const scriptsEnabled = options.runScripts === "dangerously";
     // Only a script parent can be prepared; canRunScript rejects every other element anyway.
     const scriptParent =
-      scriptsEnabled && tree.isElementNode(parent) && elementLocalName(parent) === "script"
+      scriptsEnabled && isRawElement(parent) && elementLocalName(parent) === "script"
         ? parent
         : undefined;
     if (roots.every(insertedRootIsInert)) {
       if (scriptParent) activateInsertedScript(scriptParent);
       return;
     }
+    scanInsertedContent(roots, parent, scriptsEnabled, scriptParent);
+  }
+
+  // Separate from the inert check so its closures' shared context is allocated only when a scan runs.
+  function scanInsertedContent(
+    roots: readonly Raw.ChildNode[],
+    parent: Raw.ParentNode,
+    scriptsEnabled: boolean,
+    scriptParent: Raw.Element | undefined,
+  ): void {
     // Capture the eligible descendants before scripts can mutate or remove later entries.
     const active: Raw.Element[] = [];
     const checked: Raw.Element[] = [];
@@ -21777,7 +21822,7 @@ function buildWindow(
     const visited = insertionVisits;
     visited.length = 0;
     for (const root of roots) {
-      if (!tree.isElementNode(root)) continue;
+      if (!isRawElement(root)) continue;
       const summary = scannedSubtreeSummary(root, insertionScanner);
       if (summary !== undefined && !relevant(summary)) continue;
       pending.push(root);
@@ -21806,7 +21851,7 @@ function buildWindow(
     visited.length = 0;
     // Snapshot checked defaults across every root before normalization changes a later root.
     for (const node of checked) setChecked(node, true);
-    if (hasStyles) for (const root of roots) if (tree.isElementNode(root)) scanInsertedStyles(root);
+    if (hasStyles) for (const root of roots) if (isRawElement(root)) scanInsertedStyles(root);
     // Children-changed steps precede post-connection steps of newly inserted descendants.
     // Only a script parent can be prepared, which requires scripting.
     if (scriptParent) activateInsertedScript(scriptParent);
