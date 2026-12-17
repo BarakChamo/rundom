@@ -3,35 +3,60 @@
 #
 # usage: qualification/replay.sh setup <project>
 #        qualification/replay.sh run <project> [round] [provider...]
+#        qualification/replay.sh clean <project>   (deletes the checkout; results/<project> is kept)
 #   frameworks: vue svelte mui        extended: supabase freecodecamp react drone
 #   providers:  candidate reference happy turbo (default: all four, rotated by round)
 #
 # Revisions, commands and provider wiring mirror .github/workflows/qualify.yml and balanced-project.sh.
-# Checkouts and results live under $QUAL_DIR (default <repo>/.cache/qualification-replay); nothing in the
-# repository is modified. Build first (bun run build). Runs are serial fresh processes; keep the host otherwise idle.
+# Checkouts and results live under $QUAL_DIR (default ~/.cache/rundom-qualification-replay), which must sit outside
+# every git repository: project installs write git hooks into the nearest .git. Nothing in the repository is modified. Build first (bun run build). Runs are serial fresh processes; keep the host otherwise idle.
 # Timing files use the CI `/usr/bin/time -f '%e %M'` format (wall seconds, peak RSS KiB) on macOS and Linux.
+#
+# Project selection rules, fixed before any timing so the "up to X" figure is not cherry-picked:
+#  1. Candidates are widely used open-source projects whose test suite runs in jsdom under Vitest or Jest,
+#     spread across React and Vue component libraries and apps, state/data libraries, Testing Library and plain DOM.
+#  2. A project is dropped only, and with the reason recorded, when it does not use jsdom; cannot be installed in
+#     about 15 minutes of fixing; does not pass under real jsdom here (>5% failures, or needs a browser, network or
+#     database); or one run exceeds about 5 minutes with no natural whole-package subset. Never for RunDOM being slow
+#     or failing: those are findings.
+#  3. Run the whole jsdom suite, or a natural whole unit (package, Vitest project, directory) chosen before timing.
+#  4. Pin every project to a commit (default-branch head or latest release tag when added).
 set -uo pipefail
-MODE=${1:?usage: replay.sh setup|run <project> [round] [provider...]}
+MODE=${1:?usage: replay.sh setup|run|clean <project> [round] [provider...]}
 PROJECT=${2:?missing project}
 ROUND=${3:-1}
 shift $(($# < 3 ? $# : 3))
 root=$(cd "$(dirname "$0")/.." && pwd)
-Q=${QUAL_DIR:-$root/.cache/qualification-replay}
+Q=${QUAL_DIR:-$HOME/.cache/rundom-qualification-replay}
+mkdir -p "$Q" && ! git -C "$Q" rev-parse 2>/dev/null || { echo "QUAL_DIR $Q is inside a git repository" >&2; exit 1; }
 dir="$Q/$PROJECT"
 out="$Q/results/$PROJECT"
 mkdir -p "$out"
 export CI=1 TZ=UTC
 
 case "$PROJECT" in
-  vue) kind=frameworks repo=vuejs/core rev=8b479a89445868d474f17e2d837765e7c9ece5e4 budget=360;;
-  svelte) kind=frameworks repo=sveltejs/svelte rev=ff7404cccd5f112b2e99d640d95b2e17974c1ae9 budget=360;;
-  mui) kind=frameworks repo=mui/material-ui rev=4c499c5a4c00dcece4ae60e5d33ec810def4f2ba budget=360;;
-  supabase) kind=extended repo=supabase/supabase rev=7ef7d9f648ae8947adcbeb1ad674b044b68f50dd budget=150;;
-  freecodecamp) kind=extended repo=freeCodeCamp/freeCodeCamp rev=7fce48a0f6b78fcd93d907fc86475e6286bde34e budget=150;;
-  react) kind=extended repo=facebook/react rev=df6aa4ec76cff5b3adde531c6fe8c36099e0469b budget=150;;
-  drone) kind=extended repo=drone/drone rev=85bc2b9cd180a9e2cd2c6a6860c94b22f5eeaca2 budget=150;;
+  vue) scope='whole package: runtime-dom' kind=frameworks repo=vuejs/core rev=8b479a89445868d474f17e2d837765e7c9ece5e4 budget=360;;
+  svelte) scope='pinned subset' kind=frameworks repo=sveltejs/svelte rev=ff7404cccd5f112b2e99d640d95b2e17974c1ae9 budget=360;;
+  mui) scope='pinned subset' kind=frameworks repo=mui/material-ui rev=4c499c5a4c00dcece4ae60e5d33ec810def4f2ba budget=360;;
+  supabase) scope='whole package: ui' kind=extended repo=supabase/supabase rev=7ef7d9f648ae8947adcbeb1ad674b044b68f50dd budget=150;;
+  freecodecamp) scope='pinned subset' kind=extended repo=freeCodeCamp/freeCodeCamp rev=7fce48a0f6b78fcd93d907fc86475e6286bde34e budget=150;;
+  react) scope='pinned subset' kind=extended repo=facebook/react rev=df6aa4ec76cff5b3adde531c6fe8c36099e0469b budget=150;;
+  drone) scope='pinned subset' kind=extended repo=drone/drone rev=85bc2b9cd180a9e2cd2c6a6860c94b22f5eeaca2 budget=150;;
+  # Wider real-project set (candidate and reference only); pins are default-branch heads on 2026-12-17.
+  testing-library-react) scope='whole suite' kind=wide repo=testing-library/react-testing-library rev=20ce75f2907ca0e5c5a8ae595c0e9a4e368c7800 budget=300;;
+  testing-library-dom) scope='whole package: Jest project dom' kind=wide repo=testing-library/dom-testing-library rev=6049cc0bc7cf2201625c476c95fa6299d0e2fa8b budget=300;;
+  user-event) scope='whole suite' kind=wide repo=testing-library/user-event rev=166517a3d457b9e5a2a348aaf258e7f290fd4c8b budget=300;;
+  jest-dom) scope='whole package: Jest project jsdom' kind=wide repo=testing-library/jest-dom rev=657f78feb109c014964bf33c9cac88b788a7021a budget=300;;
   *) echo "unknown project: $PROJECT" >&2; exit 2;;
 esac
+
+if [ "$MODE" = clean ]; then
+  # Only paths directly under $Q; results/ survives because it is never a project name.
+  for path in "$dir" "$Q/environments-$PROJECT"; do
+    case "$(dirname "$path")" in "$Q") rm -rf "$path";; *) echo "refusing to delete $path outside $Q" >&2; exit 1;; esac
+  done
+  exit 0
+fi
 
 # The project's pinned pnpm, through npx so no global install is required.
 pm() { npx -y "pnpm@$(node -p "(require('$dir/package.json').packageManager||'pnpm@12.18.0').split('@').pop().split('+')[0]")" "$@"; }
@@ -52,6 +77,8 @@ if [ "$MODE" = setup ]; then
       (cd client && pm create:env) || exit 1;;
     react) npx -y yarn@1.22.22 install --frozen-lockfile --ignore-engines || exit 1;;
     drone) (cd web && npm install --legacy-peer-deps --no-audit --no-fund) || exit 1;;
+    # No lockfile upstream: dependencies resolve to the newest in-range versions at setup time.
+    testing-library-react|testing-library-dom|user-event|jest-dom) npm install --legacy-peer-deps --no-audit --no-fund || exit 1;;
   esac
   touch .installed
   exit 0
@@ -91,6 +118,9 @@ case "$PROJECT" in
     cmd=(node node_modules/vitest/vitest.mjs run --project react "${cases[@]}");;
   react) cmd=(node scripts/jest/jest-cli.js CSSPropertyOperations DOMPropertyOperations --runInBand --json);;
   drone) cd web || exit 1; cmd=(node node_modules/jest/bin/jest.js CreateRepositoryButton --runInBand --coverage=false --json);;
+  testing-library-react|user-event) cmd=(node node_modules/jest/bin/jest.js --runInBand --coverage=false --json --no-cache);;
+  testing-library-dom) cmd=(node node_modules/jest/bin/jest.js --selectProjects dom --runInBand --coverage=false --json --no-cache);;
+  jest-dom) cmd=(node node_modules/jest/bin/jest.js --selectProjects jsdom --runInBand --coverage=false --json --no-cache);;
 esac
 case "$PROJECT" in
   react|drone)
@@ -99,6 +129,7 @@ case "$PROJECT" in
     [ -e "$envs/node_modules/@happy-dom/jest-environment" ] || npm install --prefix "$envs" --no-audit --no-fund --legacy-peer-deps "@happy-dom/jest-environment@21.0.4" "jest-environment-node@$jest_version" >"$out/environments.log" 2>&1 || exit 1
     jest_env="$envs/node_modules/@happy-dom/jest-environment/lib/index.js"
     export NODE_PATH="$PWD/node_modules:$envs/node_modules";;
+  testing-library-react|testing-library-dom|user-event|jest-dom) ;;
   *) cmd+=(--maxWorkers=1 --no-file-parallelism --no-cache --reporter=json);;
 esac
 
@@ -125,6 +156,7 @@ elif project in ("vue", "mui", "supabase", "freecodecamp"):
 PYENV
 }
 
+echo "$scope" > "$out/scope.txt"
 providers=("$@")
 if [ ${#providers[@]} -eq 0 ]; then
   case "$ROUND" in
@@ -140,11 +172,14 @@ for provider in "${providers[@]}"; do
   options=()
   case "$provider" in
     candidate) export JSDOM_ENTRY="$root/packages/jsdom/dist/jsdom.cjs";;
-    reference) JSDOM_ENTRY=$(realpath "${QUAL_REFERENCE:-$root/packages/jsdom/node_modules/jsdom}/lib/api.js"); export JSDOM_ENTRY;;
+    reference)
+      JSDOM_ENTRY=$(realpath "${QUAL_REFERENCE:-$root/packages/jsdom/node_modules/jsdom}/lib/api.js"); export JSDOM_ENTRY
+      node -p "require('$(dirname "$(dirname "$JSDOM_ENTRY")")/package.json').version" > "$out/jsdom-version.txt";;
     happy) export QUAL_ENV=happy-dom;;
     turbo) QUAL_ENV=$(realpath "$turbo/vitest.mjs"); export QUAL_ENV;;
     *) echo "unknown provider: $provider" >&2; exit 2;;
   esac
+  [ "$kind" != wide ] || [ "$QUAL_ENV" = jsdom ] || { echo "$PROJECT: only candidate and reference are wired" >&2; exit 2; }
   configure_environment || exit 1
   if [ -n "$jest_env" ]; then
     options+=(--no-cache)
