@@ -1,4 +1,4 @@
-// Runs the same edits on RunDOM and the installed jsdom with computed style read before and after each, so a completed computed-style frame kept across a text or attribute edit never answers stale.
+// Runs the same edits on RunDOM and the installed jsdom with computed style read before and after each, so a completed computed-style frame kept across a text, attribute or rule declaration edit never answers stale.
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -67,6 +67,22 @@ describe("scoped style invalidation scaling", () => {
       let total = 0;
       for (let index = 0; index < size; index++) {
         first.setAttribute("data-x", String(index));
+        total += window.getComputedStyle(target).display.length;
+      }
+      return total;
+    },
+    closeStyled,
+  );
+
+  expectLinear(
+    "edits the first rule's declaration, then reads an element it does not apply to, n times",
+    styledOf,
+    ({ window, target, size }) => {
+      const rule = window.document.styleSheets[0]?.cssRules[0];
+      if (!(rule instanceof window.CSSStyleRule)) throw new Error("Expected a style rule");
+      let total = 0;
+      for (let index = 0; index < size; index++) {
+        rule.style.setProperty("margin-left", `${index}px`);
         total += window.getComputedStyle(target).display.length;
       }
       return total;

@@ -431,6 +431,8 @@ export function createDeclarationViews(input: {
   emptyComputed: () => DeclarationImplementation;
   styleProperties: () => readonly StyleProperty[];
   write: (style: DeclarationImplementation, name: string, property: string, value: unknown) => void;
+  /** Called after each script write through a view, with the view's declaration. */
+  edited: (style: DeclarationImplementation) => void;
   objectPrototype: object;
   functionPrototype: object;
   arrayValues: typeof Array.prototype.values;
@@ -475,17 +477,22 @@ export function createDeclarationViews(input: {
         value === null ? "" : cssString(value),
         priority === null ? "" : cssString(priority),
       );
+      edited(style);
     }
     removeProperty(property: string): string {
       const style = receiver(this);
       if (arguments.length === 0) throw new TypeError("1 argument required, but only 0 present.");
-      return style.removeProperty(propertyName(property));
+      const removed = style.removeProperty(propertyName(property));
+      edited(style);
+      return removed;
     }
     get cssText(): string {
       return receiver(this).cssText;
     }
     set cssText(value: string) {
-      receiver(this).cssText = cssString(value);
+      const style = receiver(this);
+      style.cssText = cssString(value);
+      edited(style);
     }
     get length(): number {
       const style = receiver(this);
@@ -541,7 +548,9 @@ export function createDeclarationViews(input: {
             return receiver(this).getPropertyValue(property);
           },
           set(this: CSSPositionTryDescriptors, value: unknown) {
-            receiver(this).setProperty(property, value == null ? "" : cssString(value));
+            const style = receiver(this);
+            style.setProperty(property, value == null ? "" : cssString(value));
+            edited(style);
           },
         });
       }
@@ -586,6 +595,7 @@ export function createDeclarationViews(input: {
   }
   const nativePropertyReader = CSSStyleDeclaration.prototype.getPropertyValue;
   const write = input.write;
+  const edited = input.edited;
   let published = false;
   let openedProperties: string[] | undefined;
   function installProperty({ name, property }: StyleProperty): void {
@@ -604,6 +614,7 @@ export function createDeclarationViews(input: {
         const deferred = deferredDeclarations.get(style);
         if (!deferred?.write?.(property, value))
           write(deferred?.materialize() ?? style, name, property, value);
+        edited(style);
       },
     });
   }

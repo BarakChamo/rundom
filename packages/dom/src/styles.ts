@@ -3186,7 +3186,8 @@ function createRuleInterfaces(
     nesting?: NestingMode,
   ) => RuleSelection | undefined,
   namespacesForSheet: (sheet: Sheet | null) => Map<string, string> | undefined,
-  exposeDeclaration: (style: Declaration) => PublicDeclaration,
+  /** `cascades` marks a style rule's declaration, whose edits change only the elements it applies to. */
+  exposeDeclaration: (style: Declaration, cascades?: true) => PublicDeclaration,
   descriptor: ReturnType<typeof createDescriptorRuleParser>["descriptor"],
   parseFontFace: (text: string) => BoundRule<FontFaceData> | undefined,
   parseFunction: (
@@ -3195,6 +3196,8 @@ function createRuleInterfaces(
   parseProperty: ReturnType<typeof createDescriptorRuleParser>["property"],
   parsePosition: (text: string) => PositionTry | undefined,
   positionDescriptors: ReturnType<typeof createDeclarationViews>["positionDescriptors"],
+  /** Reports each CSSOM edit: of the given rule declaration, or anything else without one. */
+  edited: (declaration?: Declaration) => void,
 ) {
   const key = Symbol();
   const listMembers = new WeakMap<CSSRuleList, readonly Rule[]>();
@@ -3350,6 +3353,7 @@ function createRuleInterfaces(
     }
     set fontFamily(value: string) {
       this.#features.fontFamily = cssInput(value);
+      edited();
     }
     get cssText(): string {
       return this.#features.cssText;
@@ -3424,6 +3428,7 @@ function createRuleInterfaces(
       const offsets = normalizedKeyframes(`${value}`);
       if (offsets === undefined) throw new Exception("Invalid keyframe selector.", "SyntaxError");
       this.#keyText = offsets;
+      edited();
     }
     get cssText(): string {
       return `${this.#keyText} { ${this.style.cssText} }`;
@@ -3470,6 +3475,7 @@ function createRuleInterfaces(
     }
     set name(value: string) {
       animationState(this).name = `${value}`;
+      edited();
     }
     get length(): number {
       return animationState(this).rules.length;
@@ -3500,6 +3506,7 @@ function createRuleInterfaces(
       const state = animationState(this);
       attach(entry, ruleRecord(this).parentStyleSheet ?? null, this);
       state.rules.push(entry);
+      edited();
     }
     deleteRule(select: string): void {
       if (!arguments.length) throw new TypeError("A keyframe selector is required");
@@ -3509,6 +3516,7 @@ function createRuleInterfaces(
       if (index < 0) return;
       const [removed] = state.rules.splice(index, 1);
       if (removed) detach(removed);
+      edited();
     }
     findRule(select: string): (KeyframeRule & RuleParents) | null {
       if (!arguments.length) throw new TypeError("A keyframe selector is required");
@@ -3542,6 +3550,7 @@ function createRuleInterfaces(
           },
           set(this: CSSCounterStyleRule, value: string) {
             this.#rule[name] = value;
+            edited();
           },
         });
       }
@@ -3556,6 +3565,7 @@ function createRuleInterfaces(
     }
     set name(value: string) {
       this.#rule.name = value;
+      edited();
     }
     get cssText() {
       return this.#rule.cssText;
@@ -3737,6 +3747,7 @@ function createRuleInterfaces(
         throw new Exception("The rule could not be parsed", "SyntaxError");
       attach(entry, sheet, this);
       group.rules.splice(position, 0, entry);
+      edited();
       return position;
     }
     deleteRule(index: number): void {
@@ -3747,6 +3758,7 @@ function createRuleInterfaces(
       if (!entry) throw new Exception("Rule index out of bounds", "IndexSizeError");
       detach(entry);
       group.rules.splice(position, 1);
+      edited();
     }
   }
 
@@ -3775,10 +3787,12 @@ function createRuleInterfaces(
       record.declaration = style;
     }
     get style(): PublicDeclaration {
-      return exposeDeclaration(ruleDeclaration(this));
+      return exposeDeclaration(ruleDeclaration(this), true);
     }
     set style(value: string) {
-      ruleDeclaration(this).cssText = `${value}`;
+      const style = ruleDeclaration(this);
+      style.cssText = `${value}`;
+      edited(style);
     }
     get selectorText(): string {
       return selectionFor(this).current.text;
@@ -3794,6 +3808,7 @@ function createRuleInterfaces(
         parent ? owner.nesting(parent) : undefined,
       );
       if (selection) slot.current = selection;
+      edited();
     }
     get cssText(): string {
       const children = groupFor(this)
@@ -3817,10 +3832,12 @@ function createRuleInterfaces(
       ruleRecord(this).declaration = style;
     }
     get style(): PublicDeclaration {
-      return exposeDeclaration(ruleDeclaration(this));
+      return exposeDeclaration(ruleDeclaration(this), true);
     }
     set style(value: string) {
-      ruleDeclaration(this).cssText = `${value}`;
+      const style = ruleDeclaration(this);
+      style.cssText = `${value}`;
+      edited(style);
     }
     get cssText(): string {
       return ruleDeclaration(this).cssText;
@@ -3855,6 +3872,7 @@ function createRuleInterfaces(
     }
     set style(value: string) {
       this.#data.style.cssText = value;
+      edited();
     }
     get [Symbol.toStringTag]() {
       return "CSSMarginRule";
@@ -3878,12 +3896,14 @@ function createRuleInterfaces(
     }
     set style(value: string) {
       this.#data.style.cssText = value;
+      edited();
     }
     get selectorText() {
       return this.#data.selectorText;
     }
     set selectorText(value: string) {
       this.#data.selectorText = value;
+      edited();
     }
     get cssText() {
       return this.#data.cssText;
@@ -3896,6 +3916,7 @@ function createRuleInterfaces(
       };
       this.#rules.splice(position, 0, entry);
       attach(entry, ruleRecord(this).parentStyleSheet ?? null, this);
+      edited();
       return position;
     }
     override deleteRule(index: number) {
@@ -3903,6 +3924,7 @@ function createRuleInterfaces(
       this.#data.deleteRule(position);
       const [removed] = this.#rules.splice(position, 1);
       if (removed) detach(removed);
+      edited();
     }
     get [Symbol.toStringTag]() {
       return "CSSPageRule";
@@ -3932,10 +3954,13 @@ function createRuleInterfaces(
       return this.#data.cssRules;
     }
     override insertRule(...args: [string, number?]) {
-      return this.#data.insertRule(...args);
+      const position = this.#data.insertRule(...args);
+      edited();
+      return position;
     }
     override deleteRule(...args: [number]) {
-      return this.#data.deleteRule(...args);
+      this.#data.deleteRule(...args);
+      edited();
     }
     get [Symbol.toStringTag]() {
       return "CSSFunctionRule";
@@ -6895,13 +6920,17 @@ export function createStyles(input: {
           nesting,
         }),
       namespacesForSheet,
-      (style) => views().expose(style),
+      (style, cascades) => {
+        if (cascades) ruleDeclarations.add(style);
+        return views().expose(style);
+      },
       (binding, text) => descriptorRules().descriptor(binding, text),
       (text) => descriptorRules().fontFace(text),
       (text) => descriptorRules().functionRule<RuleList>(text),
       (text) => descriptorRules().property(text),
       (text) => descriptorRules().position(text),
       (style, parent) => views().positionDescriptors(style, parent),
+      cssomEdited,
     ));
   let declarationViews: DeclarationViews | undefined;
   function views(): DeclarationViews {
@@ -6914,6 +6943,7 @@ export function createStyles(input: {
       },
       styleProperties: declarationProperties,
       write: writePublicStyleProperty,
+      edited: cssomEdited,
       objectPrototype: input.objectPrototype,
       functionPrototype: input.functionPrototype,
       arrayValues: input.arrayValues,
@@ -7078,6 +7108,7 @@ export function createStyles(input: {
     set mediaText(value: string | null) {
       mediaListState(this);
       mediaLists.set(this, parseMediaQuery(value === null ? "" : `${value}`));
+      cssomEdited();
     }
     toString(): string {
       return mediaListState(this).media;
@@ -7276,6 +7307,7 @@ export function createStyles(input: {
       if (entry.kind === "namespace") state.mayHaveNamespace = true;
       ruleInterfaces().attach(entry, this);
       state.rules.splice(position, 0, entry);
+      cssomEdited();
       const sourceOwner = state.owner ?? state.sourceOwner;
       if (entry.kind === "import" && sourceOwner) {
         const base = state.href ?? input.baseURL();
@@ -7310,6 +7342,7 @@ export function createStyles(input: {
         );
       const [removed] = state.rules.splice(position, 1);
       if (removed) ruleInterfaces().detach(removed);
+      cssomEdited();
     }
     replaceSync(text: string): void {
       const state = sheetState(this);
@@ -7350,6 +7383,7 @@ export function createStyles(input: {
       ruleInterfaces().attach(rule, sheet);
       state.rules.push(rule);
     }
+    cssomEdited();
   }
 
   function createAttachedSheet(
@@ -7628,6 +7662,36 @@ export function createStyles(input: {
 
   let exposedStylesheets: WeakSet<Sheet> | undefined;
 
+  // Advanced by every CSSOM edit. Revisions after `declarationEdits.base` were each an edit of one
+  // of its style rule declarations, which changes only the elements whose frames take it.
+  let cssomRevision = 0;
+  let declarationEdits: { base: number; edited: Set<DeclarationImplementation> } | undefined;
+  const ruleDeclarations = new WeakSet<DeclarationImplementation>();
+  // `disabled` is a plain field, so exposed sheets' flags are compared on each read instead.
+  const seenDisabled = new WeakMap<Sheet, boolean>();
+
+  function cssomEdited(declaration?: DeclarationImplementation): void {
+    if (declaration && !ruleDeclarations.has(declaration)) {
+      // Inline declarations rewrite the style attribute, which advances the tree revision.
+      if (Reflect.get(declaration, "_onChange")) return;
+      declaration = undefined;
+    }
+    cssomRevision++;
+    if (!declaration) declarationEdits = undefined;
+    else if (declarationEdits && declarationEdits.edited.size < 16)
+      declarationEdits.edited.add(declaration);
+    else declarationEdits = { base: cssomRevision - 1, edited: new Set([declaration]) };
+  }
+
+  function pollDisabledSheets(): void {
+    if (!exposedStylesheets) return;
+    for (const { sheet } of collect(input.document))
+      if (seenDisabled.get(sheet) !== sheet.disabled) {
+        seenDisabled.set(sheet, sheet.disabled);
+        cssomEdited();
+      }
+  }
+
   function privateSheet(sheet: Sheet): boolean {
     if (didAdoptStylesheets) return false;
     if (!exposedStylesheets) return true;
@@ -7647,6 +7711,8 @@ export function createStyles(input: {
       (exposedStylesheets ??= new WeakSet()).add(sheet);
       // This sheet must now remain in the ordered fallback for arbitrary CSSOM edits.
       cascadeSheetIndexes = new WeakMap();
+      // Frames matched it privately, so their inputs name none of its declarations.
+      cssomEdited();
     }
     return sheet;
   }
@@ -8003,6 +8069,8 @@ export function createStyles(input: {
     layerIndex: number | undefined;
     entries: readonly CascadeEntry[];
     userAgent?: true;
+    // The script-reachable declaration the entries were read from.
+    declaration?: DeclarationImplementation;
   };
   // One shared input per user-agent rule and specificity, so frame reuse compares identities.
   const userAgentInputs = new Map<number, CascadeInput>();
@@ -8028,6 +8096,7 @@ export function createStyles(input: {
     tree: number;
     linked: number;
     authorSheets: boolean;
+    cssom: number;
   };
   type DeferredComputed = {
     publish: () => PublicDeclaration;
@@ -8061,8 +8130,10 @@ export function createStyles(input: {
     siblingColor: boolean | undefined;
     registered: boolean | undefined;
     custom: CustomProjection | undefined;
-    // The frame this one was copied from when its element adopted a sibling's frame.
+    // The frame this one was copied from when its element adopted a sibling's or its parent's frame.
     family: ComputedFrame | undefined;
+    // A parent frame shared under `transparentOver`: right for descendants, not published for its element.
+    transparent: true | undefined;
     // The derived values a deferred target resolves against, kept for inline restyles.
     resolution: ResolutionValues | undefined;
     units: number;
@@ -8119,7 +8190,12 @@ export function createStyles(input: {
         x.proximity !== y.proximity ||
         x.layerIndex !== y.layerIndex ||
         x.outerDepth !== y.outerDepth ||
-        x.entries.length !== y.entries.length
+        x.entries.length !== y.entries.length ||
+        // A frame names the rule declarations it takes, so CSSOM edits find it.
+        (x.declaration !== y.declaration &&
+          ((!!x.declaration && ruleDeclarations.has(x.declaration)) ||
+            (!!y.declaration && ruleDeclarations.has(y.declaration)) ||
+            !x.declaration !== !y.declaration))
       )
         return false;
       if (x.entries === y.entries) continue;
@@ -8356,6 +8432,70 @@ export function createStyles(input: {
     const owner = frameOrder.get(frame);
     if (frame.deferred && owner) frame.deferred.retained = owner;
     return computedFrameView(frame);
+  }
+
+  /**
+   * Whether an element with cascade `inputs` computes exactly the complete style of its parent
+   * `frame`: each of its declarations is a literal non-inherited longhand that the parent's
+   * winners repeat with the same value and base, and the parent has no other non-inherited winner.
+   * Inherited values then match by inheritance. The parent must not transform child display.
+   */
+  function transparentOver(frame: ComputedFrame, inputs: readonly CascadeInput[]): boolean {
+    const style = frame.style;
+    if (
+      !style ||
+      frame.formattingContainer ||
+      frame.registered ||
+      frame.siblingColor ||
+      (frame.substitution && !frame.staticSubstitution)
+    )
+      return false;
+    let own: Map<string, CascadeEntry & { source: CascadeInput }> | undefined;
+    for (const source of inputs)
+      for (const entry of source.entries) {
+        const { name, value } = entry;
+        // The shorthands `expand` leaves to their stored longhands.
+        if (
+          name === "flex" ||
+          borderShorthands.has(name) ||
+          boxShorthands.has(name) ||
+          ((name === "font" || name === "background") && !variableSyntax.test(value))
+        )
+          continue;
+        if (
+          name === "all" ||
+          name === "background-position" ||
+          name.startsWith("--") ||
+          inherited.has(name) ||
+          entry.shorthand !== undefined ||
+          logicalCounterparts.has(name) ||
+          logicalBorderColorShorthands.has(name) ||
+          deferredShorthandLonghands.has(name) ||
+          restyleContextual.test(value) ||
+          own?.has(name)
+        )
+          return false;
+        (own ??= new Map()).set(name, { ...entry, source });
+      }
+    let repeated = 0;
+    for (const [name, winner] of frame.winners) {
+      if (typeof winner === "string" || inherited.has(name) || name.startsWith("--")) continue;
+      const entry = own?.get(name);
+      if (
+        !entry ||
+        entry.value !== winner.value ||
+        (entry.base ?? entry.source.base) !== winner.base ||
+        entry.literal !== winner.literal ||
+        entry.em !== winner.em
+      )
+        return false;
+      repeated++;
+    }
+    // The parent's display must be its own winner's, untransformed by its parent or the root.
+    return (
+      repeated === (own?.size ?? 0) &&
+      (style._values.get("display") ?? "inline") === (own?.get("display")?.value ?? "inline")
+    );
   }
 
   /** The budget a frame charges for retaining its cascade inputs. */
@@ -8652,6 +8792,68 @@ export function createStyles(input: {
     return selectorsIgnoreStyleAttribute();
   }
 
+  /**
+   * Whether `node`'s matched cascade inputs are still those of its certified `frame`: every
+   * revision since was an inline write to another element that no selector can see, and the
+   * frame's focus, focus-ring and sheet dependencies hold. Its values may still need recomputing.
+   */
+  function inputsUnchanged(frame: ComputedFrame, node: Raw.Element): boolean {
+    const proof = frame.reuse;
+    if (
+      !proof ||
+      !frame.inputs ||
+      proof.linked !== linkedSheetRevision ||
+      (proof.authorSheets &&
+        proof.cssom !== cssomRevision &&
+        !declarationsSpare(frame, node, true)) ||
+      didAdoptStylesheets ||
+      (frame.focusRevision !== undefined && frame.focusRevision !== input.focusRevision()) ||
+      !!frame.userAgentFocus !== (input.statePseudos["focus-visible"]?.(node) === true) ||
+      // Media rules matched against the captured viewport.
+      !sameCompletedEnvironment(frame, node)
+    )
+      return false;
+    const current = input.styleRevision(input.document);
+    if (proof.tree === current) return true;
+    const steps = inlineSteps;
+    if (
+      !steps ||
+      current === undefined ||
+      proof.tree < steps.base ||
+      proof.tree >= current ||
+      current !== steps.base + steps.count
+    )
+      return false;
+    const written = inlineWriteRevisions.get(node);
+    return (written === undefined || written <= proof.tree) && selectorsIgnoreStyleAttribute();
+  }
+
+  /**
+   * Whether every CSSOM edit since `frame` was proven edited a declaration that neither it nor,
+   * through the chain of parent frames it inherited from, any ancestor takes. With `own`, only
+   * the frame's matched inputs count.
+   */
+  function declarationsSpare(frame: ComputedFrame, node: Raw.Element, own: boolean): boolean {
+    const edits = declarationEdits;
+    if (!edits || !frame.reuse || frame.reuse.cssom < edits.base) return false;
+    for (let at = node, current = frame; ;) {
+      if (!current.inputs) return false;
+      for (const source of current.inputs)
+        if (source.declaration && edits.edited.has(source.declaration)) return false;
+      if (own) return true;
+      const parent = at.parentNode;
+      if (current.parent === undefined) return !parent || !tree.isElementNode(parent);
+      if (!parent || !tree.isElementNode(parent)) return false;
+      const above = computedFrames.get(parent)?.ancestor;
+      // A parent frame proven since the edits is the one this frame was computed against.
+      if (!above?.reuse || above.id !== current.parent || above.reuse.cssom < edits.base)
+        return false;
+      if (above.reuse.cssom === cssomRevision) return true;
+      at = parent;
+      current = above;
+    }
+  }
+
   function completedFrame(
     frame: ComputedFrame | undefined,
     node: Raw.Element,
@@ -8664,28 +8866,34 @@ export function createStyles(input: {
       input.styleRevision(input.document) === currentRevision &&
       inlineStepsSpare(proof.tree, currentRevision, node);
     const tree = stepped ? currentRevision : proof.tree;
+    const cssom = !proof.authorSheets || proof.cssom === cssomRevision;
     const current =
       tree === currentRevision &&
       proof.linked === linkedSheetRevision &&
-      (!proof.authorSheets || !exposedStylesheets) &&
       !didAdoptStylesheets &&
       ((!frame.viewport && frame.baseURL === undefined) ||
         (sameCompletedEnvironment(frame, node) &&
           input.styleRevision(input.document) === tree &&
           linkedSheetRevision === proof.linked &&
-          (!proof.authorSheets || !exposedStylesheets) &&
           !didAdoptStylesheets)) &&
       (frame.focusRevision === undefined || frame.focusRevision === input.focusRevision()) &&
       // The UA focus ring is the one focus input every frame has; rules add the revision.
-      !!frame.userAgentFocus === (input.statePseudos["focus-visible"]?.(node) === true);
-    if (current && stepped && tree !== undefined) {
-      // Re-prove at the current revision so later reads skip the step walk.
+      !!frame.userAgentFocus === (input.statePseudos["focus-visible"]?.(node) === true) &&
+      (cssom || declarationsSpare(frame, node, false));
+    if (current && (stepped || !cssom) && tree !== undefined) {
+      // Re-prove at the current revisions so later reads skip the step walks.
       if (
         latestFrameRevision?.tree !== tree ||
         latestFrameRevision.linked !== proof.linked ||
-        latestFrameRevision.authorSheets !== proof.authorSheets
+        latestFrameRevision.authorSheets !== proof.authorSheets ||
+        latestFrameRevision.cssom !== cssomRevision
       )
-        latestFrameRevision = { tree, linked: proof.linked, authorSheets: proof.authorSheets };
+        latestFrameRevision = {
+          tree,
+          linked: proof.linked,
+          authorSheets: proof.authorSheets,
+          cssom: cssomRevision,
+        };
       frame.reuse = latestFrameRevision;
     }
     return current;
@@ -8699,6 +8907,7 @@ export function createStyles(input: {
   function publishAncestorAsTarget(frame: ComputedFrame): PublicDeclaration | undefined {
     // Element-relative SVG paints need the target cascade. Ordinary declarations
     // differ from their ancestor frame only by the finalized foreground.
+    if (frame.transparent) return;
     const style = frame.style;
     const independent = style && partialAncestors?.get(style)?.target;
     if (independent) {
@@ -8774,6 +8983,7 @@ export function createStyles(input: {
 
     const revision = input.styleRevision(root);
     const linked = linkedSheetRevision;
+    pollDisabledSheets();
     const frames = computedFrames.get(node);
     if (completedFrame(frames?.target, node, revision)) return computedFrameView(frames.target);
     if (completedFrame(frames?.ancestor, node, revision)) {
@@ -8791,14 +9001,15 @@ export function createStyles(input: {
       if (snapshot) return snapshot;
     }
     let proof: FrameRevision | undefined;
-    if (stableCollection && (!available.length || !exposedStylesheets) && !didAdoptStylesheets) {
+    if (stableCollection && !didAdoptStylesheets) {
       const authorSheets = available.length !== 0;
       if (
         latestFrameRevision?.tree !== revision ||
         latestFrameRevision.linked !== linked ||
-        latestFrameRevision.authorSheets !== authorSheets
+        latestFrameRevision.authorSheets !== authorSheets ||
+        latestFrameRevision.cssom !== cssomRevision
       )
-        latestFrameRevision = { tree: revision, linked, authorSheets };
+        latestFrameRevision = { tree: revision, linked, authorSheets, cssom: cssomRevision };
       proof = latestFrameRevision;
     }
     return computeStyle(node, root, available, proof, displays);
@@ -9568,7 +9779,7 @@ export function createStyles(input: {
         reusableEligible &&
         proof &&
         !didAdoptStylesheets &&
-        (!proof.authorSheets || !exposedStylesheets) &&
+        (!proof.authorSheets || proof.cssom === cssomRevision) &&
         (!viewport ||
           (typeof viewport.width === "number" &&
             typeof viewport.height === "number" &&
@@ -9800,19 +10011,34 @@ export function createStyles(input: {
       const documentChild = element.parentNode?.nodeName === "#document";
       let previous = activePseudo ? undefined : computedFrames.get(element)?.[role];
       let siblingAdopted = false;
-      const inputs: CascadeInput[] = [];
+      // Inline writes elsewhere along the path leave this element's matched inputs as they were.
+      const matched =
+        proof && previous && inputsUnchanged(previous, element) ? previous : undefined;
+      const inputs: CascadeInput[] = matched?.inputs ? [...matched.inputs] : [];
       let themeEntries: readonly CascadeEntry[] | undefined;
-      const userAgent = activePseudo
-        ? matchUserAgentRules(element, input, activePseudo)
-        : sharedUserAgentMatches(element, root);
+      const userAgent = matched
+        ? undefined
+        : activePseudo
+          ? matchUserAgentRules(element, input, activePseudo)
+          : sharedUserAgentMatches(element, root);
       // A pseudo-element of a flex or grid container is blockified.
       const pseudoDisplay =
         activePseudo && /^(?:inline-)?(?:flex|grid)$/.test(prior?.getPropertyValue("display") ?? "")
           ? "block"
           : undefined;
-      const userAgentFocus = !activePseudo && userAgent.focus;
-      for (const { rule, specificity } of userAgent.rules)
+      const userAgentFocus = matched
+        ? !!matched.userAgentFocus
+        : !activePseudo && !!userAgent?.focus;
+      for (const { rule, specificity } of userAgent?.rules ?? [])
         inputs.push(userAgentInput(rule, specificity));
+      if (matched) {
+        // What matching would have recorded besides the inputs; its proof rules out the rest.
+        for (const source of inputs)
+          if (source.entries.length >= minimumPackedTokens && themeBlocks.has(source.entries))
+            themeEntries = source.entries;
+        if (matched.focusRevision !== undefined) focusRevision = matched.focusRevision;
+        if (matched.viewport) viewport ??= input.viewport();
+      }
       function sameEnvironment(cached: ComputedFrame): boolean {
         if (
           (cached.substitution && !cached.staticSubstitution) ||
@@ -9852,7 +10078,7 @@ export function createStyles(input: {
       // Automatic direction and shadow styling retain the complete path. Inline declarations
       // can certify: every change to them rewrites the style attribute, which advances the
       // style revision, and their URL bases are fixed when declared.
-      if (reusableEligible && (userAgent.direction || input.shadowRoot(element)))
+      if (reusableEligible && (userAgent?.direction || input.shadowRoot(element)))
         reusableEligible = false;
       let borderColorBlock = 0;
       let collectLosers = false,
@@ -9937,6 +10163,7 @@ export function createStyles(input: {
         if (
           !entries &&
           old &&
+          old.declaration === style &&
           old.weight === weight &&
           old.outerDepth === depth &&
           old.hostContext === hostContext &&
@@ -9953,6 +10180,7 @@ export function createStyles(input: {
             proximity,
             layerIndex,
             entries: entries ?? old?.entries ?? [],
+            declaration: style,
             ...(depth !== undefined && { outerDepth: depth }),
           });
         }
@@ -10205,8 +10433,9 @@ export function createStyles(input: {
             );
         }
       }
-      applyScope(scope, false);
+      if (!matched) applyScope(scope, false);
       const exposed =
+        !matched &&
         scope &&
         input.shadowHost(scope) &&
         element.attrs.find((attr) => !attr.namespace && attr.name === "part")?.value;
@@ -10234,10 +10463,10 @@ export function createStyles(input: {
         }
         outerPart = undefined;
       }
-      const shadow = input.shadowRoot(element);
+      const shadow = !matched && input.shadowRoot(element);
       if (shadow) applyScope(shadow, true);
       const parent = element.parentNode;
-      const slotRoot = parent && tree.isElementNode(parent) && input.shadowRoot(parent);
+      const slotRoot = !matched && parent && tree.isElementNode(parent) && input.shadowRoot(parent);
       if (slotRoot) {
         activeSlot = input.assignedSlot(element);
         while (activeSlot) {
@@ -10246,7 +10475,7 @@ export function createStyles(input: {
           activeSlot = input.assignedSlot(activeSlot);
         }
       }
-      if (!activePseudo) {
+      if (!activePseudo && !matched) {
         const text = element.attrs.find((attr) => !attr.namespace && attr.name === "style")?.value;
         // attr() reads attribute writes that `observes` lets pass without a revision.
         if (text && /attr\(|\\/i.test(text)) reusableEligible = false;
@@ -10303,6 +10532,36 @@ export function createStyles(input: {
         fontSize = previous.fontSize;
         rootFontSize = previous.rootFontSize;
         color = previous.color;
+        continue;
+      }
+      // An ancestor whose own cascade repeats its parent's non-inherited values exactly computes
+      // the same complete style, so it shares the parent frame instead of copying values.
+      if (
+        role === "ancestor" &&
+        !activePseudo &&
+        !documentChild &&
+        !userAgentFocus &&
+        !sheetRegistrations &&
+        !scriptRegistrations &&
+        parentFrame &&
+        transparentOver(parentFrame, inputs)
+      ) {
+        const copy: ComputedFrame = {
+          ...parentFrame,
+          reuse: undefined,
+          inputs,
+          userAgentFocus: undefined,
+          parent: parentFrame.id,
+          documentChild: false,
+          focusRevision: undefined,
+          family: parentFrame.family ?? parentFrame,
+          transparent: true,
+        };
+        certify(copy);
+        rememberComputedFrame(element, role, copy);
+        result = copy.style;
+        if (displays) displays.set(element, result?._values.get("display") === "none");
+        frame = copy;
         continue;
       }
       {
@@ -10684,6 +10943,8 @@ export function createStyles(input: {
         ) {
           if (!siblingAdopted) {
             prioritizeAncestor(previous);
+            // Equal winners from other inputs: the frame must name the declarations it now takes.
+            if (previous.inputs) previous.inputs = inputs;
             certify(previous);
           }
           if (role === "target") return computedFrameView(previous);
@@ -11021,6 +11282,7 @@ export function createStyles(input: {
           focusRevision: undefined,
           custom: custom || undefined,
           family: undefined,
+          transparent: undefined,
           resolution: resolved.deferred ? attributes : undefined,
           declarationCharacters,
           units: units + (retainInputs ? inputUnits : 0),
@@ -11188,6 +11450,7 @@ export function createStyles(input: {
         () => {
           if (!eligible()) return;
           const revision = input.styleRevision(input.document);
+          pollDisabledSheets();
           if (snapshot && completedFrame(frame, node, revision)) return snapshot;
           // A completed document frame proves the element is still where read() found it: moving
           // it, or installing a shadow root above it, advances the revision. So a fresh view of an
