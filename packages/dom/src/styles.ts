@@ -4950,9 +4950,12 @@ function parseRuleSelection({
   namespaces,
   nesting,
   parentSelection,
+  quirks = false,
 }: {
   text: string;
   isXML: boolean;
+  /** Match ids and classes ASCII case-insensitively, as in a quirks-mode document. */
+  quirks?: boolean;
   statePseudos: Parameters<typeof compileSelector>[0]["statePseudos"];
   requireMatchable: boolean;
   nesting?: NestingMode | undefined;
@@ -5017,11 +5020,11 @@ function parseRuleSelection({
       }
     }
   }
-  const cacheKey = `${isXML}:${selectorText}`;
+  const cacheKey = `${isXML}:${quirks}:${selectorText}`;
   const cached = selections?.get(cacheKey);
   if (cached) return !requireMatchable || cached.allMatchable ? cached.selection : undefined;
   // A single unescaped class or ID is already in CSSOM serialization form.
-  const simple = !namespaces?.size && compileSimpleSubject(selectorText);
+  const simple = !namespaces?.size && !quirks && compileSimpleSubject(selectorText);
   if (simple) {
     const selection = {
       text: selectorText,
@@ -5116,6 +5119,7 @@ function parseRuleSelection({
     statePseudos: selections === statelessSelections ? {} : statePseudos,
     strictSyntax: featureQuery,
     namespaces,
+    quirks,
     ...(structure && { structure }),
   };
   const selectors: SelectorEntry[] = [];
@@ -5366,7 +5370,7 @@ function parseRuleSelection({
         });
       }
       const treeMatcher =
-        !namespaces?.size && !featureQuery && !/[\\&]/.test(source)
+        !namespaces?.size && !featureQuery && !quirks && !/[\\&]/.test(source)
           ? compileTreeSelector(parts, isXML, compileOptions.statePseudos)
           : undefined;
       treeOnly &&= treeMatcher !== undefined && !source.includes(":");
@@ -5394,9 +5398,10 @@ function parseRuleSelection({
           subjectType = undefined;
         } else if (part.type === "TypeSelector" && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(part.name)) {
           subjectType = part.name.toLowerCase();
-        } else if (part.type === "IdSelector")
+          // Quirks-mode keys would need case folding on both sides; such entries are not indexed.
+        } else if (part.type === "IdSelector" && !quirks)
           subjectKey = `#${ident.decode(part.name.toWellFormed())}`;
-        else if (part.type === "ClassSelector" && subjectKey === undefined)
+        else if (part.type === "ClassSelector" && subjectKey === undefined && !quirks)
           subjectKey = `.${ident.decode(part.name.toWellFormed())}`;
       }
       selectors.push({
@@ -6840,6 +6845,8 @@ export function createStyles(input: {
   styleRevision: (root: Raw.ParentNode) => number | undefined;
   focusRevision: () => number;
   isXML: boolean;
+  /** Whether `node`'s document is in quirks mode (jsdom's `compatMode` "BackCompat"). */
+  quirks: (node: Raw.Node) => boolean;
   statePseudos: Parameters<typeof compileSelector>[0]["statePseudos"];
   directionality: (node: Raw.Element) => "ltr" | "rtl";
   DOMException: typeof globalThis.DOMException;
@@ -8139,23 +8146,51 @@ export function createStyles(input: {
     units: number;
     characters: number;
     declarationCharacters: number;
+    // Its registration in the Window's eviction order while it is an element's remembered frame.
+    owner: FrameOwner | undefined;
   } & FrameValues;
   type FrameRole = "target" | "ancestor";
   const computedFrames = new WeakMap<
     Raw.Element,
-    { target?: ComputedFrame; ancestor?: ComputedFrame }
+    { target: ComputedFrame | undefined; ancestor: ComputedFrame | undefined }
   >();
-  type FrameOwner = { node: WeakRef<Raw.Element>; role: FrameRole };
-  const frameOrder = new Map<ComputedFrame, FrameOwner>();
+  // Registrations form a doubly linked list, oldest first; hits move ancestors to the end.
+  type FrameOwner = {
+    node: WeakRef<Raw.Element>;
+    role: FrameRole;
+    frame: ComputedFrame;
+    older: FrameOwner | undefined;
+    newer: FrameOwner | undefined;
+  };
+  let oldestFrame: FrameOwner | undefined;
+  let newestFrame: FrameOwner | undefined;
+  let frameCount = 0;
+  function unlinkFrame(owner: FrameOwner): void {
+    if (owner.older) owner.older.newer = owner.newer;
+    else oldestFrame = owner.newer;
+    if (owner.newer) owner.newer.older = owner.older;
+    else newestFrame = owner.older;
+  }
+  function appendFrame(owner: FrameOwner): void {
+    owner.older = newestFrame;
+    owner.newer = undefined;
+    if (newestFrame) newestFrame.newer = owner;
+    else oldestFrame = owner;
+    newestFrame = owner;
+  }
   let frameIds = 0;
   let frameBlocks: Map<CustomBlock, number> | undefined;
   let frameUnits = 0;
   let frameCharacters = 0;
 
   function forgetComputedFrame(frame: ComputedFrame): void {
-    const owner = frameOrder.get(frame);
+    const owner = frame.owner;
     if (!owner) return;
-    frameOrder.delete(frame);
+    frame.owner = undefined;
+    unlinkFrame(owner);
+    // A published deferred view may keep the record; it must not keep its neighbours.
+    owner.older = owner.newer = undefined;
+    frameCount--;
     frameUnits -= frame.units;
     frameCharacters -= frame.characters;
     const block = frame.custom?.block;
@@ -8170,14 +8205,36 @@ export function createStyles(input: {
     const node = owner.node.deref();
     const slots = node && computedFrames.get(node);
     if (node && slots?.[owner.role] === frame) {
-      delete slots[owner.role];
+      // Assigning keeps the slots object's shape; `delete` turned it into a dictionary.
+      slots[owner.role] = undefined;
       if (!slots.target && !slots.ancestor) computedFrames.delete(node);
     }
   }
 
-  // Recent frames per parent frame and element shape (namespace, tag, role), newest first.
-  // Sibling lists alternate between a few shapes, such as odd and even rows.
-  const siblingFrames = new WeakMap<ComputedFrame, Map<string, ComputedFrame[]>>();
+  // Recent frames per parent frame, element shape (namespace, tag, role) and partition, newest
+  // first. Sibling lists alternate between a few shapes, such as odd and even rows; the partition
+  // is the immutable entries of the last input, so siblings that differ by one rule each keep
+  // their own four candidates. At most `siblingPartitionLimit` partitions live per Window.
+  type SiblingPartitions = Map<readonly CascadeEntry[] | undefined, ComputedFrame[]>;
+  const siblingFrames = {
+    target: new WeakMap<ComputedFrame, Map<string, SiblingPartitions>>(),
+    ancestor: new WeakMap<ComputedFrame, Map<string, SiblingPartitions>>(),
+  };
+  const siblingPartitionLimit = 1024;
+  const siblingPartitionOrder: [SiblingPartitions, readonly CascadeEntry[]][] = [];
+  let siblingPartitionNext = 0;
+  function siblingPartition(inputs: readonly CascadeInput[]): readonly CascadeEntry[] | undefined {
+    const last = inputs[inputs.length - 1];
+    return last && !last.declaration ? last.entries : undefined;
+  }
+  function siblingCandidates(
+    parent: ComputedFrame,
+    role: FrameRole,
+    shape: string,
+    inputs: readonly CascadeInput[],
+  ): readonly ComputedFrame[] {
+    return siblingFrames[role].get(parent)?.get(shape)?.get(siblingPartition(inputs)) ?? [];
+  }
   function sameCascadeInputs(a: readonly CascadeInput[], b: readonly CascadeInput[]): boolean {
     if (a.length !== b.length) return false;
     for (let index = 0; index < a.length; index++) {
@@ -8216,22 +8273,39 @@ export function createStyles(input: {
     }
     return true;
   }
-  function rememberSiblingFrame(parent: ComputedFrame, shape: string, frame: ComputedFrame): void {
-    let shapes = siblingFrames.get(parent);
-    if (!shapes) siblingFrames.set(parent, (shapes = new Map()));
-    const frames = shapes.get(shape);
-    if (!frames) shapes.set(shape, [frame]);
-    else {
+  function rememberSiblingFrame(
+    parent: ComputedFrame,
+    role: FrameRole,
+    shape: string,
+    frame: ComputedFrame,
+    inputs: readonly CascadeInput[],
+  ): void {
+    let shapes = siblingFrames[role].get(parent);
+    if (!shapes) siblingFrames[role].set(parent, (shapes = new Map()));
+    let partitions = shapes.get(shape);
+    if (!partitions) shapes.set(shape, (partitions = new Map()));
+    const key = siblingPartition(inputs);
+    const frames = partitions.get(key);
+    if (!frames) {
+      partitions.set(key, [frame]);
+      if (key) {
+        // Oldest partitions go first, wherever they live.
+        const oldest = siblingPartitionOrder[siblingPartitionNext];
+        if (oldest) oldest[0].delete(oldest[1]);
+        siblingPartitionOrder[siblingPartitionNext] = [partitions, key];
+        siblingPartitionNext = (siblingPartitionNext + 1) % siblingPartitionLimit;
+      }
+    } else {
       frames.unshift(frame);
       if (frames.length > 4) frames.pop();
     }
   }
 
   function prioritizeAncestor(frame: ComputedFrame): void {
-    const owner = frameOrder.get(frame);
-    if (owner?.role !== "ancestor") return;
-    frameOrder.delete(frame);
-    frameOrder.set(frame, owner);
+    const owner = frame.owner;
+    if (owner?.role !== "ancestor" || owner === newestFrame) return;
+    unlinkFrame(owner);
+    appendFrame(owner);
   }
 
   function rememberComputedFrame(node: Raw.Element, role: FrameRole, frame: ComputedFrame): void {
@@ -8240,24 +8314,34 @@ export function createStyles(input: {
     const blockCharacters = (block?.characters ?? 0) * 2;
     // A large declaration still computes normally, without consuming a persistent cache budget.
     if (frame.units + blockUnits > 2048 || frame.characters + blockCharacters > 32768) return;
-    const slots = computedFrames.get(node) ?? {};
-    const previous = slots[role];
+    let slots = computedFrames.get(node);
+    const previous = slots?.[role];
     if (previous) forgetComputedFrame(previous);
     while (
-      frameOrder.size &&
-      (frameOrder.size >= 128 ||
+      oldestFrame &&
+      (frameCount >= 128 ||
         frameUnits + frame.units + (block && !frameBlocks?.has(block) ? blockUnits : 0) > 8192 ||
         frameCharacters +
           frame.characters +
           (block && !frameBlocks?.has(block) ? blockCharacters : 0) >
           262144)
     ) {
-      const oldest = frameOrder.keys().next().value;
-      if (oldest) forgetComputedFrame(oldest);
+      forgetComputedFrame(oldestFrame.frame);
     }
+    // Eviction above may have dropped this element's emptied slots.
+    slots = computedFrames.get(node);
+    if (!slots) computedFrames.set(node, (slots = { target: undefined, ancestor: undefined }));
     slots[role] = frame;
-    computedFrames.set(node, slots);
-    frameOrder.set(frame, { node: new WeakRef(node), role });
+    const owner: FrameOwner = {
+      node: new WeakRef(node),
+      role,
+      frame,
+      older: undefined,
+      newer: undefined,
+    };
+    frame.owner = owner;
+    appendFrame(owner);
+    frameCount++;
     frameUnits += frame.units;
     frameCharacters += frame.characters;
     if (block) {
@@ -8424,12 +8508,13 @@ export function createStyles(input: {
       parent: parentFrame?.id,
       units,
       characters,
+      owner: undefined,
     };
   }
 
   function publishRestyledFrame(element: Raw.Element, frame: ComputedFrame): PublicDeclaration {
     rememberComputedFrame(element, "target", frame);
-    const owner = frameOrder.get(frame);
+    const owner = frame.owner;
     if (frame.deferred && owner) frame.deferred.retained = owner;
     return computedFrameView(frame);
   }
@@ -8536,23 +8621,33 @@ export function createStyles(input: {
     Rule,
     { source: RuleSelection; parent: RuleSelection | undefined; bound: RuleSelection }
   >();
+  const quirksSelections = new WeakMap<
+    Rule,
+    { source: RuleSelection; parent: RuleSelection | undefined; bound: RuleSelection }
+  >();
   function styleSelection(
     rule: Extract<Rule, { kind: "style" }>,
-    parent?: RuleSelection,
+    parent: RuleSelection | undefined,
+    quirks: boolean,
   ): RuleSelection {
     const source = rule.selection.current;
-    if (!source.containsNesting) return source;
-    const previous = nestingSelections.get(rule);
-    if (previous?.source === source && previous.parent === parent) return previous.bound;
+    // Only id and class selectors match differently in a quirks-mode document.
+    const folded = quirks && /[#.]/.test(source.text);
+    if (!source.containsNesting && !folded) return source;
+    const bindings = folded ? quirksSelections : nestingSelections;
+    const binding = source.containsNesting ? parent : undefined;
+    const previous = bindings.get(rule);
+    if (previous?.source === source && previous.parent === binding) return previous.bound;
     const bound = parseRuleSelection({
       text: source.text,
       isXML: input.isXML,
       statePseudos: input.statePseudos,
       requireMatchable: false,
-      parentSelection: parent,
+      parentSelection: binding,
       namespaces: namespacesForSheet(rule.view.parentStyleSheet),
+      quirks: folded,
     }) ?? { text: source.text, entries: [] };
-    nestingSelections.set(rule, { source, parent, bound });
+    bindings.set(rule, { source, parent: binding, bound });
     return bound;
   }
 
@@ -9744,7 +9839,7 @@ export function createStyles(input: {
           const owner = deferred.retained;
           const node = owner?.node.deref();
           const frame = owner && node && computedFrames.get(node)?.[owner.role];
-          if (frame && frameOrder.get(frame) === owner) forgetComputedFrame(frame);
+          if (frame && frame.owner === owner) forgetComputedFrame(frame);
           return declarationInterface().computedContext(
             views(),
             style,
@@ -9772,6 +9867,8 @@ export function createStyles(input: {
     pseudo?: string,
   ): PublicDeclaration {
     let reusableEligible = proof !== undefined;
+    // The subject index keys ids and classes by exact case, so quirks mode matches every rule.
+    const quirks = input.quirks(node);
     // Set once a focus-dependent selector is a candidate anywhere along the computed path.
     let focusRevision: number | undefined;
     function certify(frame: ComputedFrame): void {
@@ -10001,7 +10098,7 @@ export function createStyles(input: {
         return keys;
       }
       function candidates(rules: Rule[], sheet: Sheet): Rule[] {
-        if (activePseudo || !privateSheet(sheet)) return rules;
+        if (activePseudo || quirks || !privateSheet(sheet)) return rules;
         const index = cascadeSubjectIndex(rules, cascadeRuleIndexes, identityRule);
         return index ? indexedSubjects(index, elementSubjectKeys()) : rules;
       }
@@ -10071,10 +10168,13 @@ export function createStyles(input: {
       // An element without its own frame may adopt the frame of a sibling with the same shape
       // under the same parent frame when its freshly matched inputs, user-agent rules included,
       // are equal. Adoption never certifies: the frame's proof belongs to its owner.
+      // Roles keep separate tables, and an HTML element's tag name is its whole key.
       const shape =
         previous || activePseudo || !parentFrame
           ? undefined
-          : `${element.namespaceURI ?? ""} ${element.tagName} ${role}`;
+          : element.namespaceURI === "http://www.w3.org/1999/xhtml"
+            ? element.tagName
+            : `${element.namespaceURI ?? ""} ${element.tagName}`;
       // Automatic direction and shadow styling retain the complete path. Inline declarations
       // can certify: every change to them rewrites the style attribute, which advances the
       // style revision, and their URL bases are fixed when declared.
@@ -10337,7 +10437,7 @@ export function createStyles(input: {
           )
             continue;
           const selection =
-            rule.kind === "style" ? styleSelection(rule, parentSelection) : undefined;
+            rule.kind === "style" ? styleSelection(rule, parentSelection, quirks) : undefined;
           const selectors =
             rule.kind === "nested-declarations"
               ? (parentSelection?.entries ?? [])
@@ -10410,7 +10510,7 @@ export function createStyles(input: {
         // Only private, individually anchored sheets can be omitted; unindexed
         // groups keep their exact place in document order.
         const index =
-          !activePseudo && !hostContext && !outerPart && !didAdoptStylesheets
+          !activePseudo && !hostContext && !outerPart && !didAdoptStylesheets && !quirks
             ? cascadeSubjectIndex(
                 records,
                 cascadeSheetIndexes,
@@ -10485,9 +10585,12 @@ export function createStyles(input: {
         else if (text) take(leanInlineDeclaration(text) ?? inlineStyle(element), 2 ** 52);
       }
       if (shape && !sheetRegistrations) {
-        for (const candidate of siblingFrames
-          .get(parentFrame!.family ?? parentFrame!)
-          ?.get(shape) ?? []) {
+        for (const candidate of siblingCandidates(
+          parentFrame!.family ?? parentFrame!,
+          role,
+          shape,
+          inputs,
+        )) {
           if (
             candidate.inputs &&
             sameCascadeInputs(candidate.inputs, inputs) &&
@@ -10517,6 +10620,7 @@ export function createStyles(input: {
             family: previous.family ?? previous,
             reuse: undefined,
             focusRevision: undefined,
+            owner: undefined,
           };
           certify(copy);
           rememberComputedFrame(element, role, copy);
@@ -10556,6 +10660,7 @@ export function createStyles(input: {
           focusRevision: undefined,
           family: parentFrame.family ?? parentFrame,
           transparent: true,
+          owner: undefined,
         };
         certify(copy);
         rememberComputedFrame(element, role, copy);
@@ -11287,12 +11392,19 @@ export function createStyles(input: {
           declarationCharacters,
           units: units + (retainInputs ? inputUnits : 0),
           characters: characters + (retainInputs ? inputCharacters : 0),
+          owner: undefined,
         };
         certify(frame);
         if (!activePseudo) rememberComputedFrame(element, role, frame);
         if (shape && frame.inputs)
-          rememberSiblingFrame(parentFrame!.family ?? parentFrame!, shape, frame);
-        const owner = frameOrder.get(frame);
+          rememberSiblingFrame(
+            parentFrame!.family ?? parentFrame!,
+            role,
+            shape,
+            frame,
+            frame.inputs,
+          );
+        const owner = frame.owner;
         if (frame.deferred && owner) frame.deferred.retained = owner;
         if (role === "target") return computedFrameView(frame);
         if (displays) displays.set(element, result?._values.get("display") === "none");

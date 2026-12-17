@@ -3057,6 +3057,7 @@ function buildWindow(
       focusRevision: readStyleFocusRevision,
       DOMException,
       isXML: options.isXML ?? false,
+      quirks: (node) => selectorKind(node) === "quirks",
       statePseudos,
       structure: selectorStructure,
       directionality,

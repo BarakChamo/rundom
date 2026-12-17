@@ -1,4 +1,4 @@
-// Pins that fresh computed views reusing a remembered frame or user-agent snapshot, user-agent matches kept across inline writes, ancestors sharing their parent's frame or keeping their matches across inline writes above them, frames kept across CSSOM edits of rules they do not take, receivers resolved without a slot on the view, and declaration classes shared between Windows all read as jsdom 31.0.1 does.
+// Pins that fresh computed views reusing a remembered frame or user-agent snapshot, user-agent matches kept across inline writes, ancestors sharing their parent's frame or keeping their matches across inline writes above them, frames kept across CSSOM edits of rules they do not take, receivers resolved without a slot on the view, declaration classes shared between Windows, and siblings sharing a frame among many alternating rules all read as jsdom 31.0.1 does.
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";
@@ -952,4 +952,85 @@ describe("Window.getComputedStyle after each CSSOM edit", () => {
     expect(new Set(reads).size, "distinct values read").toBeGreaterThan(15);
     expect(firstDifference(reads, cssomTrace(reference.JSDOM, "", steps(), false))).toBe(null);
   });
+});
+
+describe("Window.getComputedStyle for siblings alternating among many rules", () => {
+  const listSheet = Array.from(
+    { length: 8 },
+    (_, index) =>
+      `.k${index} { ${index % 2 ? `color: rgb(${index}, 0, 0)` : `margin-left: ${index}px`} }`,
+  ).join("\n");
+  const listMarkup = `<ul id="m">${Array.from(
+    { length: 40 },
+    (_, index) =>
+      `<li class="k${index % 8} k${(index * 3 + 1) % 8}">t<b class="k${(index * 3) % 8}">b</b></li>`,
+  ).join("")}</ul>`;
+
+  /** Reads every element in document order after each random change, as a role query walks. */
+  function walkTrace(make: typeof JSDOM, seed: number, steps: number): string[] {
+    const window = new make(
+      `<!doctype html><html><head><style>${listSheet}</style></head><body>${listMarkup}</body></html>`,
+    ).window;
+    const next = random(seed);
+    const reads: string[] = [];
+    try {
+      for (let step = 0; step < steps; step++) {
+        const items = [...window.document.querySelectorAll("li, b")] as HTMLElement[];
+        const item = items[next(items.length)];
+        // Script that reaches a sheet sends its rules down the exposed path, so the first half
+        // changes only the tree, classes and inline styles.
+        const kind = step < steps / 2 ? [0, 2, 4, 5][next(4)] : next(7);
+        switch (kind) {
+          case 5:
+            if (item) item.parentElement?.append(item);
+            break;
+          case 0:
+            if (item) item.className = `k${next(9)} k${next(9)}`;
+            break;
+          case 1: {
+            const rule = window.document.styleSheets[0]?.cssRules[next(8)];
+            if (rule && "style" in rule)
+              (rule.style as Declaration).setProperty("margin-left", `${next(20)}px`);
+            break;
+          }
+          case 2:
+            item?.style.setProperty("color", next(2) ? "inherit" : "rgb(9, 9, 9)");
+            break;
+          case 3:
+            window.document.styleSheets[0]?.insertRule(`.k${next(9)} { padding-left: 2px }`, 0);
+            break;
+          case 4:
+            if (item && items.length > 8) item.remove();
+            break;
+          default:
+            change(window, next);
+        }
+        for (const element of window.document.querySelectorAll("li, b")) {
+          const view = window.getComputedStyle(element);
+          reads.push(
+            view.getPropertyValue("margin-left"),
+            view.color,
+            view.getPropertyValue("padding-left"),
+          );
+        }
+      }
+    } finally {
+      window.close();
+    }
+    return reads;
+  }
+
+  it.each([5, 6])(
+    "should match jsdom when every element is read after each change (seed %i)",
+    (seed) => {
+      // Given: a list whose items cycle through pairs of eight rules, more than the four
+      // candidates one partition keeps, so items with the same last rule differ in the other.
+      // When: classes, rules, inline styles and the tree change between walks.
+      // Then: every read equals jsdom's.
+      const reads = walkTrace(JSDOM, seed, 40);
+      expect(new Set(reads).size, "distinct values read").toBeGreaterThan(8);
+      expect(firstDifference(reads, walkTrace(reference.JSDOM, seed, 40))).toBe(null);
+    },
+    120_000,
+  );
 });
