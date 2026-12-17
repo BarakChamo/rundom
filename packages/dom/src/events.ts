@@ -55,8 +55,15 @@ function removeEntry(list: ListenerList, entry: Entry): void {
     const index = list.entries.indexOf(entry);
     if (index !== -1) writableEntries(list).splice(index, 1);
   }
-  entry.abortCleanup?.[Symbol.dispose]();
-  delete entry.abortCleanup;
+  if (entry.abortCleanup) {
+    entry.abortCleanup[Symbol.dispose]();
+    delete entry.abortCleanup;
+  } else if (entry.signal) {
+    // A removed listener must not stay reachable from its signal's pending abort steps.
+    const steps = abortSteps.get(entry.signal);
+    const index = steps ? steps.findIndex((step) => step[1] === entry) : -1;
+    if (index !== -1) steps?.splice(index, 1);
+  }
 }
 
 function releaseList(list: ListenerList): void {
@@ -70,15 +77,34 @@ function hasEntries(list: ListenerList | undefined): boolean {
   return list !== undefined && list.entries.length > list.removed;
 }
 
-function watchAbort(signal: AbortSignal, listeners: ListenerList, entry: Entry): Disposable {
+// Listener removals owed to each signal of a Window's AbortSignal class, in registration order.
+// That class's dispatchEvent runs them when Node fires the trusted abort, before any abort listener.
+const abortSteps = new WeakMap<object, [ListenerList, Entry][]>();
+const steppedSignalPrototypes = new WeakSet<object>();
+
+function watchAbort(signal: AbortSignal, listeners: ListenerList, entry: Entry): void {
+  if (steppedSignalPrototypes.has(Object.getPrototypeOf(signal))) {
+    const steps = abortSteps.get(signal);
+    if (steps) steps.push([listeners, entry]);
+    else abortSteps.set(signal, [[listeners, entry]]);
+    return;
+  }
+  // A signal from Node's own AbortController has no such dispatchEvent.
   const list = new WeakRef(listeners);
   const reference = new WeakRef(entry);
-  return addAbortListener(signal, () => {
+  entry.abortCleanup = addAbortListener(signal, () => {
     const currentList = list.deref();
     const currentEntry = reference.deref();
     if (currentList && currentEntry && signalAborted(signal))
       removeEntry(currentList, currentEntry);
   });
+}
+
+function runAbortSteps(signal: object): void {
+  const steps = abortSteps.get(signal);
+  if (!steps) return;
+  abortSteps.delete(signal);
+  for (const [list, entry] of steps) removeEntry(list, entry);
 }
 
 type DispatchState = {
@@ -1565,7 +1591,7 @@ export function createEvents(
         removed: false,
         reportError,
       };
-      if (signal) entry.abortCleanup = watchAbort(signal, list, entry);
+      if (signal) watchAbort(signal, list, entry);
       writableEntries(list).push(entry);
       typeListenerCounts.set(type, (typeListenerCounts.get(type) ?? 0) + 1);
     }
@@ -1604,7 +1630,9 @@ export function createEvents(
       if (legacyTarget) legacyTargets.delete(event);
       const target = legacyTarget ?? this;
       const related = record.related;
-      const initialRelated = related && retarget(related, this);
+      // A related target outside every shadow tree retargets to itself against any node.
+      const shadowRelated = related && hasShadowParents && shadowRootFor(related) !== undefined;
+      const initialRelated = related && (shadowRelated ? retarget(related, this) : related);
       if (initialRelated === this && related !== this) {
         if (previousState) previousState.stopped = previousState.immediate = false;
         else record.stoppedEarly = false;
@@ -1655,10 +1683,10 @@ export function createEvents(
         }
         path.push(current);
         targets?.push(adjustedTarget);
-        if (related) adjustedRelated?.push(retarget(related, current));
+        if (related) adjustedRelated?.push(shadowRelated ? retarget(related, current) : related);
       }
       const lastRelated = adjustedRelated?.at(-1);
-      if (lastRelated && shadowRootFor(lastRelated)) clearTarget = true;
+      if (shadowRelated && lastRelated && shadowRootFor(lastRelated)) clearTarget = true;
       const shadowItems = hasShadowPath
         ? path.map((item) => shadowRootFor(item) !== undefined)
         : undefined;
@@ -1810,6 +1838,7 @@ export function createEvents(
       }
       override dispatchEvent(event: Event | globalThis.Event): boolean {
         if (event instanceof NativeEvent && event.type === "abort" && event.isTrusted) {
+          runAbortSteps(this);
           const result = Reflect.apply(nativeDispatch, this, [event]);
           const abort = new Event("abort");
           eventRecord(abort).trust = false;
@@ -1866,6 +1895,7 @@ export function createEvents(
       configurable: true,
     });
     eventContexts.set(AbortSignal.prototype, eventContext);
+    steppedSignalPrototypes.add(AbortSignal.prototype);
     return { AbortController, AbortSignal };
   }
 

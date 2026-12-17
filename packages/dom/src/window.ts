@@ -3862,11 +3862,12 @@ function buildWindow(
   }
 
   function contributesDocumentName(node: Raw.Node): boolean {
-    // Every contribution needs a name or ID attribute; most inserted elements have neither.
+    // Every contribution needs a name or ID attribute; most inserted elements have neither. Named
+    // frames count too: Window named-property misses trust namedRevision for every name holder.
     return (
       isRawElement(node) &&
       node.attrs.length > 0 &&
-      isDocumentNamedElement(node) &&
+      (isDocumentNamedElement(node) || isFrame(node)) &&
       (Boolean(attribute(node, "name")) ||
         (elementLocalName(node) === "object" && Boolean(attribute(node, "id"))))
     );
@@ -3875,7 +3876,8 @@ function buildWindow(
   function containsDocumentNames(root: Raw.Node): boolean {
     if (contributesDocumentName(root)) return true;
     if (!("childNodes" in root) || !root.childNodes.length) return false;
-    if (!subtreeMayContain(root, SubtreeKind.documentNamed)) return false;
+    if (!subtreeMayContain(root, SubtreeKind.documentNamed | SubtreeKind.frameOrScript))
+      return false;
     // Only the finite inserted/removed subtree is visited, never the destination document.
     return (
       firstQueryDescendant({ root, matches: contributesDocumentName, skipPackedText: true }) !==
@@ -4807,34 +4809,14 @@ function buildWindow(
 
   type ReplacementEffects = ReturnType<typeof parseHTMLReplacement>["effects"];
 
-  const replacementLookupStack: Raw.Element[] = [];
   function invalidateReplacementLookups(
     roots: readonly Raw.ChildNode[],
     checkNames: boolean,
   ): boolean {
     earlyDocumentId = undefined;
-    let namesChanged = false;
-    // No author code runs during this walk, so one retained stack serves every call. Roots are
-    // visited in order and only descendants use the stack, so wide flat lists never grow it.
-    const pending = replacementLookupStack;
-    // The two lookup indexes observe the same finite ordinary subtree. Stop once their work is complete.
-    for (let index = 0; index < roots.length; index++) {
-      const root = roots[index];
-      if (!root || !isRawElement(root)) continue;
-      pending.push(root);
-      while (pending.length && (documentIdIndex || (checkNames && !namesChanged))) {
-        const node = pending.pop();
-        if (!node) continue;
-        if (documentIdIndex) dropDocumentIdHolder(ownIdAttribute(node), node);
-        if (checkNames && !namesChanged) namesChanged = contributesDocumentName(node);
-        pushElementChildren(pending, node.childNodes);
-      }
-      if (pending.length) {
-        pending.length = 0;
-        break;
-      }
-    }
-    return namesChanged;
+    // The same walks as replaceChildren(): names consult subtree summaries before visiting nodes.
+    if (documentIdIndex) for (const root of roots) noteDocumentIdsMoved(root, null);
+    return checkNames && roots.some(containsDocumentNames);
   }
 
   // Sheet order depends only on style and link elements in the ordinary tree.
@@ -4910,7 +4892,10 @@ function buildWindow(
       namesChanged = invalidateReplacementLookups(removed, !effects.hasDocumentNames);
       if (effects.ids === undefined) resetDocumentIds();
       else if (effects.ids.size) for (const child of children) noteDocumentIdsMoved(child, target);
-      namesChanged ||= effects.hasDocumentNames;
+      // Fragment parsing creates frame elements only in a frameset context.
+      namesChanged ||=
+        effects.hasDocumentNames ||
+        (effects.hasConnectionEffects && htmlChildNamed(target, "frameset"));
     } else {
       for (const child of removed) noteDocumentIdsMoved(child, null);
       for (const child of children) noteDocumentIdsMoved(child, target);
@@ -6669,7 +6654,8 @@ function buildWindow(
         (name === "type" && (isInput(record) || htmlChildNamed(record, "style"))))
     )
       advanceRevision({
-        namesChanged: (name === "name" || name === "id") && isDocumentNamedElement(record),
+        namesChanged:
+          (name === "name" || name === "id") && (isDocumentNamedElement(record) || isFrame(record)),
         idsChanged: false,
         stylesheetMembershipChanged: name === "type" && htmlChildNamed(record, "style"),
         styleChanged,
@@ -7879,13 +7865,10 @@ function buildWindow(
       )
         return false;
 
-      const getStyle = view.getComputedStyle;
+      // jsdom reads display internally, so a replaced window.getComputedStyle never runs here.
+      const getStyle = view === window ? nativeGetComputedStyle : view.getComputedStyle;
       let hidden: boolean | undefined;
-      if (
-        view === window &&
-        getStyle === nativeGetComputedStyle &&
-        Object.getOwnPropertyDescriptor(view, "getComputedStyle")?.value === getStyle
-      ) {
+      if (view === window) {
         if (!didCheckNativeReader) {
           didCheckNativeReader = true;
           // A custom viewport getter can run script on each individual style read.
@@ -7984,6 +7967,9 @@ function buildWindow(
     const previous = state?.element;
     let viewport = false;
     if (focus) {
+      // Refocusing is a no-op unless the target is the document element, whose loss of
+      // focusability moves focus to the viewport; focusable() need not run.
+      if (node && previous === node && node.parentNode !== owner && !forceViewport) return;
       if (node && (!isDocumentRecord(treeRoot(node, true)) || !withinActiveModal(node))) return;
       const eligible = node !== null && focusable(node, view);
       viewport =
@@ -17993,7 +17979,7 @@ function buildWindow(
         emptyAt = namedRevision;
         // A get trap that would only forward is dropped until names can change; Proxy then
         // forwards the same read natively, which costs about a third less.
-        handler.get = undefined;
+        Object.setPrototypeOf(handler, withoutGet);
         (quietNamedDocuments ??= []).push(restoreGet);
         return false;
       }
@@ -18025,11 +18011,14 @@ function buildWindow(
     }
     const get = (target: Node, key: PropertyKey, receiver: unknown): unknown =>
       visible(key) ? resolve(key) : Reflect.get(target, key, receiver);
+    // The trap is inherited, so quieting swaps the handler's prototype instead of writing an own
+    // undefined `get`, which V8 still loads on every read (274 against 358 instructions).
+    const withGet = { get };
+    const withoutGet = Object.create(null) as object;
     const restoreGet = () => {
-      handler.get = get;
+      Object.setPrototypeOf(handler, withGet);
     };
-    const handler: Omit<ProxyHandler<Node>, "get"> & { get: typeof get | undefined } = {
-      get,
+    const handler: ProxyHandler<Node> = {
       has(target, key) {
         return visible(key) || Reflect.has(target, key);
       },
@@ -18056,7 +18045,8 @@ function buildWindow(
       },
       preventExtensions: () => false,
     };
-    return new Proxy(target, handler as ProxyHandler<Node>);
+    restoreGet();
+    return new Proxy(target, handler);
   }
 
   class Document extends Node {
@@ -20989,13 +20979,26 @@ function buildWindow(
 
   function installWindowProperties(): void {
     let indexedRevision = -1;
+    let indexedNamedRevision = -1;
     let index: Map<string, WeakRef<Raw.Element>[]> | undefined;
+    // Every name attribute the last walk saw, closed frames included: a superset of current names
+    // while namedRevision stands, since every name holder entering or renaming advances it.
+    let walkedNames: Set<string> | undefined;
     function named(name: string): WeakRef<Raw.Element>[] | undefined {
       if (indexedRevision !== revision) {
+        // A text or unnamed structure edit leaves misses provable without walking the document.
+        if (
+          indexedNamedRevision === namedRevision &&
+          !walkedNames?.has(name) &&
+          documentElementWithID(name) === null
+        )
+          return undefined;
         index = undefined;
+        walkedNames = undefined;
         for (const node of descendants(source)) {
           if (!tree.isElementNode(node)) continue;
           const [id, elementName] = namesForWindow(node);
+          if (elementName) (walkedNames ??= new Set()).add(elementName);
           // A closed child retains its document, but its frames no longer have browsing contexts.
           const name = closed && isFrame(node) ? null : elementName;
           if (!id && !name) continue;
@@ -21004,6 +21007,7 @@ function buildWindow(
           if (name && name !== id) add(name, ref);
         }
         indexedRevision = revision;
+        indexedNamedRevision = namedRevision;
       }
       return index?.get(name);
     }
@@ -21112,7 +21116,7 @@ function buildWindow(
   installWindowProperties();
   const windowMembers = WindowMembers.prototype;
   // A named load would make V8 migrate this never-inherited holder to fast mode.
-  const nativeGetComputedStyle: unknown = Object.getOwnPropertyDescriptor(
+  const nativeGetComputedStyle: WindowMembers["getComputedStyle"] = Object.getOwnPropertyDescriptor(
     windowMembers,
     "getComputedStyle",
   )?.value;
