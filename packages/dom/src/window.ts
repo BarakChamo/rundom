@@ -1140,8 +1140,9 @@ class CollectionState {
     readonly members: CollectionMembers<object>,
     readonly lookupName: ((name: string) => object | undefined) | undefined,
     readonly setIndex: ((index: number, value: unknown) => void) | undefined,
-    readonly view: object,
   ) {}
+  // The Proxy whose handler this is, set once right after the Proxy is created.
+  view: object | undefined;
 }
 /** Members of an immutable snapshot, without per-view closures. */
 class SnapshotMembers {
@@ -1153,7 +1154,6 @@ class SnapshotMembers {
     return this.nodes[index];
   }
 }
-const collectionStates = createSlotTable<object, CollectionState>();
 // Shared across Window factories, so a borrowed Web IDL method can still read a view's state:
 // only that view's own get trap answers this key, and only for the view itself as receiver.
 const collectionBrand = Symbol("collection");
@@ -3494,12 +3494,15 @@ function buildWindow(
   let revision = 0;
   // The source document already owns these members; invalidation must release affected entries immediately.
   let documentIdLookups = 0;
-  let earlyDocumentId: { id: string; node: WeakRef<Raw.Element>; revision: number } | undefined;
+  // Every removal clears this before the node leaves, so the strong reference never keeps a removed node.
+  let earlyDocumentId: { id: string; node: Raw.Element; revision: number } | undefined;
   let documentIdIndex: Map<string, Raw.Element> | undefined;
   let dirtyDocumentIds: Set<string> | undefined;
   let computedStyleRevision = 0;
   let stylesheetDiscoveryRevision = 0;
   let namedRevision = 0;
+  // Restores the get trap of documents whose named-property index was found empty.
+  let quietNamedDocuments: (() => void)[] | undefined;
   let documentNameIndices: WeakMap<Raw.Document, Map<string, Raw.Element[]>> | undefined;
   type QueryIndex = NonNullable<ReturnType<typeof createQueryIndex>>;
   type QueryIndexState =
@@ -3512,7 +3515,9 @@ function buildWindow(
     | readonly Element[]
     | { records: ElementSequence; members?: Members<Element> | undefined };
   type QueryResult = {
-    byRoot: WeakMap<Raw.ParentNode, { owner: Raw.Document; nodes: QueryVector }>;
+    // The Window's own document is always owned here, so its result needs no weak root entry.
+    source: QueryVector | undefined;
+    byRoot: WeakMap<Raw.ParentNode, { owner: Raw.Document; nodes: QueryVector }> | undefined;
     kind: "first" | "all";
     // What the selector reads; the result is valid while its stamp is unchanged.
     dependency: ChangeDependency;
@@ -3529,14 +3534,15 @@ function buildWindow(
     selector: string,
     kind: "first" | "all",
   ): QueryVector | undefined {
-    if (owningRealm(root) !== token) return undefined;
     const result = queryResults?.get(selector);
     if (!result || (kind === "all" && result.kind !== "all")) return undefined;
     if (result.checked !== changes) {
       if (result.stamp !== result.dependency.stamp()) return undefined;
       result.checked = changes;
     }
-    const entry = result.byRoot.get(root);
+    if (root === source) return result.source;
+    if (owningRealm(root) !== token) return undefined;
+    const entry = result.byRoot?.get(root);
     return entry?.owner === ownerRecord(root) ? entry.nodes : undefined;
   }
   function rememberQuery(
@@ -3569,7 +3575,9 @@ function buildWindow(
     )
       forgetQueryResults();
     (queryResults ??= new Map()).set(selector, {
-      byRoot: new WeakMap([[root, { owner: ownerRecord(root), nodes }]]),
+      source: root === source ? nodes : undefined,
+      byRoot:
+        root === source ? undefined : new WeakMap([[root, { owner: ownerRecord(root), nodes }]]),
       kind,
       dependency,
       stamp: dependency.stamp(),
@@ -3700,6 +3708,7 @@ function buildWindow(
     if (namesChanged) {
       namedRevision++;
       documentNameIndices = undefined;
+      if (quietNamedDocuments) for (const restore of quietNamedDocuments.splice(0)) restore();
     }
   }
 
@@ -5751,52 +5760,49 @@ function buildWindow(
       : namedMember(state.members as Members<Node>, property);
   }
 
-  // Every view of this Window shares these traps; each view's state lives on its Proxy target.
-  const collectionHandler: ProxyHandler<object> = {
-    set(owner, property, value, receiver) {
+  // Each view's state is its own Proxy handler, so traps read it as `this` without a side table.
+  class ViewState extends CollectionState implements ProxyHandler<object> {
+    set(owner: object, property: PropertyKey, value: unknown, receiver: unknown): boolean {
       const index = indexedProperty(property);
       if (index === undefined) return Reflect.set(owner, property, value, receiver);
-      const { setIndex } = collectionStates.read(owner) as CollectionState;
+      const { setIndex } = this;
       if (!setIndex) return false;
       setIndex(index, value);
       return true;
-    },
-    get(owner, property, receiver): unknown {
-      const state = collectionStates.read(owner) as CollectionState;
-      if (property === collectionBrand) return receiver === state.view ? state : undefined;
+    }
+    get(owner: object, property: PropertyKey, receiver: object): unknown {
+      if (property === collectionBrand) return receiver === this.view ? this : undefined;
       const index = indexedProperty(property);
       if (index !== undefined) {
-        if (index < state.members.length()) return state.members.at(index);
+        if (index < this.members.length()) return this.members.at(index);
       } else if (
-        state.kind === "elements" &&
+        this.kind === "elements" &&
         typeof property === "string" &&
         !Reflect.has(owner, property)
       ) {
         // visibleName, inlined for the index already parsed.
-        const named = state.lookupName
-          ? state.lookupName(property)
-          : namedMember(state.members as Members<Node>, property);
+        const named = this.lookupName
+          ? this.lookupName(property)
+          : namedMember(this.members as Members<Node>, property);
         if (named !== undefined) return named;
       }
-      if (receiver !== state.view) return Reflect.get(owner, property, receiver);
+      if (receiver !== this.view) return Reflect.get(owner, property, receiver);
       handedView = receiver;
-      handedState = state;
+      handedState = this;
       return Reflect.get(owner, property, receiver);
-    },
-    has(owner, property) {
-      const state = collectionStates.read(owner) as CollectionState;
+    }
+    has(owner: object, property: PropertyKey): boolean {
       const index = indexedProperty(property);
       return (
-        (index !== undefined && index < state.members.length()) ||
+        (index !== undefined && index < this.members.length()) ||
         Reflect.has(owner, property) ||
-        visibleName(state, owner, property) !== undefined
+        visibleName(this, owner, property) !== undefined
       );
-    },
-    ownKeys(owner) {
-      const state = collectionStates.read(owner) as CollectionState;
-      const members = state.members as Members<Node>;
+    }
+    ownKeys(owner: object): (string | symbol)[] {
+      const members = this.members as Members<Node>;
       const keys: string[] = Array.from({ length: members.length() }, (_, index) => String(index));
-      if (state.kind === "elements") {
+      if (this.kind === "elements") {
         const names = new Set<string>();
         for (const candidate of collectionEntries(members))
           for (const name of collectionNames(candidate))
@@ -5804,42 +5810,41 @@ function buildWindow(
         keys.push(...names);
       }
       return [...keys, ...Reflect.ownKeys(owner)];
-    },
-    getOwnPropertyDescriptor(owner, property) {
-      const state = collectionStates.read(owner) as CollectionState;
+    }
+    getOwnPropertyDescriptor(owner: object, property: PropertyKey): PropertyDescriptor | undefined {
       const index = indexedProperty(property);
       if (index === undefined) {
-        const value = visibleName(state, owner, property);
+        const value = visibleName(this, owner, property);
         return value === undefined
           ? Reflect.getOwnPropertyDescriptor(owner, property)
-          : { value, writable: false, enumerable: Boolean(state.setIndex), configurable: true };
+          : { value, writable: false, enumerable: Boolean(this.setIndex), configurable: true };
       }
-      const value = state.members.at(index);
+      const value = this.members.at(index);
       return value === undefined
         ? Reflect.getOwnPropertyDescriptor(owner, property)
-        : { value, writable: Boolean(state.setIndex), enumerable: true, configurable: true };
-    },
-    defineProperty(owner, property, descriptor) {
-      const state = collectionStates.read(owner) as CollectionState;
+        : { value, writable: Boolean(this.setIndex), enumerable: true, configurable: true };
+    }
+    defineProperty(owner: object, property: PropertyKey, descriptor: PropertyDescriptor): boolean {
       if (
         indexedProperty(property) !== undefined ||
-        visibleName(state, owner, property) !== undefined
+        visibleName(this, owner, property) !== undefined
       )
         return false;
       return Reflect.defineProperty(owner, property, descriptor);
-    },
-    deleteProperty(owner, property) {
-      const state = collectionStates.read(owner) as CollectionState;
+    }
+    deleteProperty(owner: object, property: PropertyKey): boolean {
       const index = indexedProperty(property);
       if (
-        (index !== undefined && index < state.members.length()) ||
-        visibleName(state, owner, property) !== undefined
+        (index !== undefined && index < this.members.length()) ||
+        visibleName(this, owner, property) !== undefined
       )
         return false;
       return Reflect.deleteProperty(owner, property);
-    },
-    preventExtensions: () => false,
-  };
+    }
+    preventExtensions(): boolean {
+      return false;
+    }
+  }
 
   function collectionView<Target extends object, Member extends Node>(input: {
     target: Target;
@@ -5853,8 +5858,9 @@ function buildWindow(
       typeof input.members.length === "function"
         ? (input.members as Members<Member>)
         : new SnapshotMembers(input.members as readonly Member[]);
-    const proxy = new Proxy<Target>(target, collectionHandler);
-    collectionStates.set(target, new CollectionState(kind, members, lookupName, setIndex, proxy));
+    const state = new ViewState(kind, members, lookupName, setIndex);
+    const proxy = new Proxy<Target>(target, state);
+    state.view = proxy;
     return proxy;
   }
 
@@ -15490,10 +15496,8 @@ function buildWindow(
   function documentElementWithID(id: string): Raw.Element | null {
     if (!id) return null;
     if (!documentIdIndex) {
-      if (earlyDocumentId?.id === id && earlyDocumentId.revision === revision) {
-        const known = earlyDocumentId.node.deref();
-        if (known) return known;
-      }
+      if (earlyDocumentId?.id === id && earlyDocumentId.revision === revision)
+        return earlyDocumentId.node;
       // A few lookups can be cheaper than scanning and indexing the entire document.
       if (++documentIdLookups < 4)
         return firstAttributeInOrdinaryTree({ root: source, name: id, skipPackedText }) ?? null;
@@ -15504,7 +15508,7 @@ function buildWindow(
         skipPackedText,
       });
       if (early) {
-        earlyDocumentId = { id, node: new WeakRef(early), revision };
+        earlyDocumentId = { id, node: early, revision };
         return early;
       }
       earlyDocumentId = undefined;
@@ -17636,6 +17640,10 @@ function buildWindow(
       const known = names();
       if (!known.size) {
         emptyAt = namedRevision;
+        // A get trap that would only forward is dropped until names can change; Proxy then
+        // forwards the same read natively, which costs about a third less.
+        handler.get = undefined;
+        (quietNamedDocuments ??= []).push(restoreGet);
         return false;
       }
       return !Object.hasOwn(target, key) && known.has(key);
@@ -17664,10 +17672,13 @@ function buildWindow(
       collected.register(collection, { name: key, ref });
       return collection;
     }
-    return new Proxy(target, {
-      get(target, key, receiver) {
-        return visible(key) ? resolve(key) : Reflect.get(target, key, receiver);
-      },
+    const get = (target: Node, key: PropertyKey, receiver: unknown): unknown =>
+      visible(key) ? resolve(key) : Reflect.get(target, key, receiver);
+    const restoreGet = () => {
+      handler.get = get;
+    };
+    const handler: Omit<ProxyHandler<Node>, "get"> & { get: typeof get | undefined } = {
+      get,
       has(target, key) {
         return visible(key) || Reflect.has(target, key);
       },
@@ -17693,7 +17704,8 @@ function buildWindow(
         return visible(key) ? false : Reflect.deleteProperty(target, key);
       },
       preventExtensions: () => false,
-    });
+    };
+    return new Proxy(target, handler as ProxyHandler<Node>);
   }
 
   class Document extends Node {
