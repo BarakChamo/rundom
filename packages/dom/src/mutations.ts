@@ -96,13 +96,20 @@ const scheduled = new Set<RegisteredObserver>();
 const afterObservers = new Map<object, () => void>();
 let pending = false;
 let registrationCount = 0;
+// Subtree registrations made since registrations last reached zero. Transients come only from
+// these, so while none exist only a target's own registrations can match and walks skip ancestors.
+let subtreeRegistrations = 0;
 let observerCount = 0;
+
+function forgetRegistration(): void {
+  if (--registrationCount === 0) subtreeRegistrations = 0;
+}
 
 const registrationCleanup = new FinalizationRegistry<{
   targets: Set<WeakRef<Raw.Node>>;
   reference: WeakRef<Raw.Node>;
 }>(({ targets, reference }) => {
-  if (targets.delete(reference)) registrationCount--;
+  if (targets.delete(reference)) forgetRegistration();
 });
 
 export function mutationObserversActive(): boolean {
@@ -255,6 +262,7 @@ export function createMutationObservers<Node, Nodes>(context: {
         registrationCleanup.register(node, { targets: state.targets, reference }, reference);
         registrationCount++;
       }
+      if (settings.subtree) subtreeRegistrations++;
       registrations.set(state, settings);
     }
     disconnect(): void {
@@ -262,7 +270,7 @@ export function createMutationObservers<Node, Nodes>(context: {
       for (const reference of state.targets) {
         const target = reference.deref();
         if (target) observed.get(target)?.direct?.delete(state);
-        if (registrationCleanup.unregister(reference)) registrationCount--;
+        if (registrationCleanup.unregister(reference)) forgetRegistration();
       }
       state.targets.clear();
       clearTransients(state);
@@ -286,7 +294,7 @@ function clearTransients(observer: RegisteredObserver, source?: Registration): v
     if (source && registrations.size) continue;
     observed.get(node)?.transient?.delete(observer);
     observer.transients.delete(node);
-    registrationCount--;
+    forgetRegistration();
   }
 }
 
@@ -306,7 +314,8 @@ function retain(root: Raw.Node, observer: RegisteredObserver, settings: Registra
 }
 
 export function retainRemovedSubtree(root: Raw.Node, previousParent: Raw.Node): void {
-  if (!registrationCount) return;
+  // Only subtree registrations are retained.
+  if (!subtreeRegistrations) return;
   for (
     let node: Raw.Node | null = previousParent;
     node;
@@ -345,6 +354,20 @@ function schedule(): void {
 
 export function queueMutation(change: Change): void {
   if (!registrationCount) return;
+  if (!subtreeRegistrations) {
+    // No ancestor or transient registration can match; each observer appears once per node.
+    const direct = observed.get(change.target)?.direct;
+    if (!direct) return;
+    let queued = false;
+    for (const [observer, settings] of direct) {
+      if (!matches(settings, change, false)) continue;
+      observer.enqueue(change, includesOldValue(settings, change));
+      scheduled.add(observer);
+      queued = true;
+    }
+    if (queued) schedule();
+    return;
+  }
   // Most mutations reach one observer, so the first needs no map.
   let first: RegisteredObserver | undefined;
   let firstOldValue = false;
@@ -352,10 +375,7 @@ export function queueMutation(change: Change): void {
   let ancestor = false;
   const consider = (observer: RegisteredObserver, settings: Registration): void => {
     if (!matches(settings, change, ancestor)) return;
-    const oldValue =
-      change.type === "attributes"
-        ? settings.attributeOldValue
-        : change.type === "characterData" && settings.characterDataOldValue;
+    const oldValue = includesOldValue(settings, change);
     if (!first || first === observer) {
       first = observer;
       firstOldValue ||= oldValue;
@@ -387,6 +407,12 @@ export function queueMutation(change: Change): void {
       scheduled.add(observer);
     }
   schedule();
+}
+
+function includesOldValue(settings: Registration, change: Change): boolean {
+  return change.type === "attributes"
+    ? settings.attributeOldValue
+    : change.type === "characterData" && settings.characterDataOldValue;
 }
 
 export function queueAfterObservers(key: object, callback: () => void): void {

@@ -351,6 +351,8 @@ const XPathException = Object.assign(
 function validAttributeName(name: string): boolean {
   return name.length > 0 && !/[\0\t\n\f\r /=>]/u.test(name);
 }
+// The last attribute name found valid and free of ASCII uppercase; writes and reads mostly repeat one.
+let plainAttributeName: string | undefined;
 
 function attribute(element: Raw.Element, name: string): string | null {
   return element.attrs.find((attr) => !attr.namespace && attr.name === name)?.value ?? null;
@@ -1420,7 +1422,10 @@ function findLocalAttribute<N extends object>(
 ): AttributeRecord | undefined {
   const record = localElement(self, token, element);
   const text = String(name);
-  return attributeByKey(record, asciiUppercase.test(text) ? keyOf(record, text) : text);
+  return attributeByKey(
+    record,
+    text !== plainAttributeName && asciiUppercase.test(text) ? keyOf(record, text) : text,
+  );
 }
 const asciiUppercase = /[A-Z]/;
 const htmlNodeNames = new Map<string, string>(
@@ -6366,7 +6371,7 @@ function buildWindow(
     const styleChanged =
       !selectorOnly ||
       (record.parentNode !== null &&
-        (oldValue === null || attribute(record, name) !== oldValue) &&
+        (oldValue === null || (record.attrs.includes(attr) ? attr.value : null) !== oldValue) &&
         (name === "class" || styleObserves?.(name) !== false));
     if (styleChanged) computedStyleRevision++;
     noteAttributeChange(record, attr, oldValue);
@@ -6406,13 +6411,14 @@ function buildWindow(
         styleChanged,
         changed: "recorded",
       });
-    queueMutation({
-      type: "attributes",
-      target: record,
-      name,
-      oldValue,
-      ...(namespace ? { namespace } : {}),
-    });
+    if (xpathVersions || mutationObserversActive())
+      queueMutation({
+        type: "attributes",
+        target: record,
+        name,
+        oldValue,
+        ...(namespace ? { namespace } : {}),
+      });
     if (!namespace && name === "name" && isSlot(record)) reconcileSlots(treeRoot(record));
     if (!namespace && name === "slot") {
       const host = record.parentNode;
@@ -7299,9 +7305,13 @@ function buildWindow(
     setAttribute(name: string, value: string): void {
       if (arguments.length < 2) throw new TypeError("Missing attribute argument");
       const record = localElement(this, token, element);
-      const key = attributeName(record, String(name));
-      if (!validAttributeName(key))
-        throw new DOMException("Invalid attribute name", "InvalidCharacterError");
+      const text = String(name);
+      const key = text === plainAttributeName ? text : attributeName(record, text);
+      if (key !== plainAttributeName) {
+        if (!validAttributeName(key))
+          throw new DOMException("Invalid attribute name", "InvalidCharacterError");
+        if (key === text && !asciiUppercase.test(key)) plainAttributeName = key;
+      }
       setAttributeValue(this, attributeByKey(record, key), { name: key, value });
     }
     setAttributeNS(namespace: string | null, qualifiedName: string, value: string): void {
