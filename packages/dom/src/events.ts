@@ -218,6 +218,11 @@ class Identity {
   }
 }
 
+// Captured at load: an environment may publish a Window's Event over the global before the abort interfaces are first built.
+const NativeSignal = globalThis.AbortSignal;
+const NativeController = globalThis.AbortController;
+const NativeEvent = globalThis.Event;
+
 // One module-level private slot brands events from every Window, so cross-realm borrowing and
 // adoption keep working; a private field is far cheaper to add and read than a WeakMap entry.
 class EventSlot extends Identity {
@@ -1837,9 +1842,6 @@ export function createEvents(
   }
 
   function createAbortInterfaces(scheduleTimeout: (callback: () => void, delay: number) => number) {
-    const NativeSignal = globalThis.AbortSignal;
-    const NativeController = globalThis.AbortController;
-    const NativeEvent = globalThis.Event;
     const nativeAdd = NativeSignal.prototype.addEventListener;
     const nativeRemove = NativeSignal.prototype.removeEventListener;
     const nativeDispatch = NativeSignal.prototype.dispatchEvent;

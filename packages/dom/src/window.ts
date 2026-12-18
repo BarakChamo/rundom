@@ -115,6 +115,7 @@ import {
   parseMediaQuery,
   syncInlineStyle,
 } from "./styles.js";
+import { hostGlobal } from "./host-globals.js";
 import { createMessageChannels } from "./message-channel.js";
 import { createEventHandlers } from "./event-handlers.js";
 import {
@@ -2545,11 +2546,14 @@ const exceptionConstants = Object.fromEntries(
     .filter((name) => name.endsWith("_ERR"))
     .map((name) => [name, Object.getOwnPropertyDescriptor(HostDOMException, name)!]),
 );
-let hostFormDataClass: typeof globalThis.FormData | undefined;
-
-function hostFormData(): typeof globalThis.FormData {
-  return (hostFormDataClass ??= globalThis.FormData);
-}
+const hostFormData = hostGlobal("FormData");
+const hostRequest = hostGlobal("Request");
+const hostResponse = hostGlobal("Response");
+const hostHeaders = hostGlobal("Headers");
+const hostReadableStream = hostGlobal("ReadableStream");
+const hostWritableStream = hostGlobal("WritableStream");
+const hostTransformStream = hostGlobal("TransformStream");
+const hostWebSocket = hostGlobal("WebSocket");
 const windowNameElements = new Set(["embed", "form", "img", "object", "iframe", "frame"]);
 const supportedLinkRelationships: ReadonlySet<string> = new Set(["stylesheet"]);
 
@@ -3292,7 +3296,8 @@ function buildWindow(
 
   function requestConstructor(): typeof Request {
     if (requestClass) return requestClass;
-    requestClass = class Request extends globalThis.Request {
+    const HostRequest = hostRequest();
+    requestClass = class Request extends HostRequest {
       constructor(input: Request | string | URL, init?: RequestInit) {
         super(
           input instanceof globalThis.Request ? input : new URL(String(input), baseURL()),
@@ -3313,7 +3318,7 @@ function buildWindow(
         }
       }
       override clone = function (this: Request): Request {
-        const copy = globalThis.Request.prototype.clone.call(this);
+        const copy = HostRequest.prototype.clone.call(this);
         Object.setPrototypeOf(copy, Object.getPrototypeOf(this));
         if (streamingRequests.has(this)) streamingRequests.add(copy);
         const blob = requestBlobs.get(this);
@@ -19388,7 +19393,7 @@ function buildWindow(
           origin: documentOrigin,
           signal: controller.signal,
           DOMException,
-        }) ?? globalThis.WebSocket);
+        }) ?? hostWebSocket());
     }
 
     class WebSocket extends EventTarget {
@@ -20594,19 +20599,19 @@ function buildWindow(
       return requestConstructor();
     }
     get Response() {
-      return globalThis.Response;
+      return hostResponse();
     }
     get Headers() {
-      return globalThis.Headers;
+      return hostHeaders();
     }
     get ReadableStream() {
-      return globalThis.ReadableStream;
+      return hostReadableStream();
     }
     get WritableStream() {
-      return globalThis.WritableStream;
+      return hostWritableStream();
     }
     get TransformStream() {
-      return globalThis.TransformStream;
+      return hostTransformStream();
     }
     get XMLHttpRequest() {
       return xhr().XMLHttpRequest;

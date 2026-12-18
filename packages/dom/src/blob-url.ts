@@ -1,5 +1,8 @@
 // Stores Blob URLs with their creating origin and Window lifetime.
 import { randomUUID } from "node:crypto";
+import { hostGlobal } from "./host-globals.js";
+
+const hostURL = hostGlobal("URL");
 
 type Entry = { blob: Blob; origin: string; owner: Set<string> };
 const entries = new Map<string, Entry>();
@@ -11,7 +14,8 @@ export function createBlobURLs(origin: () => string, closed: () => boolean) {
     const current = origin();
     return entry.origin === current && (current !== "null" || entry.owner === owned);
   }
-  class URL extends globalThis.URL {
+  const HostURL = hostURL();
+  class URL extends HostURL {
     static override createObjectURL(blob: Blob): string {
       if (!(blob instanceof Blob)) throw new TypeError("Expected a Blob");
       if (closed()) throw new TypeError("The Window is closed");
@@ -23,7 +27,7 @@ export function createBlobURLs(origin: () => string, closed: () => boolean) {
     }
     static override revokeObjectURL(value: string): void {
       if (arguments.length === 0) throw new TypeError("Expected a URL");
-      const url = globalThis.URL.parse(String(value));
+      const url = HostURL.parse(String(value));
       if (!url) return;
       const entry = entries.get(url.href);
       if (entry && permits(entry)) {
