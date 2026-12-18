@@ -116,6 +116,7 @@ import {
   syncInlineStyle,
 } from "./styles.js";
 import { hostGlobal } from "./host-globals.js";
+import { exposeInterfaceMembers, exposeInterfaces } from "./interface-members.js";
 import { createMessageChannels } from "./message-channel.js";
 import { createEventHandlers } from "./event-handlers.js";
 import {
@@ -2546,6 +2547,40 @@ const exceptionConstants = Object.fromEntries(
     .filter((name) => name.endsWith("_ERR"))
     .map((name) => [name, Object.getOwnPropertyDescriptor(HostDOMException, name)!]),
 );
+// The CSS interfaces read straight off the styles record; the remaining ones are published through `exposeInterface`.
+const cssInterfaceNames = [
+  "CSSRule",
+  "CSSRuleList",
+  "CSSStyleRule",
+  "CSSNestedDeclarations",
+  "CSSImportRule",
+  "CSSGroupingRule",
+  "CSSConditionRule",
+  "CSSScopeRule",
+  "CSSContainerRule",
+  "CSSSupportsRule",
+  "CSSMediaRule",
+  "CSSPropertyRule",
+  "CSSPositionTryRule",
+  "CSSViewTransitionRule",
+  "CSSFunctionRule",
+  "CSSFontFeatureValuesRule",
+  "CSSFontFaceRule",
+  "CSSKeyframesRule",
+  "CSSKeyframeRule",
+  "CSSMarginRule",
+  "CSSPageRule",
+  "CSSCounterStyleRule",
+  "CSSNamespaceRule",
+  "CSSStartingStyleRule",
+  "CSSLayerBlockRule",
+  "CSSLayerStatementRule",
+  "CSSStyleDeclaration",
+  "StyleSheet",
+  "MediaList",
+  "StyleSheetList",
+  "CSSStyleSheet",
+] as const;
 const hostFormData = hostGlobal("FormData");
 const hostRequest = hostGlobal("Request");
 const hostResponse = hostGlobal("Response");
@@ -3010,7 +3045,10 @@ function buildWindow(
   function styles() {
     if (styleBinding) return styleBinding;
     styleBinding = createStyles({
-      exposeInterface: lazyInterfaces.expose,
+      exposeInterface: (name, real) => {
+        exposeInterfaceMembers(name, real);
+        return lazyInterfaces.expose(name, real);
+      },
       objectPrototype: Object.getPrototypeOf(EventTarget.prototype),
       functionPrototype: Object.getPrototypeOf(EventTarget),
       arrayValues: realmArray.prototype.values,
@@ -3089,6 +3127,7 @@ function buildWindow(
       },
     });
     styleObserves = styleBinding.observes;
+    for (const name of cssInterfaceNames) exposeInterfaceMembers(name, styleBinding[name]);
     return styleBinding;
   }
   const timers = createWindowTimers((handler, args) => {
@@ -3227,52 +3266,54 @@ function buildWindow(
 
   let xhrBindings: ReturnType<typeof createXHR<Document>> | undefined;
   function xhr() {
-    return (xhrBindings ??= createXHR(events, {
-      DOMException,
-      handlers,
-      baseURL,
-      origin: documentOrigin,
-      referrer: () => url.href,
-      isActive: () => !closed,
-      signal: () =>
-        closed ? AbortSignal.abort() : (resourceAbort ??= new AbortController()).signal,
-      request: options.xhr,
-      requestSynchronously: options.xhrSynchronously,
-      resourceTime: () => relativeHighResolutionTime(windowStarted),
-      recordResourceTiming(url, startTime) {
-        if (/^https?:/.test(url)) recordResourceTiming(url, startTime, "xmlhttprequest");
-      },
-      resolveBlob: (url) => blobs().resolve(url)?.blob ?? null,
-      responseBuffer: (bytes) =>
-        bytes instanceof realmArrayBuffer ? bytes : copyBytesToWindow(new Uint8Array(bytes)),
-      parseJSON: realmJSONParse,
-      isDocument(value) {
-        if (typeof value !== "object" || value === null) return false;
-        const node = nodeRecord(value)?.node;
-        return node !== undefined && isDocumentRecord(node);
-      },
-      serializeDocument(value) {
-        if (typeof value !== "object" || value === null) return undefined;
-        const node = nodeRecord(value)?.node;
-        if (!node || !isDocumentRecord(node)) return undefined;
-        const isXML = xmlDocuments.has(node);
-        const markup = isXML
-          ? serializeXML(node.childNodes)
-          : serialize(node, customIsValues && customElementSerialization);
-        return { markup, isXML };
-      },
-      parseDocument({ markup, ...settings }) {
-        try {
-          const record = parseInertDocument(markup, settings);
-          return settings.isXML
-            ? new XMLDocument(token, record, settings)
-            : new Document(token, record, settings);
-        } catch (error) {
-          if (!isXMLParseError(error)) throw error;
-          return null;
-        }
-      },
-    }));
+    return (xhrBindings ??= exposeInterfaces(
+      createXHR(events, {
+        DOMException,
+        handlers,
+        baseURL,
+        origin: documentOrigin,
+        referrer: () => url.href,
+        isActive: () => !closed,
+        signal: () =>
+          closed ? AbortSignal.abort() : (resourceAbort ??= new AbortController()).signal,
+        request: options.xhr,
+        requestSynchronously: options.xhrSynchronously,
+        resourceTime: () => relativeHighResolutionTime(windowStarted),
+        recordResourceTiming(url, startTime) {
+          if (/^https?:/.test(url)) recordResourceTiming(url, startTime, "xmlhttprequest");
+        },
+        resolveBlob: (url) => blobs().resolve(url)?.blob ?? null,
+        responseBuffer: (bytes) =>
+          bytes instanceof realmArrayBuffer ? bytes : copyBytesToWindow(new Uint8Array(bytes)),
+        parseJSON: realmJSONParse,
+        isDocument(value) {
+          if (typeof value !== "object" || value === null) return false;
+          const node = nodeRecord(value)?.node;
+          return node !== undefined && isDocumentRecord(node);
+        },
+        serializeDocument(value) {
+          if (typeof value !== "object" || value === null) return undefined;
+          const node = nodeRecord(value)?.node;
+          if (!node || !isDocumentRecord(node)) return undefined;
+          const isXML = xmlDocuments.has(node);
+          const markup = isXML
+            ? serializeXML(node.childNodes)
+            : serialize(node, customIsValues && customElementSerialization);
+          return { markup, isXML };
+        },
+        parseDocument({ markup, ...settings }) {
+          try {
+            const record = parseInertDocument(markup, settings);
+            return settings.isXML
+              ? new XMLDocument(token, record, settings)
+              : new Document(token, record, settings);
+          } catch (error) {
+            if (!isXMLParseError(error)) throw error;
+            return null;
+          }
+        },
+      }),
+    ));
   }
   function copyBytesToWindow(bytes: Uint8Array): ArrayBuffer {
     const result = new realmArrayBuffer(bytes.length);
@@ -3282,7 +3323,8 @@ function buildWindow(
 
   let fileReaderClass: ReturnType<typeof createFileReader> | undefined;
   function fileReader() {
-    return (fileReaderClass ??= createFileReader({
+    if (fileReaderClass) return fileReaderClass;
+    fileReaderClass = createFileReader({
       events,
       DOMException,
       ProgressEvent: xhr().ProgressEvent,
@@ -3290,7 +3332,9 @@ function buildWindow(
         timers.setTimeout(callback);
       },
       buffer: copyBytesToWindow,
-    }));
+    });
+    exposeInterfaceMembers("FileReader", fileReaderClass);
+    return fileReaderClass;
   }
   let requestClass: typeof Request | undefined;
 
@@ -4771,18 +4815,22 @@ function buildWindow(
   }
 
   function traversal() {
-    return (traversalBinding ??= createTraversal<Node>({ DOMException, lookup: traversalRoot }));
+    return (traversalBinding ??= exposeInterfaces(
+      createTraversal<Node>({ DOMException, lookup: traversalRoot }),
+    ));
   }
 
   const rangeIndex = () => rangeIndexes.get(token);
   let observerBinding: ReturnType<typeof createMutationObservers<Node, NodeList<Node>>> | undefined;
   function observers() {
-    return (observerBinding ??= createMutationObservers({
-      raw,
-      wrap,
-      list: (nodes) => new NodeList(token, nodes.map(wrap)),
-      report: reportRuntimeError,
-    }));
+    return (observerBinding ??= exposeInterfaces(
+      createMutationObservers({
+        raw,
+        wrap,
+        list: (nodes) => new NodeList(token, nodes.map(wrap)),
+        report: reportRuntimeError,
+      }),
+    ));
   }
 
   function clearRemovedFocus(node: Raw.ChildNode): void {
@@ -6466,26 +6514,27 @@ function buildWindow(
     Node.prototype.insertBefore.call(parent, moving, reference ? wrap(reference) : null);
   }
 
+  function characterDataRecord(node: Node): DataNode {
+    const record = raw(node);
+    if (!isCharacterData(record)) throw new TypeError("Expected character data");
+    return record;
+  }
+
   class CharacterData extends Node {
     get nextElementSibling(): Element | null {
-      return adjacentElement(this.dataRecord(), 1);
+      return adjacentElement(characterDataRecord(this), 1);
     }
     get previousElementSibling(): Element | null {
-      return adjacentElement(this.dataRecord(), -1);
+      return adjacentElement(characterDataRecord(this), -1);
     }
     constructor(key: symbol, record: DataNode) {
       super(key, record);
     }
-    protected dataRecord(): DataNode {
-      const record = raw(this);
-      if (!isCharacterData(record)) throw new TypeError("Expected character data");
-      return record;
-    }
     get data(): string {
-      return dataOf(this.dataRecord());
+      return dataOf(characterDataRecord(this));
     }
     set data(value: string) {
-      const node = this.dataRecord();
+      const node = characterDataRecord(this);
       replaceData(node, 0, dataOf(node).length, String(value));
     }
     get length(): number {
@@ -6493,28 +6542,28 @@ function buildWindow(
     }
     substringData(offset: number, count: number): string {
       if (arguments.length < 2) throw new TypeError("An offset and count are required");
-      const data = dataOf(this.dataRecord());
+      const data = dataOf(characterDataRecord(this));
       const start = checkedOffset(offset, data.length);
       return data.slice(start, start + (Number(count) >>> 0));
     }
     appendData(data: string): void {
       if (arguments.length < 1) throw new TypeError("Data is required");
-      const node = this.dataRecord();
+      const node = characterDataRecord(this);
       replaceData(node, dataOf(node).length, 0, String(data));
     }
     insertData(offset: number, data: string): void {
       if (arguments.length < 2) throw new TypeError("An offset and data are required");
-      const node = this.dataRecord();
+      const node = characterDataRecord(this);
       replaceData(node, checkedOffset(offset, dataOf(node).length), 0, String(data));
     }
     deleteData(offset: number, count: number): void {
       if (arguments.length < 2) throw new TypeError("An offset and count are required");
-      const node = this.dataRecord();
+      const node = characterDataRecord(this);
       replaceData(node, checkedOffset(offset, dataOf(node).length), Number(count) >>> 0, "");
     }
     replaceData(offset: number, count: number, data: string): void {
       if (arguments.length < 3) throw new TypeError("An offset, count, and data are required");
-      const node = this.dataRecord();
+      const node = characterDataRecord(this);
       replaceData(
         node,
         checkedOffset(offset, dataOf(node).length),
@@ -6523,16 +6572,16 @@ function buildWindow(
       );
     }
     before(...nodes: (Node | string)[]): void {
-      editSiblings(this, this.dataRecord(), "before", nodes);
+      editSiblings(this, characterDataRecord(this), "before", nodes);
     }
     after(...nodes: (Node | string)[]): void {
-      editSiblings(this, this.dataRecord(), "after", nodes);
+      editSiblings(this, characterDataRecord(this), "after", nodes);
     }
     replaceWith(...nodes: (Node | string)[]): void {
-      editSiblings(this, this.dataRecord(), "replace", nodes);
+      editSiblings(this, characterDataRecord(this), "replace", nodes);
     }
     remove(): void {
-      const record = this.dataRecord();
+      const record = characterDataRecord(this);
       if (record.parentNode) wrap(record.parentNode).removeChild(this);
     }
   }
@@ -6549,7 +6598,7 @@ function buildWindow(
     }
     splitText(offset: number): Text {
       if (arguments.length < 1) throw new TypeError("An offset is required");
-      const node = this.dataRecord();
+      const node = characterDataRecord(this);
       const data = dataOf(node);
       const start = checkedOffset(offset, data.length);
       const remainder = owned(new Text(data.slice(start)), ownerRecord(node));
@@ -6564,7 +6613,7 @@ function buildWindow(
       return remainder;
     }
     get wholeText(): string {
-      const node = this.dataRecord();
+      const node = characterDataRecord(this);
       const siblings = node.parentNode?.childNodes;
       if (!siblings) return dataOf(node);
       let index = positionOf(siblings, node);
@@ -6594,7 +6643,7 @@ function buildWindow(
   }
   class ProcessingInstruction extends CharacterData {
     get target(): string {
-      const special = xmlSpecial(this.dataRecord());
+      const special = xmlSpecial(characterDataRecord(this));
       return special?.kind === "instruction" ? special.target : "";
     }
   }
@@ -9399,8 +9448,8 @@ function buildWindow(
   function installInternalsAria(): void {
     if (didInstallInternalsAria) return;
     Object.defineProperties(ElementInternals.prototype, internalsAriaDescriptors);
-    Object.defineProperty(ElementInternals.prototype, "states", { enumerable: true });
     installAriaReferences(ElementInternals.prototype, true);
+    exposeInterfaceMembers("ElementInternals", ElementInternals);
     didInstallInternalsAria = true;
   }
 
@@ -12012,9 +12061,11 @@ function buildWindow(
 
   let fileLists: ReturnType<typeof createFileLists> | undefined;
   function filesAPI() {
-    return (fileLists ??= createFileLists((callback) => {
-      timers.setTimeout(callback);
-    }, DOMException));
+    return (fileLists ??= exposeInterfaces(
+      createFileLists((callback) => {
+        timers.setTimeout(callback);
+      }, DOMException),
+    ));
   }
   function filesFor(node: Raw.Element): InputFileList {
     let files = inputFiles.get(node);
@@ -17927,43 +17978,45 @@ function buildWindow(
 
   let xpathBinding: ReturnType<typeof createXPath<Node>> | undefined;
   function xpath() {
-    return (xpathBinding ??= createXPath<Node>({
-      Exception: DOMException,
-      isNode: (node): node is Node =>
-        typeof node === "object" && node !== null && records.has(node),
-      isHTML: (node) => !xmlDocumentFor(raw(node)),
-      reportResolverError: (resolver, error) =>
-        reportCallbackException(resolver, error, reportRuntimeError),
-      makeTypeError(message) {
-        const Exception: TypeErrorConstructor = Reflect.get(window, "TypeError") ?? TypeError;
-        return new Exception(message);
-      },
-      nodeName(node) {
-        const attr = attrRecords?.get(node);
-        if (attr) {
+    return (xpathBinding ??= exposeInterfaces(
+      createXPath<Node>({
+        Exception: DOMException,
+        isNode: (node): node is Node =>
+          typeof node === "object" && node !== null && records.has(node),
+        isHTML: (node) => !xmlDocumentFor(raw(node)),
+        reportResolverError: (resolver, error) =>
+          reportCallbackException(resolver, error, reportRuntimeError),
+        makeTypeError(message) {
+          const Exception: TypeErrorConstructor = Reflect.get(window, "TypeError") ?? TypeError;
+          return new Exception(message);
+        },
+        nodeName(node) {
+          const attr = attrRecords?.get(node);
+          if (attr) {
+            return {
+              namespace: attr.namespace || null,
+              localName: attr.name,
+              attribute: true,
+              htmlOwner: attrOwners?.get(node)?.namespaceURI === html.NS.HTML,
+            };
+          }
+          const record = nodeRecord(node)?.node;
+          if (!record || !tree.isElementNode(record)) return undefined;
           return {
-            namespace: attr.namespace || null,
-            localName: attr.name,
-            attribute: true,
-            htmlOwner: attrOwners?.get(node)?.namespaceURI === html.NS.HTML,
+            namespace: record.namespaceURI || null,
+            localName: elementLocalName(record),
+            attribute: false,
+            htmlOwner: record.namespaceURI === html.NS.HTML,
           };
-        }
-        const record = nodeRecord(node)?.node;
-        if (!record || !tree.isElementNode(record)) return undefined;
-        return {
-          namespace: record.namespaceURI || null,
-          localName: elementLocalName(record),
-          attribute: false,
-          htmlOwner: record.namespaceURI === html.NS.HTML,
-        };
-      },
-      shadowRoot(node) {
-        const root = treeRoot(attrOwners?.get(node) ?? raw(node));
-        return shadowHosts.has(root) ? wrap(root) : undefined;
-      },
-      xmlLanguage: xpathXMLLanguage,
-      observeVersion: (node) => observeXPathVersion(actualOwnerRecord(raw(node))),
-    }));
+        },
+        shadowRoot(node) {
+          const root = treeRoot(attrOwners?.get(node) ?? raw(node));
+          return shadowHosts.has(root) ? wrap(root) : undefined;
+        },
+        xmlLanguage: xpathXMLLanguage,
+        observeVersion: (node) => observeXPathVersion(actualOwnerRecord(raw(node))),
+      }),
+    ));
   }
 
   function documentNamedWrapper(target: Node, owner: Raw.Document): Node {
@@ -19352,21 +19405,23 @@ function buildWindow(
 
   let historyBinding: ReturnType<typeof createHistory> | undefined;
   function navigation() {
-    return (historyBinding ??= createHistory({
-      readURL: () => url,
-      readBaseURL: baseURL,
-      parseURL: (value, base) => parseDocumentURL({ value, base, encoding: documentEncoding() }),
-      activate: (next) => {
-        url = next;
-      },
-      dispatchTraversal: dispatchHistoryEvents,
-      reload: () => getLocation().reload(),
-      Exception: DOMException,
-      isClosed: () => closed,
-      queueTraversal: (callback) => {
-        timers.setTimeout(callback);
-      },
-    }));
+    return (historyBinding ??= exposeInterfaces(
+      createHistory({
+        readURL: () => url,
+        readBaseURL: baseURL,
+        parseURL: (value, base) => parseDocumentURL({ value, base, encoding: documentEncoding() }),
+        activate: (next) => {
+          url = next;
+        },
+        dispatchTraversal: dispatchHistoryEvents,
+        reload: () => getLocation().reload(),
+        Exception: DOMException,
+        isClosed: () => closed,
+        queueTraversal: (callback) => {
+          timers.setTimeout(callback);
+        },
+      }),
+    ));
   }
 
   function callSocketTransport<T>(operation: () => T): T {
@@ -19542,14 +19597,16 @@ function buildWindow(
 
   let channelInterfaces: ReturnType<typeof createMessageChannels> | undefined;
   function channels(): ReturnType<typeof createMessageChannels> {
-    return (channelInterfaces ??= createMessageChannels({
-      events,
-      handlers,
-      DOMException,
-      TypeError: context ? Reflect.get(context, "TypeError") : TypeError,
-      isClosed: () => closed,
-      ...(context ? { realm: context } : {}),
-    }));
+    return (channelInterfaces ??= exposeInterfaces(
+      createMessageChannels({
+        events,
+        handlers,
+        DOMException,
+        TypeError: context ? Reflect.get(context, "TypeError") : TypeError,
+        isClosed: () => closed,
+        ...(context ? { realm: context } : {}),
+      }),
+    ));
   }
 
   function closeWindow(): void {
@@ -19582,7 +19639,7 @@ function buildWindow(
 
   let pluginInterfaces: ReturnType<typeof createNavigatorPlugins> | undefined;
   function navigatorPlugins() {
-    return (pluginInterfaces ??= createNavigatorPlugins());
+    return (pluginInterfaces ??= exposeInterfaces(createNavigatorPlugins()));
   }
 
   const navigatorKey = Symbol();
@@ -19761,24 +19818,26 @@ function buildWindow(
 
   let storageBinding: ReturnType<typeof createStorage> | undefined;
   function storage() {
-    return (storageBinding ??= createStorage({
-      origin: windowOrigin,
-      href: initialDocumentURL,
-      notify(change) {
-        timers.setTimeout(() => {
-          if (closed) return;
-          window.dispatchEvent(
-            events.trusted(
-              new StorageEvent("storage", { ...change, storageArea: storage().get(change.kind) }),
-            ),
-          );
-        });
-      },
-      quota: options.storageQuota ?? 5_000_000,
-      QuotaExceededError,
-      areas: sharedAreas(),
-      subscription: frameStorage,
-    }));
+    return (storageBinding ??= exposeInterfaces(
+      createStorage({
+        origin: windowOrigin,
+        href: initialDocumentURL,
+        notify(change) {
+          timers.setTimeout(() => {
+            if (closed) return;
+            window.dispatchEvent(
+              events.trusted(
+                new StorageEvent("storage", { ...change, storageArea: storage().get(change.kind) }),
+              ),
+            );
+          });
+        },
+        quota: options.storageQuota ?? 5_000_000,
+        QuotaExceededError,
+        areas: sharedAreas(),
+        subscription: frameStorage,
+      }),
+    ));
   }
 
   function windowStorage(kind: "local" | "session") {
@@ -20827,10 +20886,12 @@ function buildWindow(
     readonly HTMLAreaElement = HTMLAreaElement;
     readonly HTMLMapElement = HTMLMapElement;
     get AbortController() {
-      return (abortInterfaces ??= events.createAbortInterfaces(timers.setTimeout)).AbortController;
+      return (abortInterfaces ??= exposeInterfaces(events.createAbortInterfaces(timers.setTimeout)))
+        .AbortController;
     }
     get AbortSignal() {
-      return (abortInterfaces ??= events.createAbortInterfaces(timers.setTimeout)).AbortSignal;
+      return (abortInterfaces ??= exposeInterfaces(events.createAbortInterfaces(timers.setTimeout)))
+        .AbortSignal;
     }
     readonly HTMLScriptElement = HTMLScriptElement;
     readonly HTMLHtmlElement = HTMLHtmlElement;
@@ -21113,16 +21174,12 @@ function buildWindow(
       UnsupportedWindowMethods {}
 
   nodeHandlerTables.set(token, { handlers, ownerRecord });
-  Object.defineProperty(Element.prototype, "webkitMatchesSelector", { enumerable: true });
-  Object.defineProperty(CharacterData.prototype, "previousElementSibling", { enumerable: true });
-  Object.defineProperty(CharacterData.prototype, "nextElementSibling", { enumerable: true });
-  Object.defineProperty(HTMLIFrameElement.prototype, "getSVGDocument", { enumerable: true });
+  Object.defineProperty(DOMRectReadOnly, "fromRect", { enumerable: true });
+  Object.defineProperty(DOMRect, "fromRect", { enumerable: true });
   if (options.jsdomCompatibility) {
     Reflect.deleteProperty(HTMLElement.prototype, "inert");
     Reflect.deleteProperty(WindowMembers.prototype, "matchMedia");
   }
-  Object.defineProperty(HTMLElement.prototype, "nonce", { enumerable: true });
-  Object.defineProperty(SVGElement.prototype, "nonce", { enumerable: true });
   installInterfaceTable(HTMLElement.prototype, globalHandlerDescriptors);
   installInterfaceTable(SVGElement.prototype, globalHandlerDescriptors);
   installInterfaceTable(Document.prototype, documentHandlerDescriptors);
@@ -21160,7 +21217,14 @@ function buildWindow(
     options.runScripts === undefined
       ? null
       : createScriptRealm(Window.prototype, reportRuntimeError);
+  // A script realm's global already holds the language's own constructors; those are not interfaces.
+  const intrinsicNames = context ? new Set(Object.getOwnPropertyNames(context)) : undefined;
   const window: Window = construct(WindowMembers, context ? [context] : [], Window) as Window;
+  for (const name of Object.getOwnPropertyNames(window)) {
+    const initial = name.charCodeAt(0);
+    if (initial < 65 || initial > 90 || intrinsicNames?.has(name)) continue;
+    exposeInterfaceMembers(name, Reflect.get(window, name));
+  }
   Object.setPrototypeOf(
     DOMException.prototype,
     (context ? Reflect.get(context, "Error") : Error).prototype,
@@ -21303,6 +21367,29 @@ function buildWindow(
   });
   Object.defineProperty(window, "Image", { value: Image, configurable: true, writable: true });
   Object.defineProperty(window, "Audio", { value: Audio, configurable: true, writable: true });
+  exposeInterfaces({
+    DOMTokenList,
+    HTMLMarqueeElement,
+    SVGElement,
+    SVGGraphicsElement,
+    SVGStringList,
+    SVGSVGElement,
+    SVGNumber,
+    SVGRect,
+    SVGAnimatedRect,
+    SVGPreserveAspectRatio,
+    SVGAnimatedPreserveAspectRatio,
+    SVGAnimatedString,
+    SVGDefsElement,
+    SVGGElement,
+    SVGSwitchElement,
+    SVGSymbolElement,
+    SVGDescElement,
+    SVGMetadataElement,
+    SVGTitleElement,
+    BarProp,
+    External,
+  });
   const realmArray: ArrayConstructor = context ? Reflect.get(context, "Array") : Array;
   Object.defineProperty(HTMLSelectElement.prototype, Symbol.iterator, {
     value: realmArray.prototype.values,

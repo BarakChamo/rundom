@@ -1969,6 +1969,9 @@ export function createEvents(
       value: "AbortController",
       configurable: true,
     });
+    for (const name of ["abort", "timeout", "any"]) {
+      Object.defineProperty(AbortSignal, name, { enumerable: true });
+    }
     eventContexts.set(AbortSignal.prototype, eventContext);
     steppedSignalPrototypes.add(AbortSignal.prototype);
     return { AbortController, AbortSignal };
