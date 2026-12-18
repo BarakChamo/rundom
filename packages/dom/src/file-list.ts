@@ -58,13 +58,17 @@ export function createFileLists(
       if (arguments.length === 0) throw new TypeError("Expected an index");
       return storeOf(this).read()[Number(index) >>> 0] ?? null;
     }
-    *[Symbol.iterator](): IterableIterator<File> {
-      yield* storeOf(this).read();
-    }
+    declare [Symbol.iterator]: () => ArrayIterator<File>;
     get [Symbol.toStringTag](): string {
       return "FileList";
     }
   }
+  // WebIDL gives an indexed interface Array's own iterator, which reads length and indices and needs no brand.
+  Object.defineProperty(FileList.prototype, Symbol.iterator, {
+    value: Array.prototype[Symbol.iterator],
+    writable: true,
+    configurable: true,
+  });
 
   function storeOf(list: FileList): Files {
     const store = fileStores.get(list);

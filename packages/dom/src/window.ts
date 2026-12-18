@@ -10989,7 +10989,10 @@ function buildWindow(
         return property(key) === undefined && Reflect.set(target, key, value, receiver);
       },
       defineProperty(_target, key, descriptor) {
-        return property(key) === undefined && Reflect.defineProperty(target, key, descriptor);
+        const named = property(key);
+        if (named === undefined) return Reflect.defineProperty(target, key, descriptor);
+        // Suites written for jsdom, which has no named properties, define the control by hand: a no-op here.
+        return descriptor.value === named && descriptor.configurable !== false;
       },
       deleteProperty(_target, key) {
         return property(key) === undefined && Reflect.deleteProperty(target, key);
