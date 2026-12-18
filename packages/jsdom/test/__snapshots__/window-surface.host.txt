@@ -1378,8 +1378,8 @@ NamedNodeMap.prototype [[Prototype]]=Object.prototype
   setNamedItemNS: data ecw fn("setNamedItemNS",1,own)
   removeNamedItem: data ecw fn("removeNamedItem",1,own)
   removeNamedItemNS: data ecw fn("removeNamedItemNS",2,own)
-  Symbol(Symbol.iterator): data -cw fn("[Symbol.iterator]",0,own)
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
+  Symbol(Symbol.iterator): data -cw fn("values",0,shared)
 HTMLElement [[Prototype]]=Element
   length: data -c- number:0
   name: data -c- string:HTMLElement
@@ -2241,6 +2241,7 @@ HTMLFormElement.prototype [[Prototype]]=HTMLElement.prototype
   reportValidity: data ecw fn("reportValidity",0,own)
   submit: data ecw fn("submit",0,own)
   requestSubmit: data ecw fn("requestSubmit",0,own)
+  Symbol(Symbol.iterator): data -cw fn("values",0,shared)
   Symbol(Symbol.toStringTag): data -c- string:HTMLFormElement
 HTMLFieldSetElement [[Prototype]]=HTMLElement
   length: data -c- number:0
@@ -3292,6 +3293,7 @@ SVGStringList.prototype [[Prototype]]=Object.prototype
   removeItem: data ecw fn("removeItem",1,own)
   appendItem: data ecw fn("appendItem",1,own)
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
+  Symbol(Symbol.iterator): data -cw fn("values",0,shared)
 SVGSVGElement [[Prototype]]=SVGGraphicsElement
   length: data -c- number:0
   name: data -c- string:SVGSVGElement

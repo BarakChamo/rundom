@@ -27,6 +27,20 @@ export function exposeInterfaceMembers(name: string, constructor: unknown): void
   }
 }
 
+/**
+ * Gives interfaces with indexed properties Array's own iterator, as WebIDL does: it reads `length` and the
+ * indices at every step, so iteration stays live and needs no brand.
+ */
+export function iterateAsArray(...interfaces: { prototype: object }[]): void {
+  for (const { prototype } of interfaces) {
+    Object.defineProperty(prototype, Symbol.iterator, {
+      value: Array.prototype[Symbol.iterator],
+      writable: true,
+      configurable: true,
+    });
+  }
+}
+
 /** Marks the members of every interface in a record of lazily built interfaces and returns the record. */
 export function exposeInterfaces<Interfaces extends object>(interfaces: Interfaces): Interfaces {
   for (const [name, value] of Object.entries(interfaces)) exposeInterfaceMembers(name, value);

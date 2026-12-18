@@ -116,7 +116,7 @@ import {
   syncInlineStyle,
 } from "./styles.js";
 import { hostGlobal } from "./host-globals.js";
-import { exposeInterfaceMembers, exposeInterfaces } from "./interface-members.js";
+import { exposeInterfaceMembers, exposeInterfaces, iterateAsArray } from "./interface-members.js";
 import { createMessageChannels } from "./message-channel.js";
 import { createEventHandlers } from "./event-handlers.js";
 import {
@@ -7084,19 +7084,12 @@ function buildWindow(
     removeNamedItemNS(namespace: string | null, localName: string): Attr {
       return detachAttribute(mapOwner(this), this.getNamedItemNS(namespace, localName));
     }
-    *[Symbol.iterator](): IterableIterator<Attr> {
-      const owner = mapOwner(this);
-      const record = element(owner);
-      // Exposing an Attr can detach the shared array. Each step reads the live membership.
-      for (let index = 0; index < record.attrs.length; index++) {
-        const attr = record.attrs[index];
-        if (attr) yield wrapAttribute(attr, owner);
-      }
-    }
+    declare [Symbol.iterator]: () => ArrayIterator<Attr>;
     get [Symbol.toStringTag](): string {
       return "NamedNodeMap";
     }
   }
+  iterateAsArray(NamedNodeMap);
 
   function childElements(node: Node, owner: Raw.ParentNode): HTMLCollection {
     let list = elementLists.get(node);
@@ -8967,6 +8960,7 @@ function buildWindow(
       return "SVGStringList";
     }
   }
+  iterateAsArray(SVGStringList);
 
   class SVGGraphicsElement extends SVGElement {
     #extensions: SVGStringList | undefined;
@@ -11487,6 +11481,7 @@ function buildWindow(
       }
     }
   }
+  iterateAsArray(HTMLFormElement);
 
   class HTMLButtonElement extends HTMLElement {
     constructor(

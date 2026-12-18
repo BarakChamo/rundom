@@ -93,6 +93,7 @@ import { queryDependsOnTreeOrFocus, queryDependsOnlyOnTree } from "./query-index
 import { elementLocalName, xmlSpecial } from "./xml.js";
 import { createSlotTable } from "./slot-table.js";
 import { missingAliases } from "./css-aliases.js";
+import { iterateAsArray } from "./interface-members.js";
 
 const require = createRequire(import.meta.url);
 // State pseudo-classes whose answer changes only when a revision does, so frames may certify past
@@ -3278,24 +3279,12 @@ function createRuleInterfaces(
       if (arguments.length === 0) throw new TypeError("A CSS rule index is required");
       return rules[+index >>> 0]?.view ?? null;
     }
-    [Symbol.iterator](): IterableIterator<StyleRule> {
-      const rules = members(this);
-      // Array iteration stays live and retains its intrinsic iterator brand.
-      return arrayValues.call(
-        new Proxy(rules, {
-          get(target, property, receiver) {
-            const index = sheetIndex(property);
-            return index === undefined
-              ? Reflect.get(target, property, receiver)
-              : target[index]?.view;
-          },
-        }),
-      );
-    }
+    declare [Symbol.iterator]: () => ArrayIterator<StyleRule>;
     get [Symbol.toStringTag](): string {
       return "CSSRuleList";
     }
   }
+  iterateAsArray(CSSRuleList);
 
   class CSSRule<Kind extends number = number> {
     static readonly STYLE_RULE = 1;
@@ -3556,6 +3545,7 @@ function createRuleInterfaces(
       return "CSSKeyframesRule";
     }
   }
+  iterateAsArray(CSSKeyframesRule);
 
   class CSSCounterStyleRule extends CSSRule<11> implements CounterStyleRule {
     #rule: CounterStyleRule;
@@ -7232,6 +7222,7 @@ export function createStyles(input: {
       this.mediaText = state.queries.filter((query) => query !== entry).join(", ");
     }
   }
+  iterateAsArray(MediaList);
 
   const styleSheetKey = Symbol();
   class StyleSheet {
@@ -7910,18 +7901,12 @@ export function createStyles(input: {
       const position = +index >>> 0;
       return exposeSheet(listEntries(this)[position]?.sheet ?? null);
     }
-    *[Symbol.iterator](): IterableIterator<Sheet> {
-      // Re-read the index after each yield so mutations between next() calls remain visible.
-      for (let index = 0; ; index++) {
-        const entry = listEntries(this)[index];
-        if (!entry) return;
-        yield exposeSheet(entry.sheet);
-      }
-    }
+    declare [Symbol.iterator]: () => ArrayIterator<Sheet>;
     get [Symbol.toStringTag](): string {
       return "StyleSheetList";
     }
   }
+  iterateAsArray(StyleSheetList);
 
   function list(root: Raw.ParentNode): StyleSheetList {
     let existing = styleSheetLists.get(root);
