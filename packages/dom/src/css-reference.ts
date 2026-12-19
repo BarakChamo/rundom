@@ -1,4 +1,5 @@
 // Loads the pinned upstream CSS grammar on demand for declarations outside cssstyle's coverage.
+import { remembered } from "./bounded-cache.js";
 import { createRequire } from "node:module";
 
 import {
@@ -154,18 +155,25 @@ export function serializeDeclarationBlock(
   text: string,
   pending?: ReadonlyMap<string, ShorthandSource>,
 ): string {
-  const direct = pending?.size ? undefined : directDeclarationBlock(text);
+  if (pending?.size) {
+    return detachedDeclaration(
+      parseBlock(text).declarations.map(
+        (declaration) => pending.get(declaration.name)?.declaration ?? declaration,
+      ),
+    ).cssText;
+  }
+  const direct = directDeclarationBlock(text);
   if (direct !== undefined) return direct;
-  const { declarations } = parseBlock(text);
-  return detachedDeclaration(
-    pending?.size
-      ? declarations.map((declaration) => {
-          const source = pending.get(declaration.name);
-          return source?.declaration ?? declaration;
-        })
-      : declarations,
-  ).cssText;
+  return remembered(
+    serializedBlocks,
+    text,
+    2048,
+    () => detachedDeclaration(parseBlock(text).declarations).cssText,
+  );
 }
+// Every write to an inline style serializes its whole block, and a framework writes the same blocks
+// again on each render; the result depends on the text alone.
+const serializedBlocks = new Map<string, string>();
 
 // One `name: value[ !important];` entry of a block RunDOM wrote itself; values hold at most one
 // level of parentheses and no strings, escapes or semicolons.

@@ -93,6 +93,7 @@ import { queryDependsOnTreeOrFocus, queryDependsOnlyOnTree } from "./query-index
 import { elementLocalName, xmlSpecial } from "./xml.js";
 import { createSlotTable } from "./slot-table.js";
 import { missingAliases } from "./css-aliases.js";
+import { remembered } from "./bounded-cache.js";
 import { iterateAsArray } from "./interface-members.js";
 
 const require = createRequire(import.meta.url);
@@ -819,7 +820,12 @@ function cssLayers(value: string): string[][] {
   }
 }
 
-function cssLayerValues(value: string): string[] {
+// Serializing a block with a background splits each background longhand into layers on every read.
+const layerValues = new Map<string, readonly string[]>();
+function cssLayerValues(value: string): readonly string[] {
+  return remembered(layerValues, value, 1024, () => splitLayerValues(value));
+}
+function splitLayerValues(value: string): string[] {
   const { parse }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
   const ast = parse(value, { context: "value", positions: true });
   if (ast.type !== "Value") return [];
@@ -1569,7 +1575,31 @@ function createDeclarationInterface(key: symbol) {
     }
   }
 
+  // A block's text is re-serialized after every write and repeats across renders; splicing a shorthand
+  // into it depends only on these strings.
+  const splicedBlocks = new Map<string, string>();
   function serializeOutline(text: string, shorthand: string, priority: string): string {
+    return remembered(splicedBlocks, `o${priority}\0${shorthand}\0${text}`, 2048, () =>
+      spliceOutline(text, shorthand, priority),
+    );
+  }
+  /** Replaces the block's physical border declarations with `declared` at the first one; "" when it has none. */
+  function spliceBorder(text: string, declared: string): string {
+    const { parse }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
+    const ast = parse(text, { context: "declarationList", parseValue: false, positions: true });
+    if (ast.type !== "DeclarationList") return "";
+    const output: string[] = [];
+    let emitted = false;
+    for (const node of ast.children) {
+      if (node.type !== "Declaration" || !node.loc) continue;
+      if (isPhysicalBorder(node.property)) {
+        if (!emitted) output.push(declared);
+        emitted = true;
+      } else output.push(text.slice(node.loc.start.offset, node.loc.end.offset) + ";");
+    }
+    return emitted ? output.join(" ") : "";
+  }
+  function spliceOutline(text: string, shorthand: string, priority: string): string {
     const { parse }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
     const list = parse(text, { context: "declarationList", parseValue: false, positions: true });
     if (list.type !== "DeclarationList") return text;
@@ -1786,27 +1816,18 @@ function createDeclarationInterface(key: symbol) {
           mixedParts && uniformPriority
             ? border.toSorted((left, right) => position(left.property) - position(right.property))
             : border;
-        const { parse }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
-        const ast = parse(text, { context: "declarationList", parseValue: false, positions: true });
-        if (ast.type === "DeclarationList") {
-          const output: string[] = [];
-          let emitted = false;
-          for (const node of ast.children) {
-            if (node.type !== "Declaration" || !node.loc) continue;
-            if (isPhysicalBorder(node.property)) {
-              if (!emitted)
-                for (const entry of ordered)
-                  output.push(
-                    `${entry.property}: ${entry.value}${entry.priority ? " !important" : ""};`,
-                  );
-              emitted = true;
-            } else output.push(text.slice(node.loc.start.offset, node.loc.end.offset) + ";");
-          }
-          if (emitted) {
-            text = output.join(" ");
-            if (this._values.has("border-image") && /(?:^|; )border-image-source:/.test(text))
-              text = serializeDeclarationBlock(text);
-          }
+        const declared = ordered
+          .map(
+            (entry) => `${entry.property}: ${entry.value}${entry.priority ? " !important" : ""};`,
+          )
+          .join(" ");
+        const spliced = remembered(splicedBlocks, `b${declared}\0${text}`, 2048, () =>
+          spliceBorder(text, declared),
+        );
+        if (spliced) {
+          text = spliced;
+          if (this._values.has("border-image") && /(?:^|; )border-image-source:/.test(text))
+            text = serializeDeclarationBlock(text);
         }
       }
       if (!super.getPropertyValue("outline-width") || super.getPropertyValue("outline"))
@@ -2620,6 +2641,20 @@ function createDeclarationInterface(key: symbol) {
         );
       if (text && importance && importance !== "important") return;
       let ordered = orderedStyles.get(this);
+      // Frameworks rewrite whole style objects: a plain longhand already holding this exact value and
+      // priority would serialize to the same block, so nothing is written or published.
+      if (
+        text &&
+        this._onChange &&
+        !ordered &&
+        this._values.get(name) === text &&
+        (this._priorities.get(name) ?? "") === importance &&
+        !(plainNameKind(name) & (plainShorthand | plainGeneral)) &&
+        !/[("'\\]/.test(text) &&
+        !shorthandSources?.get(this)?.size &&
+        !calculationSources?.get(this)?.size
+      )
+        return;
       if (!ordered && this._onChange && logicalBoxName.test(name)) {
         ordered = orderedDeclaration(this.cssText);
         orderedStyles.set(this, ordered);
