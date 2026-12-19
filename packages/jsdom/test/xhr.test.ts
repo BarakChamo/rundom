@@ -281,7 +281,7 @@ it("sends a snapshot of FormData as multipart bytes with its generated boundary"
   await once(server, "listening");
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Expected a TCP address");
-  const { window } = new JSDOM("", { url: `http://127.0.0.1:${address.port}/` });
+  const { window } = new JSDOM("", { exposeFetch: true, url: `http://127.0.0.1:${address.port}/` });
   try {
     const data = new window.FormData();
     data.append("name", "first\nsecond");
@@ -331,7 +331,7 @@ it("fetches relative URLs with multipart uploads, cookies, and redirect metadata
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Expected a TCP address");
   const origin = `http://127.0.0.1:${address.port}`;
-  const { window } = new JSDOM("", { url: `${origin}/page` });
+  const { window } = new JSDOM("", { exposeFetch: true, url: `${origin}/page` });
   try {
     const data = new window.FormData();
     data.append("upload", new window.File(["bytes"], "example.txt"));
@@ -366,7 +366,7 @@ it("filters cross-origin fetch responses and honors an aborted request", async (
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Expected a TCP address");
   const endpoint = `http://127.0.0.1:${address.port}`;
-  const { window } = new JSDOM("", { url: "https://origin.test/" });
+  const { window } = new JSDOM("", { exposeFetch: true, url: "https://origin.test/" });
   try {
     const cors = await window.fetch(`${endpoint}/cors`);
     expect(cors.type).toBe("cors");
@@ -400,7 +400,7 @@ it("exposes fetch headers and body chunks before the server finishes", async () 
   await once(server, "listening");
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Expected a TCP address");
-  const { window } = new JSDOM("", { url: `http://127.0.0.1:${address.port}/` });
+  const { window } = new JSDOM("", { exposeFetch: true, url: `http://127.0.0.1:${address.port}/` });
   try {
     const response = await window.fetch("/stream", { signal: AbortSignal.timeout(1000) });
     expect(response.headers.get("x-stream")).toBe("yes");
@@ -429,7 +429,7 @@ it("rejects a pending fetch body read with the abort reason after headers", asyn
   await once(server, "listening");
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Expected a TCP address");
-  const { window } = new JSDOM("", { url: `http://127.0.0.1:${address.port}/` });
+  const { window } = new JSDOM("", { exposeFetch: true, url: `http://127.0.0.1:${address.port}/` });
   try {
     const controller = new AbortController();
     const response = await window.fetch("/stream", { signal: controller.signal });
@@ -457,7 +457,7 @@ it("uploads the first fetch request chunk before the producer closes", async () 
   await once(server, "listening");
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Expected a TCP address");
-  const { window } = new JSDOM("", { url: `http://127.0.0.1:${address.port}/` });
+  const { window } = new JSDOM("", { exposeFetch: true, url: `http://127.0.0.1:${address.port}/` });
   try {
     const body = new window.ReadableStream<Uint8Array>({
       start(controller) {
@@ -495,6 +495,7 @@ it("replays buffered fetch bodies on 307, rejects streamed replay, and follows 3
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Expected a TCP address");
   const { window } = new JSDOM("", {
+    exposeFetch: true,
     url: `http://127.0.0.1:${address.port}/`,
     resources: {
       interceptors: [
@@ -565,8 +566,8 @@ it("reads blobs with trusted progress events and supports reuse after abort", as
 });
 
 it("captures Blob URLs in Request and XHR before revocation and blocks foreign origins", async () => {
-  const { window } = new JSDOM("", { url: "https://files.test/" });
-  const foreign = new JSDOM("", { url: "https://other.test/" }).window;
+  const { window } = new JSDOM("", { exposeFetch: true, url: "https://files.test/" });
+  const foreign = new JSDOM("", { exposeFetch: true, url: "https://other.test/" }).window;
   try {
     const url = window.URL.createObjectURL(new window.Blob(["payload"], { type: "text/plain" }));
     expect(new window.URL(url).origin).toBe("https://files.test");
@@ -595,7 +596,7 @@ it("captures Blob URLs in Request and XHR before revocation and blocks foreign o
 });
 
 it("reads Blob ranges synchronously and throws NetworkError for invalid ranges", () => {
-  const { window } = new JSDOM("", { url: "https://files.test/" });
+  const { window } = new JSDOM("", { exposeFetch: true, url: "https://files.test/" });
   try {
     const url = window.URL.createObjectURL(new window.Blob(["payload"], { type: "text/plain" }));
     const xhr = new window.XMLHttpRequest();

@@ -34,6 +34,8 @@ type Options = {
   beforeParse?: (window: ReturnType<typeof createWindow>["window"]) => void;
   virtualConsole?: VirtualConsole;
   pretendToBeVisual?: boolean;
+  /** Not a jsdom option: puts `fetch`, `Request` and `Response` on the Window, which has none by default. */
+  exposeFetch?: boolean;
   storageQuota?: number;
   contentType?: string;
   cookieJar?: BaseCookieJar;
@@ -244,6 +246,7 @@ export class JSDOM {
       includeNodeLocations: this.#includeNodeLocations,
       emitConsole: (method, args) => this.virtualConsole.emit(method, ...args),
       pretendToBeVisual: Boolean(options.pretendToBeVisual),
+      exposeFetch: Boolean(options.exposeFetch),
       ...(options.storageQuota === undefined ? {} : { storageQuota: Number(options.storageQuota) }),
       reportInvalidImport: (url, base, cause) => {
         const error = new Error(

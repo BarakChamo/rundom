@@ -52,7 +52,7 @@ describe("Window.close", () => {
       const { JSDOM } = require(${JSON.stringify(entry)});
       process.on("uncaughtException", (error) => { console.log("uncaught: " + error.message); });
       (async () => {
-        const { window } = new JSDOM("", { url: "http://localhost/" });
+        const { window } = new JSDOM("", { url: "http://localhost/", exposeFetch: true });
         const response = await window.fetch("data:text/plain,hello");
         // When: the window closes
         window.close();

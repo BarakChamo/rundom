@@ -480,6 +480,8 @@ type SocketConstructor = {
 
 type WindowSettings = {
   jsdomCompatibility?: boolean;
+  /** Keeps `fetch`, `Request` and `Response` on a `jsdomCompatibility` Window, which otherwise has none, as on jsdom. */
+  exposeFetch?: boolean;
   lastModifiedMs?: number | undefined;
   url?: string;
   referrer?: string;
@@ -21174,9 +21176,15 @@ function buildWindow(
   nodeHandlerTables.set(token, { handlers, ownerRecord });
   Object.defineProperty(DOMRectReadOnly, "fromRect", { enumerable: true });
   Object.defineProperty(DOMRect, "fromRect", { enumerable: true });
+  // Setups written for jsdom install their own fetch classes only when the Window has none.
+  const hidesFetch = options.jsdomCompatibility && !options.exposeFetch;
   if (options.jsdomCompatibility) {
     Reflect.deleteProperty(HTMLElement.prototype, "inert");
     Reflect.deleteProperty(WindowMembers.prototype, "matchMedia");
+  }
+  if (hidesFetch) {
+    Reflect.deleteProperty(WindowMembers.prototype, "Request");
+    Reflect.deleteProperty(WindowMembers.prototype, "Response");
   }
   installInterfaceTable(HTMLElement.prototype, globalHandlerDescriptors);
   installInterfaceTable(SVGElement.prototype, globalHandlerDescriptors);
@@ -21218,6 +21226,7 @@ function buildWindow(
   // A script realm's global already holds the language's own constructors; those are not interfaces.
   const intrinsicNames = context ? new Set(Object.getOwnPropertyNames(context)) : undefined;
   const window: Window = construct(WindowMembers, context ? [context] : [], Window) as Window;
+  if (hidesFetch) Reflect.deleteProperty(window, "fetch");
   for (const name of Object.getOwnPropertyNames(window)) {
     const initial = name.charCodeAt(0);
     if (initial < 65 || initial > 90 || intrinsicNames?.has(name)) continue;

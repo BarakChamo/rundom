@@ -13,7 +13,6 @@ window [[Prototype]]=Window.prototype
   StorageEvent: data -cw fn("StorageEvent",1,own)
   ErrorEvent: data -cw fn("ErrorEvent",2,own)
   postMessage: data ecw fn("postMessage",2,own)
-  fetch: data ecw fn("fetchFromWindow",2,own)
   XPathException: data ecw fn("",2,shared)
   Navigator: data -cw fn("Navigator",1,own)
   queueMicrotask: data ecw fn("queueMicrotask",1,own)
@@ -199,8 +198,6 @@ window [[Prototype]]=Window.prototype
   Storage: accessor -c get=fn("get Storage",0,own) set=fn("",1,own)
   localStorage: accessor ec get=fn("get localStorage",0,own) set=-
   sessionStorage: accessor ec get=fn("get sessionStorage",0,own) set=-
-  Request: accessor -c get=fn("get Request",0,own) set=fn("",1,own)
-  Response: accessor -c get=fn("get Response",0,own) set=fn("",1,own)
   Headers: accessor -c get=fn("get Headers",0,own) set=fn("",1,own)
   ReadableStream: accessor -c get=fn("get ReadableStream",0,own) set=fn("",1,own)
   WritableStream: accessor -c get=fn("get WritableStream",0,own) set=fn("",1,own)

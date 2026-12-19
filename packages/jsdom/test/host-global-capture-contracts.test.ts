@@ -9,7 +9,7 @@ const entry = fileURLToPath(new URL("../dist/jsdom.cjs", import.meta.url));
 function inPopulatedProcess(body: string): unknown {
   const script = `
     const { JSDOM } = require(${JSON.stringify(entry)});
-    const { window } = new JSDOM("", { url: "http://localhost/" });
+    const { window } = new JSDOM("", { url: "http://localhost/", exposeFetch: true });
     const keys = ["Event", "Headers", "AbortController", "AbortSignal", "Request", "Response", "FormData",
       "ReadableStream", "WritableStream", "TransformStream", "WebSocket", "URL", "DOMException"];
     for (const key of keys) {
@@ -89,7 +89,7 @@ describe("Window globals published over Node's globals", () => {
     // Given: globals already delegating to the first Window
     // When: a second Window is created and its fetch classes are read
     const outcome = inPopulatedProcess(`
-      const second = new JSDOM("", { url: "http://localhost/" }).window;
+      const second = new JSDOM("", { url: "http://localhost/", exposeFetch: true }).window;
       const controller = new second.AbortController();
       let fired = 0;
       controller.signal.addEventListener("abort", () => fired++);
