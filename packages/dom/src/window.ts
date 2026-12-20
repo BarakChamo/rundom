@@ -15635,7 +15635,7 @@ function buildWindow(
     }
     #reportUnsupported(method: string): void {
       options.reportUnsupported?.(
-        `HTMLCanvasElement's ${method}() method: without installing the canvas npm package`,
+        `HTMLCanvasElement's ${method}() method: without installing the @napi-rs/canvas npm package`,
       );
     }
     getContext(contextId: string, ..._options: unknown[]): null {
