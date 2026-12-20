@@ -47,8 +47,8 @@
     "@run-dom/dom": "workspace:*",
     "@types/node": "24.10.1",
     "html-encoding-sniffer": "7.0.0",
-    "tough-cookie": "6.0.2",
-    "undici": "8.12.1",
+    "tough-cookie": "6.1.1",
+    "undici": "8.14.1",
     "whatwg-mimetype": "5.0.0"
   },
   "devDependencies": {
