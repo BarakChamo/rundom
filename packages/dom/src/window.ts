@@ -10039,7 +10039,6 @@ function buildWindow(
 
   function interactiveContent(node: Raw.Element): boolean {
     if (node.namespaceURI !== html.NS.HTML) return false;
-    if (attribute(node, "tabindex") !== null) return true;
     if (isInput(node)) return inputType(node) !== "hidden";
     if (node.tagName === "a") return attribute(node, "href") !== null;
     if (node.tagName === "audio" || node.tagName === "video")
