@@ -1,4 +1,4 @@
-// Pins that every longhand of an element jsdom 31.0.1's default stylesheet styles computes as in jsdom, under author styles too.
+// Pins that every longhand of an element jsdom 31.3.0's default stylesheet styles computes as in jsdom, under author styles too.
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";
 import { createRequire } from "node:module";

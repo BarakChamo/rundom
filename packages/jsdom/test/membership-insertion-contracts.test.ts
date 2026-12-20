@@ -160,8 +160,8 @@ describe("Public objects", () => {
       ["element", ["Symbol(SameObject caches)"], ["Symbol(SameObject caches)"]],
       [
         "window",
-        ["Symbol([webidl2js] constructor registry)"],
-        ["Symbol([webidl2js] constructor registry)"],
+        ["Symbol([webidl2js] constructor registry)", "Symbol(destroy window)"],
+        ["Symbol([webidl2js] constructor registry)", "Symbol(destroy window)"],
       ],
     ]);
   });

@@ -360,7 +360,7 @@ describe("lazily published CSS interface objects", () => {
   it("match jsdom's interface objects for name, length, keys and construction errors", () => {
     // Given: a fresh Window whose CSS interfaces were never used
     const { constructors } = reflect("constructor first");
-    // Then: each matches what jsdom 31.0.1 reports for the same interface
+    // Then: each matches what jsdom 31.3.0 reports for the same interface
     for (const name of lazyNames) {
       expect(constructors[name]).toMatchObject({
         type: "function",

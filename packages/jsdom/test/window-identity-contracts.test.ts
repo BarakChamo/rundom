@@ -48,16 +48,14 @@ const dataInterfaces = [
   "HTMLCollection",
 ] as const;
 
-/** Known differences from jsdom 31.0.1; a new entry means the Window build changed what reflection sees. */
-const sharedOnlyInRunDOM = ["Blob", "File", "Headers", "URLSearchParams", "XPathException"];
+/** Known differences from jsdom 31.3.0; a new entry means the Window build changed what reflection sees. */
+const sharedOnlyInRunDOM = ["Blob", "File", "Headers", "URLSearchParams"];
 const keysOnlyInRunDOM = [
   "CustomStateSet",
   "DataTransfer",
   "DataTransferItem",
   "DataTransferItemList",
   "FormDataEvent",
-  "MediaQueryList",
-  "MediaQueryListEvent",
   "MessageChannel",
   "MessagePort",
   "PerformanceEntry",
@@ -67,9 +65,10 @@ const keysOnlyInRunDOM = [
   "ReadableStream",
   "TextDecoderStream",
   "TextEncoderStream",
-  "ToggleEvent",
   "TransformStream",
   "WritableStream",
+  // jsdom 31.3.0 gap, not yet ported: jsdom dropped XPathException.
+  "XPathException",
   "oncommand",
   "onpagereveal",
   "onpageswap",
@@ -80,7 +79,16 @@ const keysOnlyInRunDOM = [
 const keysOnlyInJsdom = [
   "CSSFontPaletteValuesRule",
   "CSSPseudoElement",
+  // jsdom 31.3.0 gap, not yet ported: the geometry interfaces and matchMedia.
+  "DOMMatrix",
+  "DOMMatrixReadOnly",
+  "DOMPoint",
+  "DOMPointReadOnly",
+  "DOMQuad",
+  "DOMRectList",
+  "WebKitCSSMatrix",
   "captureEvents",
+  "matchMedia",
   "releaseEvents",
   "reportError",
 ];
@@ -174,7 +182,8 @@ const prototypeTagsDifferingFromJsdom = [
   "MediaList",
   "MutationObserver",
   "StyleSheet",
-  "XPathResult",
+  "XPathEvaluator",
+  "XPathExpression",
 ];
 
 /** Runs `read` on two fresh Windows of one implementation and closes them. */

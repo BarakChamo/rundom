@@ -1,4 +1,4 @@
-// Pins focus refusal and blur of a focused element that stopped being focusable, as in jsdom 31.0.1.
+// Pins focus refusal and blur of a focused element that stopped being focusable, as in jsdom 31.3.0.
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "../src/jsdom.js";
 

@@ -102,7 +102,7 @@ describe("direct CSS tier", () => {
     try {
       for (const [i, [name, value, reads]] of declarations.entries())
         for (const read of reads) {
-          // When: the computed value is read directly, through var() and in jsdom 31.0.1
+          // When: the computed value is read directly, through var() and in jsdom 31.3.0
           const value_ = (window: typeof ours, id: string) =>
             window.getComputedStyle(window.document.getElementById(id)!).getPropertyValue(read);
           const direct = value_(ours, `d${i}`);
@@ -124,7 +124,7 @@ describe("direct CSS tier", () => {
     try {
       // When: the computed values are read
       const style = window.getComputedStyle(window.document.getElementById("x")!);
-      // Then: they equal jsdom 31.0.1's computed values
+      // Then: they equal jsdom 31.3.0's computed values
       expect([
         style.getPropertyValue("font-family"),
         style.getPropertyValue("font-size"),
@@ -158,7 +158,7 @@ describe("direct CSS tier", () => {
       const displays = ["a", "b", "c", "d", "e", "f", "g", "h"].map(
         (id) => window.getComputedStyle(window.document.getElementById(id)!).display,
       );
-      // Then: they match jsdom 31.0.1
+      // Then: they match jsdom 31.3.0
       expect(displays).toEqual([
         "inline-block",
         "inline-block",

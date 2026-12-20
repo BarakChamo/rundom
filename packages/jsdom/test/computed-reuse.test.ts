@@ -278,7 +278,7 @@ it("recomputes viewport lengths and media-dependent winners", () => {
 
 it("preserves target-dependent SVG currentColor when ancestor styles have been queried", () => {
   // Given: an ancestor as a target and a descendant inheriting its currentColor paint.
-  // jsdom 31.0.1 computes and inherits paint as the `currentcolor` keyword.
+  // jsdom 31.3.0 computes and inherits paint as the `currentcolor` keyword.
   const { window } = new JSDOM(
     '<svg style="color:blue;fill:currentColor"><g style="color:red"><rect/></g></svg>',
   );

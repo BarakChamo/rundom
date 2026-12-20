@@ -1,4 +1,4 @@
-// Pins that author style rules match ids and class names ASCII case-insensitively in quirks-mode documents (no doctype child, as jsdom 31.0.1 defines `compatMode`), case-sensitively otherwise, and that attribute selectors keep their own case rules.
+// Pins that author style rules match ids and class names ASCII case-insensitively in quirks-mode documents (no doctype child, as jsdom 31.3.0 defines `compatMode`), case-sensitively otherwise, and that attribute selectors keep their own case rules.
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";

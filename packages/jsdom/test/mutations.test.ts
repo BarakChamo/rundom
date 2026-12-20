@@ -295,7 +295,7 @@ describe("DOM mutations", () => {
   });
 });
 
-// Expected orders were recorded from jsdom 31.0.1, which notifies in observer creation order.
+// Expected orders were recorded from jsdom 31.3.0, which notifies in observer creation order.
 describe("MutationObserver delivery order", () => {
   /** Builds a Window whose body holds one element per tag, plus a callback log. */
   function fixture(...tags: string[]) {

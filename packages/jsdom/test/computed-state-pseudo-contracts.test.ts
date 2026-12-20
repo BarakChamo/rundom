@@ -1,4 +1,4 @@
-// Pins that completed computed-style frames certify past pointer, link, form-attribute and :lang() state pseudo-classes, and that every state change between reads still reads as jsdom 31.0.1 does, including state that changes without an attribute write (checkedness, values, the URL fragment). Defining a custom element and toggling designMode are left out: RunDOM already answers those differently from jsdom 31.0.1.
+// Pins that completed computed-style frames certify past pointer, link, form-attribute and :lang() state pseudo-classes, and that every state change between reads still reads as jsdom 31.3.0 does, including state that changes without an attribute write (checkedness, values, the URL fragment). Defining a custom element and toggling designMode are left out: RunDOM already answers those differently from jsdom 31.3.0.
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";

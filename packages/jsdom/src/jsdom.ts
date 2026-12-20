@@ -42,7 +42,7 @@ type Options = {
   resources?: "usable" | (TransportOptions & { userAgent?: string });
 };
 
-const defaultUserAgent = `Mozilla/5.0 (${process.platform || "unknown OS"}) AppleWebKit/537.36 (KHTML, like Gecko) jsdom/31.0.1`;
+const defaultUserAgent = `Mozilla/5.0 (${process.platform || "unknown OS"}) AppleWebKit/537.36 (KHTML, like Gecko) jsdom/31.3.0`;
 
 function userAgentFor(resources: Options["resources"]): string {
   return (

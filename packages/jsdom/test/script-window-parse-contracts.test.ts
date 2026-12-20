@@ -246,18 +246,18 @@ describe("Script-enabled Window construction from bytes", () => {
 });
 
 /**
- * Trace fields where RunDOM differed from jsdom 31.0.1 before script-free markup left the live
+ * Trace fields where RunDOM differed from jsdom 31.3.0 before script-free markup left the live
  * parser, captured from that build. Every case: at constructor return RunDOM's readyState is
  * "loading" (jsdom: "interactive"), and RunDOM fires load before the first timer (jsdom: after).
  */
 function knownDifferences(name: string, optionName: string): readonly (readonly string[])[] {
   const usable = optionName === "usable resources";
   const both = (field: string) => [`atReturn.${field}`, `settled.${field}`];
-  // jsdom 31.0.1 attaches no declarative shadow roots.
+  // jsdom 31.3.0 attaches no declarative shadow roots.
   if (name.startsWith("a declarative shadow root"))
     return [["atReturn.readyState", "events", ...both("serialized"), ...both("shadow")]];
   if (optionName === "outside-only") return [["atReturn.readyState", "events"]];
-  // jsdom 31.0.1 runs no SVG script; RunDOM runs a srcdoc document's script during construction.
+  // jsdom 31.3.0 runs no SVG script; RunDOM runs a srcdoc document's script during construction.
   if (name === "an SVG script" || name === "a script in a raw srcdoc")
     return [["atReturn.readyState", "events", ...both("globals.__s")]];
   if (name.startsWith("an iframe with an encoded srcdoc script"))

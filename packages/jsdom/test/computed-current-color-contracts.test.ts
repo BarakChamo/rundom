@@ -1,4 +1,4 @@
-// Pins that computed colours keep `currentcolor` and resolve it against the reading element, as jsdom 31.0.1 does.
+// Pins that computed colours keep `currentcolor` and resolve it against the reading element, as jsdom 31.3.0 does.
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";
 import { createRequire } from "node:module";

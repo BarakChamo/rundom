@@ -1,4 +1,4 @@
-// Checks that cssstyle's legacy aliases plus the copied missing ones equal jsdom 31.0.1's alias table.
+// Checks that cssstyle's legacy aliases plus the copied missing ones equal jsdom 31.3.0's alias table.
 import { describe, expect, it } from "vitest";
 import { createRequire } from "node:module";
 import { missingAliases } from "../src/css-aliases.js";

@@ -1,4 +1,4 @@
-// Pins that computed reads of undeclared longhands answer what a materialized declaration and jsdom 31.0.1 answer, without materializing.
+// Pins that computed reads of undeclared longhands answer what a materialized declaration and jsdom 31.3.0 answer, without materializing.
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";
 import { createRequire } from "node:module";
@@ -150,7 +150,7 @@ const fixtures: Record<string, Fixture> = {
   ),
 };
 
-// Materialized RunDOM values that differ from jsdom 31.0.1, keyed by fixture with and without the
+// Materialized RunDOM values that differ from jsdom 31.3.0, keyed by fixture with and without the
 // unrelated stylesheet. None remain since jsdom's default stylesheet became RunDOM's user-agent origin.
 const knownDivergences: Record<string, string> = {};
 

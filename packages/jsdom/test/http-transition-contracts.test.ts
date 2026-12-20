@@ -574,7 +574,7 @@ describe.each(providers)("$name HTTP transitions", ({ Constructor, Console }) =>
   });
 });
 
-// jsdom 31.0.1 refuses a Fetch bad port on the request URL only, before user interceptors run.
+// jsdom 31.3.0 refuses a Fetch bad port on the request URL only, before user interceptors run.
 describe.each(providers)("$name bad ports", ({ Constructor, Console, intercept }) => {
   it.for(["simple", "preflighted"])(
     "fails a %s XHR to a bad port as a network error without connecting",
@@ -745,7 +745,7 @@ describe.each(providers)("$name bad ports", ({ Constructor, Console, intercept }
     try {
       const request = new w.XMLHttpRequest();
       request.open("GET", `${start.origin}/start`);
-      // When/Then: jsdom 31.0.1 applies the check once, so the redirect hop connects.
+      // When/Then: jsdom 31.3.0 applies the check once, so the redirect hop connects.
       expect(await outcome(request)).toEqual(loaded);
       expect(bad.connections()).toBe(1);
     } finally {
@@ -841,7 +841,7 @@ describe.each(providers)("$name credential redirects", ({ Constructor, Console }
     try {
       const request = new w.XMLHttpRequest();
       request.open("GET", `${all.local.origin}${path}`);
-      // When/Then: jsdom 31.0.1 follows it.
+      // When/Then: jsdom 31.3.0 follows it.
       expect(await outcome(request)).toEqual(loaded);
     } finally {
       w.close();

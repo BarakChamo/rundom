@@ -208,7 +208,7 @@ const mutationFixture = (markup = MUTATION_MARKUP) => {
   return { window, document, root: byId("r"), byId, named, label, steps };
 };
 
-// Expected sequences were recorded from jsdom 31.0.1 running the same scripts.
+// Expected sequences were recorded from jsdom 31.3.0 running the same scripts.
 describe("TreeWalker and NodeIterator under mutation match jsdom", () => {
   it("NodeIterator moves its reference forward when the node after the pointer is removed", () => {
     // Given: an iterator whose reference is the last node of the first paragraph.

@@ -1,4 +1,4 @@
-// Pins that an important longhand and a shorthand covering it, and overflow and its axes, resolve and serialize as jsdom 31.0.1 does.
+// Pins that an important longhand and a shorthand covering it, and overflow and its axes, resolve and serialize as jsdom 31.3.0 does.
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";
 import { createRequire } from "node:module";

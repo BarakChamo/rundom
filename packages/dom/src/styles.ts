@@ -614,7 +614,7 @@ const logicalBorderColors = [
   "border-inline-end-color",
 ] as const;
 const logicalBorderColorNames = new Set<string>(logicalBorderColors);
-// Colours whose resolved value jsdom 31.0.1 takes from the used value, resolving `currentcolor`
+// Colours whose resolved value jsdom 31.3.0 takes from the used value, resolving `currentcolor`
 // against the element's own colour (computeResolvedValue in lib/jsdom/living/css/resolve.js).
 // Borders and color have their own read rules.
 const usedColorProperties = new Set([
@@ -9537,7 +9537,7 @@ export function createStyles(input: {
       if (name === "opacity" || name.endsWith("-opacity")) {
         const fraction = value.endsWith("%") ? Number(value.slice(0, -1)) / 100 : Number(value);
         if (Number.isFinite(fraction)) {
-          // jsdom 31.0.1 clamps only `opacity`; the SVG `*-opacity` values keep their range.
+          // jsdom 31.3.0 clamps only `opacity`; the SVG `*-opacity` values keep their range.
           const clamped = name === "opacity" ? Math.max(0, Math.min(1, fraction)) : fraction;
           result._setProperty(name, String(clamped), "");
           continue;

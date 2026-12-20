@@ -1,4 +1,4 @@
-// Pins MutationObserver registration, transient, old-value and record-identity behaviour against jsdom 31.0.1.
+// Pins MutationObserver registration, transient, old-value and record-identity behaviour against jsdom 31.3.0.
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -32,7 +32,7 @@ describe.each([
   { name: "RunDOM", Constructor: JSDOM },
   { name: "jsdom", Constructor: Reference },
 ])("$name MutationObserver bookkeeping", ({ name, Constructor }) => {
-  // Where jsdom 31.0.1 departs from the DOM standard, each side pins its own result.
+  // Where jsdom 31.3.0 departs from the DOM standard, each side pins its own result.
   const runDom = name === "RunDOM";
   /** Builds a Window from markup and returns it with an element lookup that throws when absent. */
   function fixture(markup: string) {

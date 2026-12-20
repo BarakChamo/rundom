@@ -792,7 +792,7 @@ function bindRule<T>(impl: object): BoundRule<T> {
   const utils: {
     wrapperForImpl(impl: object): T;
     wrapperSymbol: symbol;
-  } = require("rundom-css-reference/lib/generated/idl/utils.js");
+  } = require("rundom-css-reference/lib/generated/idl/webidl2js-internals.js");
   return {
     data: utils.wrapperForImpl(impl),
     bind(owner) {
@@ -806,7 +806,7 @@ export function bindCSSWrapper(wrapper: object, owner: object): void {
   const utils: {
     implForWrapper(wrapper: object): object;
     wrapperSymbol: symbol;
-  } = require("rundom-css-reference/lib/generated/idl/utils.js");
+  } = require("rundom-css-reference/lib/generated/idl/webidl2js-internals.js");
   Reflect.set(utils.implForWrapper(wrapper), utils.wrapperSymbol, owner);
 }
 
@@ -981,7 +981,7 @@ export function createDescriptorRuleParser(
         wrapperForImpl,
       }: {
         wrapperForImpl(implementation: object): PositionTry;
-      } = require("rundom-css-reference/lib/generated/idl/utils.js");
+      } = require("rundom-css-reference/lib/generated/idl/webidl2js-internals.js");
       return wrapperForImpl(rule);
     },
     font(text: string) {

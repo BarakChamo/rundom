@@ -1,4 +1,4 @@
-// Pins that a first computed read answered without materializing the declaration (margins included) equals the materialized value and jsdom 31.0.1's, and that sheet discovery after a sheet insertion does not rewalk unrelated subtrees.
+// Pins that a first computed read answered without materializing the declaration (margins included) equals the materialized value and jsdom 31.3.0's, and that sheet discovery after a sheet insertion does not rewalk unrelated subtrees.
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";

@@ -15,7 +15,7 @@ const {
 } = require("rundom-css-reference/lib/jsdom/living/css/utils/logical-properties.js");
 
 describe("logicalGroups", () => {
-  it("should list exactly jsdom 31.0.1's logical property groups", () => {
+  it("should list exactly jsdom 31.3.0's logical property groups", () => {
     // Given: jsdom's group table
     // When: the copied table is read back in the same shape
     // Then: every group and member matches

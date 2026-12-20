@@ -382,7 +382,7 @@ describe("lean stylesheet declarations", () => {
   }, 60_000);
 
   it("computes single declarations as jsdom computes them", () => {
-    // Given: every single declaration in a sheet, in RunDOM and in jsdom 31.0.1
+    // Given: every single declaration in a sheet, in RunDOM and in jsdom 31.3.0
     // RunDOM already differed from jsdom on these before lean blocks existed; they take the
     // cssstyle path (or a computed path the lean blocks do not touch) either way.
     const knownDifferences = new Set([
@@ -519,7 +519,7 @@ describe("lean inline declarations", () => {
   }, 60_000);
 
   it("computes and exposes every inline text as jsdom does", () => {
-    // Given: each text as an element's style attribute in RunDOM and in jsdom 31.0.1
+    // Given: each text as an element's style attribute in RunDOM and in jsdom 31.3.0
     // RunDOM already differed from jsdom on these before lean inline reads; all take the cssstyle
     // path. The last two differ in el.style: longhand index order and the legacy alias's name.
     const knownDifferences = new Set([

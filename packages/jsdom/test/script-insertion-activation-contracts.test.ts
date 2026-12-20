@@ -176,8 +176,8 @@ describe("Script-enabled Window insertion", () => {
     }
   }
 
-  it("runs SVG scripts on insertion where jsdom 31.0.1 does not", () => {
-    // Given: SVG script cases, which jsdom 31.0.1 never executes.
+  it("runs SVG scripts on insertion where jsdom 31.3.0 does not", () => {
+    // Given: SVG script cases, which jsdom 31.3.0 never executes.
     // When: each runs with dangerous and outside-only scripting.
     const traces = svgCases.map(([name, steps]) => [
       name,

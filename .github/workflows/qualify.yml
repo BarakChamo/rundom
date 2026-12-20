@@ -128,11 +128,11 @@ jobs:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile && bun run build
       - run: |
-          git clone --depth 1 --branch v31.0.1 https://github.com/jsdom/jsdom.git .cache/jsdom-reference
+          git clone --depth 1 --branch v31.3.0 https://github.com/jsdom/jsdom.git .cache/jsdom-reference
           cd .cache/jsdom-reference
           npm ci
           mkdir -p test/web-platform-tests/tests
-          curl -fsSL --retry 3 https://codeload.github.com/web-platform-tests/wpt/tar.gz/2971340498805350babb6c167e0df98eaa380f98 | tar xz --strip-components=1 -C test/web-platform-tests/tests
+          curl -fsSL --retry 3 https://codeload.github.com/web-platform-tests/wpt/tar.gz/f4d3f2eba09697ebcb2f338b8f2d709a3ce85217 | tar xz --strip-components=1 -C test/web-platform-tests/tests
           cd test/web-platform-tests/tests
           python wpt.py make-hosts-file | sudo tee -a /etc/hosts >/dev/null
       - run: |
@@ -167,11 +167,11 @@ jobs:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile && bun run build
       - run: |
-          git clone --depth 1 --branch v31.0.1 https://github.com/jsdom/jsdom.git .cache/jsdom-reference
+          git clone --depth 1 --branch v31.3.0 https://github.com/jsdom/jsdom.git .cache/jsdom-reference
           cd .cache/jsdom-reference
           npm ci
           mkdir -p test/web-platform-tests/tests
-          curl -fsSL --retry 3 https://codeload.github.com/web-platform-tests/wpt/tar.gz/2971340498805350babb6c167e0df98eaa380f98 | tar xz --strip-components=1 -C test/web-platform-tests/tests
+          curl -fsSL --retry 3 https://codeload.github.com/web-platform-tests/wpt/tar.gz/f4d3f2eba09697ebcb2f338b8f2d709a3ce85217 | tar xz --strip-components=1 -C test/web-platform-tests/tests
           cd test/web-platform-tests/tests
           python wpt.py make-hosts-file | sudo tee -a /etc/hosts >/dev/null
       - run: |

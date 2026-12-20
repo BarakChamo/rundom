@@ -1,4 +1,4 @@
-// Pins that every legacy property alias jsdom 31.0.1 maps writes and reads its target, in declarations and computed styles.
+// Pins that every legacy property alias jsdom 31.3.0 maps writes and reads its target, in declarations and computed styles.
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";
 import { createRequire } from "node:module";

@@ -20219,16 +20219,17 @@ function buildWindow(
       return "Screen";
     }
     get availWidth(): number {
-      return 0;
+      return this.width;
     }
     get availHeight(): number {
-      return 0;
+      return this.height;
     }
+    // jsdom's virtual screen: 1024 by 768 in every Window, frames included, and empty once closed.
     get width(): number {
-      return 0;
+      return closed ? 0 : 1024;
     }
     get height(): number {
-      return 0;
+      return closed ? 0 : 768;
     }
     get colorDepth(): number {
       return 24;

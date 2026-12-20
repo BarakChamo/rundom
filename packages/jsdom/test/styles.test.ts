@@ -545,7 +545,7 @@ describe("Window stylesheets", () => {
       expect(foreground.item(foreground.length - 1)).toBe("-webkit-text-stroke-width");
       expect(foreground.getPropertyValue("outline-color")).toBe("rgb(8, 10, 12)");
       expect(foreground.getPropertyValue("border-left-color")).toBe("rgb(8, 10, 12)");
-      // jsdom 31.0.1 keeps paint's `currentcolor` keyword in the computed value.
+      // jsdom 31.3.0 keeps paint's `currentcolor` keyword in the computed value.
       expect(paint.getPropertyValue("fill")).toBe("currentcolor");
     } finally {
       window.close();
@@ -1930,7 +1930,7 @@ it("preserves mutable CSS counter-style descriptors and serializes their updates
     rule.speakAs = "bullets";
     rule.suffix = "";
 
-    // An invalid empty suffix preserves its previous value, as in jsdom 31.0.1.
+    // An invalid empty suffix preserves its previous value, as in jsdom 31.3.0.
     expect(rule.suffix).toBe('" "');
     expect(rule.cssText).toBe(
       '@counter-style markers { speak-as: bullets; suffix: " "; symbols: "*"; system: cyclic; }',

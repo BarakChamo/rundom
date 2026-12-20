@@ -229,7 +229,7 @@ describe("Node.cloneNode and Document.importNode", () => {
         note(Reflect.get(window, "ran"));
         bodyOf(document).append(fresh);
         bodyOf(document).append(fresh.cloneNode(true));
-        // SVG scripts are left out: RunDOM runs them and jsdom 31.0.1 never does (project guide).
+        // SVG scripts are left out: RunDOM runs them and jsdom 31.3.0 never does (project guide).
         note(Reflect.get(window, "ran"));
       },
       fixture,
@@ -317,7 +317,7 @@ describe("Node.cloneNode and Document.importNode", () => {
     // When: each is cloned
     // Then: RunDOM copies option selectedness and jsdom resets it from the attribute; jsdom copies
     // the prefixed checkbox's checkedness and RunDOM does not (isInput needs the unprefixed name);
-    // RunDOM copies a clonable shadow root and jsdom 31.0.1 does not support `clonable`
+    // RunDOM copies a clonable shadow root and jsdom 31.3.0 does not support `clonable`
     const run = (Constructor: typeof JSDOM): unknown => {
       const { window } = new Constructor("<select><option>a</option><option>b</option></select>");
       const xml = new Constructor("<r/>", { contentType: "application/xml" }).window;

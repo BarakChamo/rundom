@@ -1,4 +1,4 @@
-// Pins behavior differences found by differential sweeps to jsdom 31.0.1, run on both providers.
+// Pins behavior differences found by differential sweeps to jsdom 31.3.0, run on both providers.
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { JSDOM, requestInterceptor } from "@run-dom/jsdom";

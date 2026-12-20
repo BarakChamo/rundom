@@ -19,7 +19,7 @@ describe("CSS colors", () => {
       expect(window.getComputedStyle(input).getPropertyValue("background-color")).toBe(
         "rgb(0, 0, 0)",
       );
-      // jsdom 31.0.1's sheet gives mark the dark scheme's Mark color.
+      // jsdom 31.3.0's sheet gives mark the dark scheme's Mark color.
       expect(window.getComputedStyle(mark).getPropertyValue("background-color")).toBe(
         "rgb(204, 0, 153)",
       );

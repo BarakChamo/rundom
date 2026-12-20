@@ -1,6 +1,6 @@
-// Maps flow-relative longhands to physical ones as jsdom 31.0.1 does, so either side of a pair takes the later declaration.
+// Maps flow-relative longhands to physical ones as jsdom 31.3.0 does, so either side of a pair takes the later declaration.
 
-// lib/jsdom/living/css/properties/logical.js of jsdom 31.0.1, copied as data so the cascade does not
+// lib/jsdom/living/css/properties/logical.js of jsdom 31.3.0, copied as data so the cascade does not
 // load jsdom: each group lists its flow-relative longhands, then its physical ones.
 // test/css-logical.test.ts fails on drift.
 const groups: Record<string, readonly [string, string]> = {

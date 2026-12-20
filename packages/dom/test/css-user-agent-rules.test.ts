@@ -1,4 +1,4 @@
-// Checks that the copied user-agent table still equals what jsdom 31.0.1's installed default stylesheet generates.
+// Checks that the copied user-agent table still equals what jsdom 31.3.0's installed default stylesheet generates.
 import { describe, expect, it } from "vitest";
 import { createRequire } from "node:module";
 import { userAgentTable } from "../src/css-user-agent-rules.js";

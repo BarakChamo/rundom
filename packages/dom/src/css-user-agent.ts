@@ -1,4 +1,4 @@
-// Applies jsdom 31.0.1's default stylesheet (css-user-agent-rules.ts) as the user-agent origin:
+// Applies jsdom 31.3.0's default stylesheet (css-user-agent-rules.ts) as the user-agent origin:
 // matches its compiled selectors without the selector engine and derives the no-author-stylesheet
 // snapshot's values from the same table, so the cascade and the snapshot cannot disagree.
 import { defaultTreeAdapter as tree, html, type DefaultTreeAdapterTypes as Raw } from "parse5";

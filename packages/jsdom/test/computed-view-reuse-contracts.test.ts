@@ -1,4 +1,4 @@
-// Pins that fresh computed views reusing a remembered frame or user-agent snapshot, user-agent matches kept across inline writes, ancestors sharing their parent's frame or keeping their matches across inline writes above them, frames kept across CSSOM edits of rules they do not take, receivers resolved without a slot on the view, declaration classes shared between Windows, and siblings sharing a frame among many alternating rules all read as jsdom 31.0.1 does.
+// Pins that fresh computed views reusing a remembered frame or user-agent snapshot, user-agent matches kept across inline writes, ancestors sharing their parent's frame or keeping their matches across inline writes above them, frames kept across CSSOM edits of rules they do not take, receivers resolved without a slot on the view, declaration classes shared between Windows, and siblings sharing a frame among many alternating rules all read as jsdom 31.3.0 does.
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";

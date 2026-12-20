@@ -10,7 +10,7 @@ const definitions: Record<
 > = require("rundom-css-reference/lib/generated/css-property-definitions.js");
 
 describe("inheritedProperties", () => {
-  it("should list exactly the properties jsdom 31.0.1 marks inherited", () => {
+  it("should list exactly the properties jsdom 31.3.0 marks inherited", () => {
     // Given: jsdom's generated property definitions
     // When: the inherited names are collected, without the custom-property entry
     const expected = Object.keys(definitions)

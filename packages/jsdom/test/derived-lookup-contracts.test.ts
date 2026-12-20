@@ -426,7 +426,7 @@ describe("HTMLFormElement.elements named lookups", () => {
   });
 
   it("should drop a control removed inside an adopting document", () => {
-    // jsdom 31.0.1 keeps answering with the removed control here, so this pins the spec answer instead.
+    // jsdom 31.3.0 keeps answering with the removed control here, so this pins the spec answer instead.
     // Given: a form adopted into a second document of the same Window, its collection already read.
     const { window } = new JSDOM(controls);
     try {
@@ -449,7 +449,7 @@ describe("HTMLFormElement.elements named lookups", () => {
   });
 
   it("should answer form named properties from current images after each mutation", () => {
-    // jsdom 31.0.1 has no form named properties, so this pins the spec answers on RunDOM alone.
+    // jsdom 31.3.0 has no form named properties, so this pins the spec answers on RunDOM alone.
     // Given: a form whose image named property was already read.
     const { window } = new JSDOM(controls);
     try {

@@ -1,4 +1,4 @@
-// Pins that real Emotion, Material UI and Tailwind output computes and serializes exactly as jsdom 31.0.1 does.
+// Pins that real Emotion, Material UI and Tailwind output computes and serializes exactly as jsdom 31.3.0 does.
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
@@ -157,7 +157,7 @@ function ruleReads(
 describe("CSS-in-JS corpus", () => {
   for (const { name, css } of corpus) {
     it(`computes ${name} output as jsdom does for every longhand test tools read`, () => {
-      // Given: the sheet with one element per class, in RunDOM and in jsdom 31.0.1
+      // Given: the sheet with one element per class, in RunDOM and in jsdom 31.3.0
       const page = markup(css);
       const ours = new JSDOM(page).window;
       const theirs = new ReferenceJSDOM(page).window;

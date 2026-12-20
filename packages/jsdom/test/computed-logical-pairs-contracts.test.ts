@@ -1,4 +1,4 @@
-// Pins that a flow-relative longhand and its physical pair take the later or more important declaration, as jsdom 31.0.1 does.
+// Pins that a flow-relative longhand and its physical pair take the later or more important declaration, as jsdom 31.3.0 does.
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";
 import { createRequire } from "node:module";

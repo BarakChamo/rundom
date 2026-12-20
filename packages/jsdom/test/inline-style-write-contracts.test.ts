@@ -1,4 +1,4 @@
-// Pins inline style writes, reads, attribute reflection and mutation records to jsdom 31.0.1.
+// Pins inline style writes, reads, attribute reflection and mutation records to jsdom 31.3.0.
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";
@@ -33,7 +33,7 @@ type Step = readonly [
 ];
 
 // Each row: after `write`, the style attribute and cssText equal `attribute`, and the
-// observer saw one record per entry in `oldValues` (jsdom 31.0.1 output).
+// observer saw one record per entry in `oldValues` (jsdom 31.3.0 output).
 const writeSequence: readonly Step[] = [
   ["opacity", (s) => (s.opacity = "0.5"), "opacity: 0.5;", [null]],
   ["same opacity", (s) => (s.opacity = "0.5"), "opacity: 0.5;", []],
