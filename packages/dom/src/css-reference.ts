@@ -488,14 +488,14 @@ export function parseContainerConditions(
  * Lists in the direct grammar are serialized without loading the reference engine.
  */
 // A -moz-, -ms- or -o- pseudo, which the reference grammar never defines; outside forgiving
-// lists (and escapes) it makes the whole list invalid.
+// lists (and escapes, strings and comments) it makes the whole list invalid.
 const undefinedVendorPseudo = /:(?:-moz-|-ms-|-o-)/i;
 
 export function canonicalSelectorList(
   text: string,
   namespaces?: ReadonlyMap<string, string>,
 ): string | undefined {
-  if (undefinedVendorPseudo.test(text) && !/[(\\]/.test(text)) return undefined;
+  if (undefinedVendorPseudo.test(text) && !/[(\\"'/]/.test(text)) return undefined;
   return (
     (namespaces?.size ? undefined : canonicalDirectSelector(text)) ??
     referenceSelectorList(text, namespaces)
