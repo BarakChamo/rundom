@@ -2591,6 +2591,9 @@ const hostReadableStream = hostGlobal("ReadableStream");
 const hostWritableStream = hostGlobal("WritableStream");
 const hostTransformStream = hostGlobal("TransformStream");
 const hostWebSocket = hostGlobal("WebSocket");
+// Structure changes made by every Window in the process: a node created by one Window can sit in
+// another's tree, where only that other Window records the change.
+let structureChanges = 0;
 const windowNameElements = new Set(["embed", "form", "img", "object", "iframe", "frame"]);
 const supportedLinkRelationships: ReadonlySet<string> = new Set(["stylesheet"]);
 
@@ -3801,6 +3804,7 @@ function buildWindow(
   // The last node whose event path bindPath recorded, and whether through shadow hosts. Structure
   // changes clear it, so a repeated dispatch skips an unchanged walk and no removed node is kept.
   let boundStart: Raw.Node | undefined;
+  let boundAt = 0;
   let boundComposed = false;
   const memberDependencies: Record<MemberDependency, ChangeDependency> = {
     structure: changeEpochs.dependency(["structure"]),
@@ -3832,6 +3836,7 @@ function buildWindow(
       return;
     }
     changeEpochs.bump("structure");
+    structureChanges++;
     // Every member list, index and remembered query reads child lists, so they go at once and
     // removed nodes are not kept, unless the change was applied to the query indices in place.
     liveMembers = undefined;
@@ -5972,10 +5977,17 @@ function buildWindow(
     const start = raw(node);
     const composed = record.composed || Boolean(relatedRecord);
     // A related target's walk may rewrite links of this path, so only a lone path is remembered.
-    if (start === boundStart && composed === boundComposed && !relatedRecord) return;
+    if (
+      start === boundStart &&
+      composed === boundComposed &&
+      boundAt === structureChanges &&
+      !relatedRecord
+    )
+      return;
     bindPath(start, composed);
     boundStart = relatedRecord ? undefined : start;
     boundComposed = composed;
+    boundAt = structureChanges;
   }
   // EventTarget.prototype.dispatchEvent called directly on a node, from any Window, builds the
   // same event path as Node dispatch; the node's own Window prepares it.
