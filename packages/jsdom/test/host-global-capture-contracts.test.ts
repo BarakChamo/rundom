@@ -9,6 +9,7 @@ const entry = fileURLToPath(new URL("../dist/jsdom.cjs", import.meta.url));
 function inPopulatedProcess(body: string): unknown {
   const script = `
     const { JSDOM } = require(${JSON.stringify(entry)});
+    const NativeRequest = globalThis.Request;
     const { window } = new JSDOM("", { url: "http://localhost/", exposeFetch: true });
     const keys = ["Event", "Headers", "AbortController", "AbortSignal", "Request", "Response", "FormData",
       "ReadableStream", "WritableStream", "TransformStream", "WebSocket", "URL", "DOMException"];
@@ -83,6 +84,19 @@ describe("Window globals published over Node's globals", () => {
       status: 201,
       requestIsWindows: true,
     });
+  });
+
+  it("should copy a native Request passed to the Window's Request after the overwrite", () => {
+    // Given: a request built with Node's own class, from before the globals were replaced
+    // When: page code copies it, and copies that copy
+    const outcome = inPopulatedProcess(`
+      const copy = new Request(new NativeRequest("http://localhost/a", { method: "POST", body: "x" }));
+      const again = new Request(copy);
+      return [copy, again].map(({ method, url }) => method + " " + url);
+    `);
+
+    // Then: both keep its URL and method
+    expect(outcome).toEqual(["POST http://localhost/a", "POST http://localhost/a"]);
   });
 
   it("should serve a second Window created after the overwrite", () => {

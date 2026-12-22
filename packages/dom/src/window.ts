@@ -3348,20 +3348,14 @@ function buildWindow(
     const HostRequest = hostRequest();
     requestClass = class Request extends HostRequest {
       constructor(input: Request | string | URL, init?: RequestInit) {
-        super(
-          input instanceof globalThis.Request ? input : new URL(String(input), baseURL()),
-          init,
-        );
+        super(input instanceof HostRequest ? input : new URL(String(input), baseURL()), init);
         if (this.url.startsWith("blob:")) {
-          const captured =
-            input instanceof globalThis.Request ? requestBlobs.get(input) : undefined;
+          const captured = input instanceof HostRequest ? requestBlobs.get(input) : undefined;
           requestBlobs.set(this, captured === undefined ? blobs().resolve(this.url) : captured);
         }
         if (
           init?.body instanceof ReadableStream ||
-          (init?.body == null &&
-            input instanceof globalThis.Request &&
-            streamingRequests.has(input))
+          (init?.body == null && input instanceof HostRequest && streamingRequests.has(input))
         ) {
           streamingRequests.add(this);
         }
