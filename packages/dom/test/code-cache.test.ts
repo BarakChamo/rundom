@@ -43,12 +43,11 @@ console.log(JSON.stringify({ value: first[1], receiver: first[2], filename: firs
 `;
 // Writes compilation data for argv[2] the way the build does, under this child's default flags.
 const SHIP = `
-const { pack, PROBE } = require(process.argv[1]);
+const { packShipped } = require(process.argv[1]);
 const { Script } = require("node:vm");
 const { wrap } = require("node:module");
 const [, , file, source, id, filename] = process.argv;
-const probe = new Script(PROBE).createCachedData();
-require("node:fs").writeFileSync(file, pack(id, probe.length, probe, new Script(wrap(source), { filename }).createCachedData()));
+require("node:fs").writeFileSync(file, packShipped(id, Buffer.from(source), new Script(wrap(source), { filename })));
 `;
 
 let root: string;
@@ -175,6 +174,19 @@ describe("code-cache load", () => {
     const result = load(entry);
     // Then: the edited source runs
     expect([result.value, result.data]).toEqual(["changed!", ["none"]]);
+  });
+
+  it("should accept shipped data when the unchanged artifact was unpacked after it", () => {
+    // Given: an install that wrote the cache first, so the artifact carries the later time
+    const { directory, implementation, entry } = install(ORIGINAL);
+    ship(directory, ORIGINAL);
+    const later = statSync(join(directory, "fixture.cache")).mtime.getTime() / 1000 + 10;
+    utimesSync(implementation, later, later);
+    // When: a process loads the artifact
+    const result = load(entry);
+    // Then: V8 accepts the shipped data and nothing is written
+    expect([result.value, result.data]).toEqual(["original", ["accepted"]]);
+    expect(existsSync(written())).toBe(false);
   });
 
   it("should not apply written data recorded for an earlier state of the artifact", () => {

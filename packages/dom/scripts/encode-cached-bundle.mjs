@@ -8,7 +8,7 @@ import { Script } from "node:vm";
 
 import { buildSync } from "esbuild";
 
-const { pack, warm, PROBE, ID_PREFIX, ID_LENGTH } = createRequire(import.meta.url)(
+const { packShipped, warm, ID_PREFIX, ID_LENGTH } = createRequire(import.meta.url)(
   "../src/code-cache.cjs",
 );
 
@@ -62,6 +62,5 @@ export function cacheArtifact(name) {
     dirname(filename),
   ]);
   warm[name](module.exports);
-  const probe = new Script(PROBE).createCachedData();
-  writeFileSync(`dist/${name}.cache`, pack(id, probe.length, probe, script.createCachedData()));
+  writeFileSync(`dist/${name}.cache`, packShipped(id, readFileSync(filename), script));
 }

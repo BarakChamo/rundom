@@ -24,11 +24,19 @@ const ID_LENGTH = 16;
 // artifact data, at the cost of compiling one character instead of the multi-megabyte artifact.
 const PROBE = "0";
 
-// Cache layout: "<V8 version>\n<artifact id>\n<meta>\n" then data. In the shipped cache <meta> is the byte
-// length of the probe data that precedes the artifact data; in a written cache it is the artifact's
-// "<size>:<mtimeMs>", so an edit to the installed artifact also retires the data written for it.
+// Cache layout: "<V8 version>\n<artifact id>\n<meta>\n" then data. In the shipped cache <meta> is
+// "<probe length>:<CRC-32 of the artifact>", and the probe data precedes the artifact data; in a written
+// cache it is the artifact's "<size>:<mtimeMs>", so an edit to the installed artifact also retires the
+// data written for it.
 function pack(id, meta, ...data) {
   return Buffer.concat([Buffer.from(`${process.versions.v8}\n${id}\n${meta}\n`), ...data]);
+}
+
+// The shipped cache for an artifact's bytes and the script compiled from them.
+function packShipped(id, bytes, script) {
+  const probe = new Script(PROBE).createCachedData();
+  const meta = `${probe.length}:${require("node:zlib").crc32(bytes)}`;
+  return pack(id, meta, probe, script.createCachedData());
 }
 
 function unpack(file, id) {
@@ -172,11 +180,13 @@ function load(module, artifact) {
     const artifactStats = statSync(filename);
     stamp = `${artifactStats.size}:${artifactStats.mtimeMs}`;
     const shipped = unpack(artifact + ".cache", id);
-    const probeLength = Number(shipped?.meta);
-    // An artifact newer than its shipped cache was edited after the build, so the data may not match.
+    const [probeLength, checksum] = (shipped?.meta ?? "").split(":").map(Number);
+    // An artifact newer than its shipped cache was edited after the build or unpacked after the cache,
+    // as npm does; its content tells which. Loading node:zlib (about 0.7 ms) is paid only then.
     if (
       shipped !== undefined &&
-      shipped.mtimeMs >= artifactStats.mtimeMs &&
+      (shipped.mtimeMs >= artifactStats.mtimeMs ||
+        require("node:zlib").crc32(bytes) === checksum) &&
       new Script(PROBE, { cachedData: shipped.data.subarray(0, probeLength) })
         .cachedDataRejected === false
     )
@@ -222,4 +232,4 @@ function store({ directory, file }, contents) {
   }
 }
 
-module.exports = { load, pack, warm, PROBE, ID_PREFIX, ID_LENGTH };
+module.exports = { load, packShipped, warm, ID_PREFIX, ID_LENGTH };
