@@ -2037,8 +2037,8 @@ function createDeclarationInterface(key: symbol) {
         : covered.filter(
             (child) => this._values.has(child) && this._priorities.get(child) === "important",
           );
-      // A redeclared name moves to the end; a rejected value leaves the block as it was. Longhands
-      // of a stored background stay, since its serialization reads that entry.
+      // A redeclared name moves to the end. Longhands of a stored background stay, since its
+      // serialization reads that entry.
       const background = this._values.has("background");
       const moved = [name, ...covered].flatMap((child) => {
         const previous = this._values.get(child);
@@ -2046,9 +2046,15 @@ function createDeclarationInterface(key: symbol) {
           held.includes(child) ||
           (background && child.startsWith("background-"))
           ? []
-          : [[child, previous, this._priorities.get(child) ?? ""] as const];
+          : [child];
       });
-      for (const [child] of moved)
+      if (moved.length) {
+        // A rejected value must leave the block as it was, so it is tried on an empty block first.
+        const trial = new CSSStyleProperties(key);
+        mutationOperations.setProperty.call(trial, name, value, "");
+        if (!trial._length) return;
+      }
+      for (const child of moved)
         if (child === name && covered.length) super.removeProperty(child);
         else this.#removeProperty(child);
       const entries =
@@ -2061,13 +2067,7 @@ function createDeclarationInterface(key: symbol) {
         return;
       }
       const kept = held.map((child) => [child, this._values.get(child) ?? ""] as const);
-      const revision = this.#writeRevision;
       mutationOperations.setProperty.call(this, name, value, important ? "important" : "");
-      if (this.#writeRevision === revision) {
-        for (const [child, previous, priority] of moved)
-          this._setProperty(child, previous, priority);
-        return;
-      }
       if (!kept.length) return;
       for (const [child, previous] of kept) this._setProperty(child, previous, "important");
       super.removeProperty(name);
