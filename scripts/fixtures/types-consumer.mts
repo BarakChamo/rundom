@@ -15,6 +15,7 @@ const dom = new JSDOM('<input value="start"><p></p>', {
   url: "https://example.test/",
   runScripts: "outside-only",
   includeNodeLocations: true,
+  exposeFetch: true,
   cookieJar: jar,
   virtualConsole: consoleSink,
   beforeParse(window) {
