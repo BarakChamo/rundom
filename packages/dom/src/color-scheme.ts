@@ -6,6 +6,12 @@ const require = createRequire(import.meta.url);
 export type ColorScheme = "light" | "dark";
 /** `used` picks an element's colors; `preferred` is what media queries and nested frames observe. */
 export type ColorSchemeChoice = { readonly used: ColorScheme; readonly preferred: ColorScheme };
+/** The page's own choice, and the preference that elements naming their own schemes choose by. */
+export type ColorSchemes = { readonly page: ColorSchemeChoice; readonly preference: ColorScheme };
+export const lightSchemes: ColorSchemes = {
+  page: { used: "light", preferred: "light" },
+  preference: "light",
+};
 
 function isColorScheme(name: string): name is ColorScheme {
   return name === "light" || name === "dark";

@@ -92,6 +92,8 @@ const modules: Record<string, () => unknown> = {
     require("rundom-css-reference/lib/jsdom/living/css/serialize.js"),
   "lib/jsdom/living/css/state.js": () =>
     require("rundom-css-reference/lib/jsdom/living/css/state.js"),
+  "lib/jsdom/living/css/utils/color-scheme.js": () =>
+    require("rundom-css-reference/lib/jsdom/living/css/utils/color-scheme.js"),
   "lib/jsdom/living/css/utils/resolve-color.js": () =>
     require("rundom-css-reference/lib/jsdom/living/css/utils/resolve-color.js"),
   "lib/jsdom/living/css/utils/selector-specificity.js": () =>

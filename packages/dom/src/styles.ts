@@ -99,7 +99,12 @@ import { elementLocalName, xmlSpecial } from "./xml.js";
 import { createSlotTable } from "./slot-table.js";
 import { missingAliases } from "./css-aliases.js";
 import { remembered } from "./bounded-cache.js";
-import { chooseColorScheme, type ColorScheme, type ColorSchemeChoice } from "./color-scheme.js";
+import {
+  chooseColorScheme,
+  lightSchemes,
+  type ColorScheme,
+  type ColorSchemes,
+} from "./color-scheme.js";
 import { parseMediaQuery, sameMediaEnvironment, type MediaEnvironment } from "./media-query.js";
 import { iterateAsArray } from "./interface-members.js";
 
@@ -321,6 +326,10 @@ let calculationSources: WeakMap<object, Map<string, string>> | undefined;
 const inlineBaseReaders = new WeakMap<object, () => string>();
 let declarationBases: WeakMap<object, Map<string, string>> | undefined;
 const urlDependentValue = /(?:url|image-set|var)\(/i;
+/** A pending border or background overrides later longhands it covers, so it moves to the end. */
+function leavesPlace(name: string, value: string): boolean {
+  return (name === "background" || borderShorthands.has(name)) && /var\(/i.test(value);
+}
 const orderedStyles = new WeakMap<object, ReturnType<typeof orderedDeclaration>>();
 const logicalBoxName =
   /^(?:(?:margin|padding|inset|border)-(?:block|inline)(?:-|$)|border-(?:start|end)-(?:start|end)-radius$|(?:min-|max-)?(?:block|inline)-size$)/;
@@ -2853,8 +2862,15 @@ function createDeclarationInterface(key: symbol) {
         requestedStyleWrites.set(this, { property: name.toLowerCase(), priority: importance });
         try {
           this.#setPropertyValue(name, text, importance);
-          this.#restoreOrder(name, order);
           ordered?.setProperty(name, text, importance);
+          const written = [name, ...(ordered ? (grammarLonghands(name) ?? []) : [])];
+          // jsdom moves a rewritten side behind its flow-relative counterpart.
+          const moved = ordered?.length && written.includes(ordered.item(ordered.length - 1));
+          if (!leavesPlace(name, text))
+            this.#restoreOrder(
+              name,
+              moved ? order.filter((each) => !written.includes(each)) : order,
+            );
         } finally {
           if (previous) requestedStyleWrites.set(this, previous);
           else requestedStyleWrites.delete(this);
@@ -2902,11 +2918,7 @@ function createDeclarationInterface(key: symbol) {
       if (property.toLowerCase() === "page" && value.toLowerCase() === "auto") value = "auto";
       const name = property.toLowerCase();
       // A pending shorthand leaves none of its longhands' earlier values, and moves to the end.
-      if (
-        (name === "background" || borderShorthands.has(name)) &&
-        this._values.has(name) &&
-        /var\(/i.test(value)
-      )
+      if (this._values.has(name) && leavesPlace(name, value))
         if (name === "background") this.#removeProperty(name);
         else super.removeProperty(name);
       // jsdom stores overflow as its two axes, so a later axis write updates the shorthand.
@@ -6402,8 +6414,7 @@ export function createStyles(input: {
   isConnected: (node: Raw.ParentNode) => boolean;
   styleScope: (node: Raw.Element) => Raw.ParentNode | undefined;
   viewport: () => MediaEnvironment;
-  /** The page's color scheme, and the preference that elements naming their own schemes choose by. */
-  colorSchemes: () => { page: ColorSchemeChoice; preference: ColorScheme };
+  colorSchemes: () => ColorSchemes;
   /** Runs after every stylesheet or rule change, which can resize frames and change media queries. */
   styleEdited: () => void;
   /** Tree-order descendants of root (the document by default), including every style and link element. */
@@ -7317,7 +7328,7 @@ export function createStyles(input: {
   }
 
   // Metadata and the embedding frame choose these without touching a sheet, so each read compares them.
-  let colorSchemes: ReturnType<typeof input.colorSchemes> | undefined;
+  let colorSchemes: ColorSchemes | undefined;
   function pollColorSchemes(): void {
     const current = input.colorSchemes();
     if (
@@ -11076,6 +11087,7 @@ export function createStyles(input: {
                     new Map([["font-size", rootFontSize + "px"]]),
                     !!input.isXML,
                     baseURL,
+                    colorSchemes ?? lightSchemes,
                     registrations,
                   );
             inheritedFrame = substitutionFrame(
@@ -11084,6 +11096,7 @@ export function createStyles(input: {
               inheritedValues,
               !!input.isXML,
               baseURL,
+              colorSchemes ?? lightSchemes,
               registrations,
             );
           }
@@ -11100,6 +11113,7 @@ export function createStyles(input: {
             substitutionValues,
             !!input.isXML,
             baseURL,
+            colorSchemes ?? lightSchemes,
             registrations,
             // css-substitution supplies the user-agent origin itself.
             inputs.filter((source) => !source.userAgent),

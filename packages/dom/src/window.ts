@@ -57,6 +57,7 @@ import {
   parsePageColorSchemes,
   type ColorScheme,
   type ColorSchemeChoice,
+  type ColorSchemes,
 } from "./color-scheme.js";
 import { parseMediaQuery, type MediaEnvironment } from "./media-query.js";
 import {
@@ -21161,7 +21162,7 @@ function buildWindow(
     return pageSchemes?.supported ?? "normal";
   }
 
-  function colorSchemes(): { page: ColorSchemeChoice; preference: ColorScheme } {
+  function colorSchemes(): ColorSchemes {
     const preference = options.embedding?.preferredColorScheme() ?? "light";
     return { page: chooseColorScheme(pageSupportedSchemes(), preference), preference };
   }

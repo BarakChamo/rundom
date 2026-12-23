@@ -3,6 +3,7 @@
 import { createRequire } from "node:module";
 import type { DefaultTreeAdapterTypes as Raw } from "parse5";
 
+import { chooseColorScheme, type ColorSchemeChoice, type ColorSchemes } from "./color-scheme.js";
 import { directEasingList, directExpansion, serializeRGB } from "./css-direct-values.js";
 import type { RegisteredProperty } from "./css-reference.js";
 
@@ -77,7 +78,6 @@ type EvaluationDocument = {
   _parsingMode: string;
   baseURLSerialized(): string;
   _clearStyleSheetCache(): void;
-  _descendants(): Iterable<object>;
   documentElement?: object;
 };
 
@@ -235,6 +235,39 @@ function contextFree(key: string): boolean {
   return !contextKeyword.test(key) && dependsOnWinnersOnly(key.replace(/var\(/gi, "calc("));
 }
 
+const evaluationSchemes = new WeakMap<object, ColorSchemes>();
+let answersColorSchemes = false;
+/**
+ * Has jsdom's evaluator ask RunDOM for the page's schemes: its own search needs a real document
+ * and, in a frame, the embedding one.
+ */
+function useColorSchemes(globals: object, schemes: ColorSchemes): void {
+  evaluationSchemes.set(globals, schemes);
+  if (answersColorSchemes) return;
+  answersColorSchemes = true;
+  const reference: {
+    getElementColorScheme(element: { ownerDocument: { defaultView: object } }): ColorSchemeChoice;
+    getPageColorScheme(globals: object): ColorSchemeChoice;
+  } = require("rundom-css-reference/lib/jsdom/living/css/utils/color-scheme.js");
+  const { getElementColorScheme, getPageColorScheme } = reference;
+  const resolver: {
+    getSpecifiedValue(name: string, element: object): unknown;
+  } = require("rundom-css-reference/lib/jsdom/living/css/resolve.js");
+  const {
+    serializeComponentValue,
+  }: {
+    serializeComponentValue(value: unknown): string;
+  } = require("rundom-css-reference/lib/jsdom/living/css/serialize.js");
+  reference.getPageColorScheme = (globals) =>
+    evaluationSchemes.get(globals)?.page ?? getPageColorScheme(globals);
+  reference.getElementColorScheme = (element) => {
+    const known = evaluationSchemes.get(element.ownerDocument.defaultView);
+    if (!known) return getElementColorScheme(element);
+    const specified = serializeComponentValue(resolver.getSpecifiedValue("color-scheme", element));
+    return specified === "normal" ? known.page : chooseColorScheme(specified, known.preference);
+  };
+}
+
 type CascadeBlock = {
   entries: readonly { name: string; value: string; important: boolean }[];
   base?: string | undefined;
@@ -249,6 +282,7 @@ export function substitutionFrame(
   values: ReadonlyMap<string, string>,
   xml: boolean,
   baseURL: () => string,
+  schemes: ColorSchemes,
   registrations: ReadonlyMap<string, RegisteredProperty> | undefined,
   sources?: readonly CascadeBlock[],
   shorthands?: ReadonlyMap<string, string>,
@@ -262,6 +296,7 @@ export function substitutionFrame(
       values,
       xml,
       baseURL,
+      schemes,
       registrations,
       sources,
       shorthands,
@@ -322,6 +357,7 @@ function buildSubstitutionFrame(
   values: ReadonlyMap<string, string>,
   xml: boolean,
   baseURL: () => string,
+  schemes: ColorSchemes,
   registrations: ReadonlyMap<string, RegisteredProperty> | undefined,
   sources?: readonly CascadeBlock[],
   shorthands?: ReadonlyMap<string, string>,
@@ -366,28 +402,10 @@ function buildSubstitutionFrame(
       this._styleCache = null;
       this._styleSheetCache = null;
     },
-    *_descendants() {
-      let top: Raw.Node = raw;
-      while ("parentNode" in top && top.parentNode) top = top.parentNode;
-      const pending: Raw.Node[] = [top];
-      while (pending.length) {
-        const node = pending.pop()!;
-        if ("tagName" in node && node.tagName === "meta")
-          yield {
-            _namespaceURI: node.namespaceURI,
-            _localName: node.tagName,
-            getAttributeNS: (namespace: string | null, name: string) =>
-              node.attrs.find(
-                (attr) => (attr.namespace ?? null) === namespace && attr.name === name,
-              )?.value ?? null,
-          };
-        if ("childNodes" in node)
-          for (let i = node.childNodes.length - 1; i >= 0; --i) pending.push(node.childNodes[i]!);
-      }
-    },
   };
   if (!parent) {
     Object.assign(globals, { _document: document });
+    useColorSchemes(globals, schemes);
     if (registrations) {
       const {
         implementation,
