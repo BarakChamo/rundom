@@ -2216,6 +2216,8 @@ const customValidity = new WeakMap<Raw.Element, string>();
 type FocusState = { kind: "element"; element: Raw.Element } | { kind: "viewport"; element?: never };
 const designModeDocuments = new WeakSet<Raw.Document>();
 const focusStates = new WeakMap<Raw.Document, FocusState>();
+/** Milliseconds between the frames that run animation callbacks and fix up focus. */
+const renderingInterval = 16;
 const focusRequests = new WeakMap<Raw.Document, symbol>();
 const focusedDocuments = new WeakSet<Raw.Document>();
 const focusFrameOwners = new WeakMap<Raw.Document, Raw.Element>();
@@ -2893,7 +2895,20 @@ function buildWindow(
   }
   let closed = false;
   let stopActiveParser: (() => void) | undefined;
-  let focusFixupPending = false;
+  /** Set once an element was focused, so unfocused pages pay nothing for style changes. */
+  let focusFixupArmed = false;
+  let focusFixupTimer: ReturnType<typeof setTimeout> | undefined;
+  // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
+  function requestFocusFixup(): void {
+    if (!focusFixupArmed || focusFixupTimer || closed) return;
+    focusFixupArmed = focusStates.get(source)?.element !== undefined;
+    if (!focusFixupArmed) return;
+    focusFixupTimer = setTimeout(() => {
+      focusFixupTimer = undefined;
+      const focused = focusStates.get(source)?.element;
+      if (focused && !focusable(focused, window)) focusViewport();
+    }, renderingInterval);
+  }
   class DOMException extends HostDOMException {}
   installInterfaceTable(DOMException, exceptionConstants);
   for (const name of ["name", "message", "code"]) {
@@ -3164,14 +3179,13 @@ function buildWindow(
       track: trackStylesheet,
       resourcesEnabled: options.loadTextResource !== undefined,
       queueInlineLoad: (owner) => {
-        if (!closed)
-          timers.setTimeout(() => {
-            if (!closed)
-              Node.prototype.dispatchEvent.call(
-                wrapElement(owner),
-                events.trusted(new Event("load")),
-              );
-          });
+        if (closed) return;
+        const { promise, resolve } = Promise.withResolvers<void>();
+        trackResource(promise, "stylesheet");
+        queueTask(() => {
+          Node.prototype.dispatchEvent.call(wrapElement(owner), events.trusted(new Event("load")));
+          resolve();
+        });
       },
       importCompleted: (owner, kind) => {
         if (!closed)
@@ -4008,7 +4022,10 @@ function buildWindow(
     queryIndicesKept = false,
   } = {}): void {
     if (changed !== "recorded") noteChange(changed, queryIndicesKept);
-    if (styleChanged) computedStyleRevision++;
+    if (styleChanged) {
+      computedStyleRevision++;
+      requestFocusFixup();
+    }
     revision++;
     if (stylesheetMembershipChanged) {
       stylesheetDiscoveryRevision++;
@@ -6544,7 +6561,6 @@ function buildWindow(
     changes++;
     const parent = node.parentNode;
     if (
-      isTextData(node) &&
       parent &&
       tree.isElementNode(parent) &&
       parent.namespaceURI === html.NS.HTML &&
@@ -6792,14 +6808,7 @@ function buildWindow(
     attr: AttributeRecord,
     oldValue: string | null,
   ): void {
-    if (!focusFixupPending && focusStates.get(source)?.element && !closed) {
-      focusFixupPending = true;
-      timers.setTimeout(() => {
-        focusFixupPending = false;
-        const focused = focusStates.get(source)?.element;
-        if (focused && !focusable(focused, window)) focusViewport();
-      });
-    }
+    requestFocusFixup();
     forgetCollections(record);
     const { name, namespace } = attr;
     // These attributes affect the cascade through selector matching. An unattached
@@ -8238,6 +8247,9 @@ function buildWindow(
       propagateFrameFocus(owner, true);
     } else if (next && node && treeRoot(node, true) === owner && focusable(node, view)) {
       focusStates.set(owner, { kind: "element", element: node });
+      focusFixupArmed ||= owner === source;
+      // Matching :focus can itself hide the element.
+      requestFocusFixup();
       focusedDocuments.add(owner);
       propagateFrameFocus(owner, true);
       if (focusStates.get(owner)?.element === node) fireFocusPair(next, old, view, true);
@@ -8291,6 +8303,8 @@ function buildWindow(
     const focused = focusStates.get(owner)?.element;
     if (!focused) return false;
     if (!within) {
+      // Focusing a frame focuses its document, so the frame itself only contains the focus.
+      if (projectedFrameFocus.has(node)) return false;
       return activeElementInRoot(treeRoot(node)) === wrapElement(node);
     }
     for (let current: Raw.Node | null = focused; current; current = treeParent(current, true)) {
@@ -18714,7 +18728,10 @@ function buildWindow(
       ownerRecord(raw(this));
     }
     hasFocus(): boolean {
-      return focusedDocuments.has(ownerRecord(raw(this)));
+      const owner = ownerRecord(raw(this));
+      // A top-level document always has the system focus, whichever frame shares it.
+      if (owner === source && !options.frameParent) return !closed;
+      return !isDiscarded() && focusedDocuments.has(owner);
     }
     get lastModified(): string {
       const record = raw(this);
@@ -19936,6 +19953,7 @@ function buildWindow(
     resourceObservers?.clear();
     frameCallbacks?.clear();
     clearTimeout(frameTimer);
+    clearTimeout(focusFixupTimer);
     cancelResourceRequests();
     socketAbort?.abort();
     for (const node of frameStates.keys()) closeFrame(node);
@@ -20052,7 +20070,7 @@ function buildWindow(
             reportCallbackException(handler, cause, reportRuntimeError);
           }
         }
-      }, 16);
+      }, renderingInterval);
     return id;
   }
 
@@ -22218,18 +22236,23 @@ function buildWindow(
       },
       "link",
     ).then(
-      ({ code, url: stylesheetURL, encoding }) => {
+      async ({ code, url: stylesheetURL, encoding }) => {
         if (!active()) return;
         const sheet = styles().applySheet(node, code, stylesheetURL, encoding);
         sheet.disabled =
           attribute(node, "disabled") !== null || isInactiveAlternateStylesheet(node);
-        handle.dispatchEvent(new Event("load"));
+        const imports = styles().pendingImports(node);
+        if (imports) {
+          await imports;
+          if (!active()) return;
+        }
+        handle.dispatchEvent(events.trusted(new Event("load")));
       },
       (cause: unknown) => {
         const report = active();
         if (signal.aborted && requests.get(node) === request) requests.delete(node);
         if (!report) return;
-        handle.dispatchEvent(new Event("error"));
+        handle.dispatchEvent(events.trusted(new Event("error")));
         options.reportResourceError?.("stylesheet", target.href, cause);
       },
     );
@@ -22490,7 +22513,7 @@ function buildWindow(
     function frameFailed(cause: unknown): void {
       try {
         if (!signal.aborted && !closed && frameStates.get(node) === started) {
-          handle.dispatchEvent(new Event("error"));
+          handle.dispatchEvent(events.trusted(new Event("error")));
           options.reportResourceError?.("frame", target!.href, cause);
         }
       } finally {

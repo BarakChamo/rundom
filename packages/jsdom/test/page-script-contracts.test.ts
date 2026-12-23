@@ -404,6 +404,50 @@ const scriptCases: readonly Case[] = [
        document.title = getComputedStyle(document.querySelector("p")).position;</script></body></html>\`);
        document.body.append(frame); frame.addEventListener("load", () => log(frame.contentWindow.length)); });`,
   ],
+  [
+    "delays the document's load for stylesheet events that wait for nested imports",
+    `await new Promise((resolve) => { if (document.readyState === "complete") resolve(); else addEventListener("load", resolve); });
+     log(events.join());`,
+    `<head><script>var events = []; const note = (event) => events.push([event.type, event.target.localName, event.isTrusted,
+       event.target.sheet?.cssRules[0].styleSheet?.cssRules.length].join(" "));
+     addEventListener("load", note);</script>
+     <style onload="note(event)">p { color: red }</style>
+     <link rel="stylesheet" onload="note(event)" href="data:text/css,@import 'data:text/css,p{}'">
+     <link rel="stylesheet" onerror="note(event)" href="missing:x"></head>`,
+  ],
+  [
+    "rebuilds a style element's sheet when a comment inside it changes",
+    `const style = document.head.appendChild(document.createElement("style")); const comment = style.appendChild(new Comment());
+     const { sheet } = style; comment.appendData("x"); log(style.sheet === sheet);`,
+  ],
+];
+
+const focusCases: readonly Case[] = [
+  [
+    "gives a top-level document the focus and a frame only :focus-within",
+    `const frame = document.createElement("iframe"); document.body.append(frame); const page = frame.contentDocument;
+     const input = page.body.appendChild(page.createElement("input"));
+     const show = () => log(document.hasFocus(), page.hasFocus(), document.activeElement.localName,
+       ...[":focus", ":focus-within", ":focus-visible"].map((selector) => frame.matches(selector)));
+     show(); input.focus(); show(); frame.remove(); log(page.hasFocus());`,
+  ],
+  [
+    "moves focus off an element that a stylesheet or :focus itself hides",
+    `const { sheet } = document.head.appendChild(document.createElement("style"));
+     sheet.insertRule("#two:focus { display: none }");
+     for (const id of ["one", "two"]) {
+       const input = document.createElement("input"); input.id = id; document.body.append(input);
+       const blurred = new Promise((resolve) => input.addEventListener("blur", resolve)); input.focus();
+       if (id === "one") sheet.insertRule("#one { display: none }");
+       log(document.activeElement === input); await blurred; log(document.activeElement.localName);
+     }`,
+  ],
+  [
+    "keeps focus on an element that is focusable again before the next frame",
+    `const input = document.body.appendChild(document.createElement("input")); input.focus(); let blurs = 0;
+     input.onblur = () => blurs++; input.hidden = true; await Promise.resolve(); input.hidden = false;
+     await new Promise((resolve) => setTimeout(resolve, 60)); log(blurs, document.activeElement === input);`,
+  ],
 ];
 
 const groups = {
@@ -413,6 +457,7 @@ const groups = {
   "Document markup streams": markupStreams,
   "Cloned documents and parsing": documentCases,
   "Script preparation": scriptCases,
+  Focus: focusCases,
 };
 for (const [group, cases] of Object.entries(groups))
   describe(group, () => {

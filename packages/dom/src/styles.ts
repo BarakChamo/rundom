@@ -594,7 +594,14 @@ export function clearAdoptedStylesheets(root: Raw.ParentNode): void {
   if (state) state.values.length = 0;
 }
 
-type SheetRecord = { text: string; sheet: Sheet; rules: Rule[]; errors: string[] };
+type SheetRecord = {
+  text: string;
+  sheet: Sheet;
+  rules: Rule[];
+  errors: string[];
+  /** Settles once every nested import has loaded or failed. */
+  imports?: Promise<boolean> | undefined;
+};
 
 const dimensionProperties = new Set([
   "width",
@@ -7665,7 +7672,7 @@ export function createStyles(input: {
     const defer =
       syntax?.ast.type === "StyleSheet" &&
       !syntax.ast.children.some((node) => node.type === "Atrule" && node.name === "import");
-    const record = defer
+    const record: SheetRecord & { sourceVersion: number } = defer
       ? deferAttachedRules(sheet, text, sourceVersion, syntax)
       : populateSheet(sheet, text, sourceVersion, syntax);
     sheets.set(node, record);
@@ -7677,9 +7684,10 @@ export function createStyles(input: {
         ? (href ?? base ?? input.baseURL())
         : undefined;
     reportErrors(record);
-    if (importBase !== undefined)
-      trackImportTree(node, loadImports(node, record, importBase, new Set([importBase]), encoding));
-    else if (node.tagName === "style") input.queueInlineLoad(node);
+    if (importBase !== undefined) {
+      record.imports = loadImports(node, record, importBase, new Set([importBase]), encoding);
+      trackImportTree(node, record.imports);
+    } else if (node.tagName === "style") input.queueInlineLoad(node);
     return record.sheet;
   }
 
@@ -11676,6 +11684,7 @@ export function createStyles(input: {
     adopted: (root: Raw.ParentNode) => adoption(root).view,
     setAdopted,
     applySheet,
+    pendingImports: (node: Raw.Element) => sheets.get(node)?.imports,
     applyInline,
     captureInlineBase: inlineStyle,
     exposeSheet,
