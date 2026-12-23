@@ -10201,13 +10201,6 @@ function buildWindow(
       }
       return constructHTMLElement(HTMLElement, new.target);
     }
-    get innerText(): string {
-      // A headless document uses the descendant-text fallback for unrendered elements.
-      return this.textContent ?? "";
-    }
-    set innerText(value: string | null) {
-      replaceChildren(element(this), renderedTextChildren(value));
-    }
     get outerText(): string {
       return this.textContent ?? "";
     }

@@ -1400,7 +1400,6 @@ HTMLElement.prototype [[Prototype]]=Element.prototype
   contentEditable: accessor ec get=fn("get contentEditable",0,own) set=fn("set contentEditable",1,own)
   isContentEditable: accessor ec get=fn("get isContentEditable",0,own) set=-
   nonce: accessor ec get=fn("get nonce",0,own) set=fn("set nonce",1,own)
-  innerText: accessor ec get=fn("get innerText",0,own) set=fn("set innerText",1,own)
   outerText: accessor ec get=fn("get outerText",0,own) set=fn("set outerText",1,own)
   attachInternals: data ecw fn("attachInternals",0,own)
   dataset: accessor ec get=fn("get dataset",0,own) set=-

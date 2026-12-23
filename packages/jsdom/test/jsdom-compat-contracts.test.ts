@@ -662,3 +662,23 @@ describe.each(providers)("$name link activation", ({ Constructor }) => {
     }
   });
 });
+
+describe.each(providers)("$name HTMLElement.innerText", ({ Constructor }) => {
+  it("should be absent, because there is no rendering to read", () => {
+    // Given: an element with text.
+    const { window } = new Constructor(`<p>text</p>`);
+    try {
+      const paragraph = htmlElement(window, window.document.querySelector("p"));
+      expect(Reflect.get(paragraph, "innerText")).toBeUndefined();
+      // When: script assigns the property.
+      Reflect.set(paragraph, "innerText", "other");
+      // Then: it is an ordinary property and the tree is untouched.
+      expect([Reflect.get(paragraph, "innerText"), paragraph.textContent]).toEqual([
+        "other",
+        "text",
+      ]);
+    } finally {
+      window.close();
+    }
+  });
+});

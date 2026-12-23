@@ -4077,30 +4077,6 @@ it("reflects the legacy marquee interface with jsdom's unsigned defaults", () =>
   }
 });
 
-it("replaces innerText with text and line-break nodes and updates attached styles", () => {
-  // Given a regular HTML element and an attached stylesheet.
-  const { window } = new JSDOM("<div><em>old</em></div><style></style>");
-  try {
-    const block = window.document.querySelector("div");
-    const style = window.document.querySelector("style");
-    if (!(block instanceof window.HTMLElement) || !(style instanceof window.HTMLStyleElement))
-      throw new Error("Expected HTML elements");
-
-    // When callers assign literal text, mixed line breaks, and CSS.
-    block.innerText = "first\r\n<second>\r";
-    style.innerText = "div { color: red; }";
-
-    // Then markup is escaped, line breaks are elements, and the stylesheet is reparsed.
-    expect(block.innerHTML).toBe("first<br>&lt;second&gt;<br>");
-    expect(style.sheet?.cssRules.length).toBe(1);
-    expect(window.getComputedStyle(block).color).toBe("rgb(255, 0, 0)");
-    block.innerText = null;
-    expect(block.childNodes.length).toBe(0);
-  } finally {
-    window.close();
-  }
-});
-
 it("replaces outerText and merges only its immediate text neighbors", () => {
   // Given adjacent text nodes on either side of an element.
   const { window } = new JSDOM("<div></div>");
