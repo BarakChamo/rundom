@@ -346,10 +346,14 @@ let declaredNames: ReadonlySet<string> | undefined;
 
 /** Whether jsdom's sheet declares `name`, so it is a longhand with an initial value. */
 export function isUserAgentLonghand(name: string): boolean {
-  declaredNames ??= new Set(
+  return userAgentNames().has(name);
+}
+
+/** Every longhand jsdom's sheet declares. */
+export function userAgentNames(): ReadonlySet<string> {
+  return (declaredNames ??= new Set(
     userAgentTable().rules.flatMap((rule) => rule.declarations.map(([declared]) => declared)),
-  );
-  return declaredNames.has(name);
+  ));
 }
 
 /** A rule's specified longhands, in jsdom's order. */

@@ -109,6 +109,8 @@ function rememberTrap(view: object, target: object): void {
 
 type ComputedSource = DeclarationImplementation | (() => object | undefined);
 type ComputedResolver = (target: object) => DeclarationImplementation;
+/** Answers one property of a live computed view directly, or declines with undefined. */
+type PointRead = (name: string) => string | undefined;
 // Declaration views keep their private state in native slots on the never-escaping proxy target
 // (cheap ordinary object slots) instead of WeakMaps, whose values survive minor GCs while their
 // keys are young. Computed views hold their source and owning resolver; inline and ordinary views
@@ -121,6 +123,7 @@ class ComputedTarget extends SlotTarget {
   #source: ComputedSource | undefined;
   #resolve: ComputedResolver | undefined;
   #connected: (() => boolean) | undefined;
+  #point: PointRead | undefined;
   #implementation: DeclarationImplementation | undefined;
   #view: object | undefined = undefined;
   constructor(
@@ -129,8 +132,10 @@ class ComputedTarget extends SlotTarget {
     resolve: ComputedResolver | undefined,
     connected: (() => boolean) | undefined,
     implementation?: DeclarationImplementation,
+    point?: PointRead,
   ) {
     super(target);
+    this.#point = point;
     this.#source = source;
     this.#resolve = resolve;
     this.#connected = connected;
@@ -144,6 +149,10 @@ class ComputedTarget extends SlotTarget {
   }
   static connected(target: object): (() => boolean) | undefined {
     return #connected in target ? target.#connected : undefined;
+  }
+  /** The direct reader of the live view `view`, when the read came through that view's own trap. */
+  static point(target: object, view: object): PointRead | undefined {
+    return #view in target && target.#view === view ? target.#point : undefined;
   }
   static attach(target: object, view: object): void {
     if (#view in target) target.#view = view;
@@ -464,6 +473,13 @@ export function createDeclarationViews(input: {
       return position === 0xffffffff ? "" : (this[position] ?? "");
     }
     getPropertyValue(property: string): string {
+      const point = arguments.length > 0 ? pointReader(this) : undefined;
+      if (point) {
+        // Converted once: the conversion can run page code.
+        property = propertyName(property);
+        const value = point(property);
+        if (value !== undefined) return value;
+      }
       const style = receiver(this);
       if (arguments.length === 0) throw new TypeError("1 argument required, but only 0 present.");
       return (style.reference?.() ?? style).getPropertyValue(propertyName(property));
@@ -608,6 +624,8 @@ export function createDeclarationViews(input: {
       configurable: true,
       enumerable: true,
       get() {
+        const value = pointReader(this)?.(property);
+        if (value !== undefined) return value;
         const style = receiver(this);
         const deferred = deferredDeclarations.get(style);
         return deferred
@@ -747,6 +765,11 @@ export function createDeclarationViews(input: {
     (target, index) => inlineTarget(target).item(index),
   );
   let computedClosed = false;
+  function pointReader(view: object): PointRead | undefined {
+    return view === trapView && trapTarget && !computedClosed
+      ? ComputedTarget.point(trapTarget, view)
+      : undefined;
+  }
   /** Reads only this Window's open computed targets, matching its former per-Window side table. */
   function computedSource(target: object): ComputedSource | undefined {
     return computedClosed || ComputedTarget.resolver(target) !== computedValue
@@ -809,9 +832,10 @@ export function createDeclarationViews(input: {
     prototype: object,
     value: ComputedSource,
     connected?: () => boolean,
+    point?: PointRead,
   ): CSSStyleProperties {
     const target = Object.create(prototype) as CSSStyleProperties;
-    new ComputedTarget(target, value, computedValue, connected);
+    new ComputedTarget(target, value, computedValue, connected, undefined, point);
     if (resolvingLiveSource) return target;
     const view = new Proxy<CSSStyleProperties>(target, computedHandler);
     ComputedTarget.attach(target, view);
@@ -869,8 +893,9 @@ export function createDeclarationViews(input: {
     liveView(
       read: () => CSSStyleProperties | undefined,
       connected: () => boolean,
+      point?: PointRead,
     ): CSSStyleProperties {
-      return publishComputed(propertyPrototype, read, connected);
+      return publishComputed(propertyPrototype, read, connected, point);
     },
     closeComputed(): void {
       computedClosed = true;

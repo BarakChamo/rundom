@@ -43,6 +43,7 @@ import { inheritedProperties as inherited } from "./css-inherited.js";
 import {
   matchUserAgentRules,
   userAgentEntries,
+  userAgentNames,
   userAgentAttributes,
   userAgentSiblingKey,
   type UserAgentMatches,
@@ -51,6 +52,7 @@ import {
   type UserAgentSnapshot,
 } from "./css-user-agent.js";
 import type { ChangeDependency, ChangeEpochs } from "./change-epochs.js";
+import { createPointReader, type PointRule, type PointSheet } from "./computed-point.js";
 import { stylesheetErrors } from "./css-diagnostics.js";
 import { logicalCounterparts, logicalGroups, logicalPairs } from "./css-logical.js";
 import { acceptsAnchors, anchorComponents } from "./css-anchor.js";
@@ -1676,6 +1678,10 @@ function createDeclarationInterface(key: symbol) {
         return undefined;
     }
     return unsetComputedValue(name);
+  }
+  /** The longhands a shorthand or alias writes; undefined for an ordinary longhand. */
+  function shorthandWrites(source: string): ReadonlySet<string> | undefined {
+    return plainNameKind(source) & (plainShorthand | plainGeneral) ? writes(source) : undefined;
   }
   // jsdom shorthands whose cssstyle metadata lists no longhands.
   const metadataLonghandless = new Set(
@@ -3461,6 +3467,7 @@ function createDeclarationInterface(key: symbol) {
     computedView,
     unsetValue,
     writesCounterpart,
+    shorthandWrites,
     writtenLogicalLonghands,
   };
 }
@@ -7938,11 +7945,7 @@ export function createStyles(input: {
     DeclarationImplementation,
     WeakRef<readonly CascadeEntry[]>
   >();
-  function ruleEntries(style: DeclarationImplementation): readonly CascadeEntry[] {
-    const known =
-      privateRuleEntries.get(style) ??
-      (style._length > 96 ? recentRuleEntries.get(style)?.deref() : undefined);
-    if (known) return known;
+  function declaredEntries(style: DeclarationImplementation): CascadeEntry[] {
     const entries: CascadeEntry[] = [];
     const order = borderColorSourceOrder.get(style);
     for (let index = 0; index < style._length; index++) {
@@ -7957,6 +7960,14 @@ export function createStyles(input: {
         order: order?.get(name),
       });
     }
+    return entries;
+  }
+  function ruleEntries(style: DeclarationImplementation): readonly CascadeEntry[] {
+    const known =
+      privateRuleEntries.get(style) ??
+      (style._length > 96 ? recentRuleEntries.get(style)?.deref() : undefined);
+    if (known) return known;
+    const entries = declaredEntries(style);
     // Siblings share a frame only while they share the list, so a long one lasts as long as its use.
     if (entries.length <= 96) privateRuleEntries.set(style, entries);
     else recentRuleEntries.set(style, new WeakRef(entries));
@@ -8665,6 +8676,143 @@ export function createStyles(input: {
     const matches = matchUserAgentRules(element, input);
     if (!matches.direction && !matches.positional) known.set(key, matches);
     return matches;
+  }
+
+  const inertRules: ReadonlySet<Rule["kind"]> = new Set([
+    "counter-style",
+    "font-face",
+    "font-feature-values",
+    "font-palette-values",
+    "function",
+    "keyframes",
+    "layer-statement",
+    "namespace",
+    "page",
+    "position-try",
+    "property",
+    "view-transition",
+  ]);
+  const pointRuleLimit = 4096;
+  const privatePointSheets = new WeakMap<Rule[], { quirks: boolean; found: PointSheet | null }>();
+
+  /** The sheet's rules for single-property reads, or null when one needs the full cascade. */
+  function pointSheet({ sheet, rules, text }: SheetRecord, quirks: boolean): PointSheet | null {
+    const isPrivate = privateSheet(sheet);
+    const known = isPrivate ? privatePointSheets.get(rules) : undefined;
+    if (known?.quirks === quirks) return known.found;
+    const found: PointRule[] = [];
+    function add(list: readonly Rule[], conditions: readonly (() => boolean)[]): boolean {
+      return list.every((rule) => {
+        if (inertRules.has(rule.kind)) return true;
+        if (rule.kind === "media") {
+          const { media } = rule.view;
+          const matches = () => mediaListState(media).matches(input.viewport());
+          return add(rule.rules, [...conditions, matches]);
+        }
+        if (rule.kind === "supports")
+          return add(rule.rules, [...conditions, () => rule.view.matches]);
+        if (rule.kind !== "style" || rule.rules.length || found.length >= pointRuleLimit)
+          return false;
+        const selection = styleSelection(rule, undefined, false, quirks);
+        if (selection.containsNesting) return false;
+        found.push({
+          selectors: selection.entries,
+          conditions,
+          entries: () =>
+            isPrivate && rule instanceof ruleInterfaces().PrivateStyleRule
+              ? ruleEntries(rule.cascadeDeclaration())
+              : declaredEntries(ruleDeclaration(rule.view)),
+          related: new Map(),
+        });
+        return true;
+      });
+    }
+    const applies = () => {
+      const { media } = sheetState(sheet);
+      return !sheet.disabled && (!media || mediaListState(media).matches(input.viewport()));
+    };
+    const result = add(rules, [applies])
+      ? { text: isPrivate ? text : undefined, rules: found }
+      : null;
+    // Script can edit an exposed sheet's rules, so its list lasts one CSSOM revision.
+    if (isPrivate) privatePointSheets.set(rules, { quirks, found: result });
+    return result;
+  }
+
+  let pointSheets:
+    | {
+        records: readonly SheetRecord[];
+        cssom: number;
+        quirks: boolean;
+        sheets: readonly PointSheet[] | undefined;
+      }
+    | undefined;
+  // A CSSOM edit discards the list. Rebuilding it pays off only after enough reads without another
+  // edit, so alternating edits and reads stay independent of the number of rules.
+  let editedReads = 0;
+  let editedRevision = 0;
+  function documentPointSheets(): readonly PointSheet[] | undefined {
+    pollDisabledSheets();
+    const records = collect();
+    const quirks = input.quirks(input.document);
+    if (
+      pointSheets?.cssom === cssomRevision &&
+      pointSheets.quirks === quirks &&
+      (pointSheets.records === records ||
+        (pointSheets.records.length === records.length &&
+          pointSheets.records.every((record, index) => record === records[index])))
+    )
+      return pointSheets.sheets;
+    if (cssomRevision !== (pointSheets?.cssom ?? 0)) {
+      if (editedRevision !== cssomRevision) editedReads = 0;
+      editedRevision = cssomRevision;
+      if (editedReads++ < records.reduce((total, { rules }) => total + rules.length, 0) / 64)
+        return;
+    }
+    let sheets: PointSheet[] | undefined = [];
+    for (const record of records) {
+      const found = pointSheet(record, quirks);
+      if (!found) {
+        sheets = undefined;
+        break;
+      }
+      sheets.push(found);
+    }
+    pointSheets = { records, cssom: cssomRevision, quirks, sheets };
+    return sheets;
+  }
+
+  let readPoint: ReturnType<typeof createPointReader> | undefined;
+  /** One computed property of `node` when no stylesheet feature needs its whole declaration. */
+  function pointValue(node: Raw.Element, name: string): string | undefined {
+    if (
+      input.isXML ||
+      didAdoptStylesheets ||
+      input.hasShadowTrees() ||
+      !input.isConnected(node) ||
+      input.ownerDocument(node) !== input.document ||
+      ((name === "width" || name === "height") && frameSizeInput(node, undefined))
+    )
+      return;
+    readPoint ??= createPointReader({
+      sheets: documentPointSheets,
+      shorthandWrites: (source) => declarationInterface().shorthandWrites(source),
+      inline(element) {
+        const text = element.attrs.find((attr) => !attr.namespace && attr.name === "style")?.value;
+        const inline = inlineStyles?.get(element);
+        const style =
+          inline && inline.state !== "stale"
+            ? inline.style
+            : text
+              ? (leanInlineDeclaration(text) ?? inlineStyle(element))
+              : undefined;
+        return style && declaredEntries(style);
+      },
+      userAgentNames,
+      userAgentMatches: (element) => sharedUserAgentMatches(element, input.document),
+      userAgentEntries: (rule) => userAgentInput(rule, 0).entries,
+    });
+    return readPoint(node, name);
   }
 
   /** The table's snapshot of `node`, computed top-down from its nearest known ancestor. */
@@ -11684,6 +11832,7 @@ export function createStyles(input: {
           return snapshot;
         },
         () => input.isConnected(node) && eligible(),
+        (name) => (eligible() ? pointValue(node, name) : undefined),
       );
     },
     focusDisplayCheck,
