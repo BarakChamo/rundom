@@ -1,76 +1,196 @@
-// Recognizes independent CSS longhands whose specified values already have their serialized spelling.
+// Recognizes common inline declarations whose serialized spelling is known without the CSS parser.
 import type { DeclarationImplementation } from "./css-declaration-view.js";
 
 type InlineBlock = {
   readonly text: string;
-  readonly entries: readonly (readonly [string, string])[];
+  readonly entries: readonly (readonly [name: string, value: string])[];
+  /** Whether an entry stands for several longhands, which only the full CSSOM can enumerate. */
+  readonly hasShorthand: boolean;
 };
 
-const empty: InlineBlock = { text: "", entries: [] };
-const sizes = /^(?:(?:min-|max-)?(?:width|height|block-size|inline-size))$/;
+const empty: InlineBlock = { text: "", entries: [], hasShorthand: false };
 // Bound magnitude and precision so CSS number serialization cannot round or switch notation.
-const length = /^(?:0|[1-9][0-9]{0,4})(?:\.[0-9]{0,3}[1-9])?(?:px|em|rem|vw|vh|%)$/;
-const colors = /^(?:black|white|red|green|blue|yellow|orange|purple|transparent)$/;
-const keywords = new Map<string, RegExp>([
-  ["color", colors],
-  ["background-color", colors],
+const number = String.raw`(?:0|[1-9][0-9]{0,4})(?:\.[0-9]{0,3}[1-9])?`;
+const positive = `${number}(?:px|em|rem|vw|vh|%)`;
+const signed = `(?:-(?!0[a-z%]))?${positive}`;
+const channel = "(?:0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])";
+const opaque = `(?:black|white|red|green|blue|yellow|orange|purple|rgb\\(${channel}, ${channel}, ${channel}\\))`;
+const color = `transparent|${opaque}`;
+const exactly = (pattern: string) => new RegExp(`^(?:${pattern})$`);
+const sides = ["top", "right", "bottom", "left"];
+const longhands = new Map<string, RegExp>([
+  ["color", exactly(color)],
+  ["background-color", exactly(color)],
   ["display", /^(?:none|block|inline|flex|grid)$/],
   ["position", /^(?:static|relative|absolute|fixed|sticky)$/],
   ["visibility", /^(?:visible|hidden|collapse)$/],
+  ["opacity", /^(?:0|1|0\.[0-9]{0,3}[1-9])$/],
+  ["z-index", /^(?:auto|0|-?[1-9][0-9]{0,6})$/],
+  ["font-size", exactly(positive)],
+  ["font-weight", /^(?:normal|bold|[1-9]00)$/],
+  ["cursor", /^(?:auto|default|pointer|move|not-allowed)$/],
+  ["pointer-events", /^(?:auto|none)$/],
+  ["box-sizing", /^(?:content-box|border-box)$/],
+  [
+    "transform",
+    exactly(
+      `none|translate[XY]?\\(${signed}\\)|translate\\(${signed}, ${signed}\\)|scale\\(${number}\\)|rotate\\(-?[1-9][0-9]{0,3}deg\\)`,
+    ),
+  ],
+  ...["width", "height", "block-size", "inline-size"].flatMap((name) => [
+    [name, exactly(`auto|${positive}`)] as const,
+    [`min-${name}`, exactly(positive)] as const,
+    [`max-${name}`, exactly(positive)] as const,
+  ]),
+  ...sides.flatMap((side) => [
+    [side, exactly(`auto|${signed}`)] as const,
+    [`margin-${side}`, exactly(`auto|${signed}`)] as const,
+    [`padding-${side}`, exactly(positive)] as const,
+  ]),
+]);
+/** One to four sides, without a side that serialization would drop. */
+const boxSides = (side: string) =>
+  exactly(
+    `(${side})(?: (?!\\1$)(${side})|(?: (${side})) (?!\\1$)(${side})|(?: (${side})) (${side}) (?!\\5$)(${side}))?`,
+  );
+const shorthands = new Map<string, RegExp>([
+  ["margin", boxSides(`auto|${signed}`)],
+  ["padding", boxSides(positive)],
+  ["border", exactly(`${number}px (?:solid|dashed|dotted|double) (?:${color})`)],
+  ["background", exactly(opaque)],
+  [
+    "font",
+    exactly(`(?:bold )?${positive} (?:serif|sans-serif|monospace|Arial|Helvetica|Georgia|Verdana)`),
+  ],
+  ["text-align", /^(?:left|right|center|justify)$/],
+]);
+const customName = /^--[A-Za-z0-9_-]+$/;
+const customValue = /^[A-Za-z0-9.%#-]+$/;
+// Declarations of one family overlap, or combine when serialized.
+const families = new Map<string, string>([
+  ...[...shorthands.keys()].map((name) => [name, name] as const),
+  ["background-color", "background"],
+  ["font-size", "font"],
+  ["font-weight", "font"],
+  ...sides.flatMap((side) => [
+    [side, "inset"] as const,
+    [`margin-${side}`, "margin"] as const,
+    [`padding-${side}`, "padding"] as const,
+  ]),
 ]);
 const entry =
-  /[\t\n\f\r ]*([a-z-]+)[\t\n\f\r ]*:[\t\n\f\r ]*([a-z0-9.%]+)[\t\n\f\r ]*(?:;[\t\n\f\r ]*|$)/y;
+  /[\t\n\f\r ]*([A-Za-z0-9_-]+)[\t\n\f\r ]*:[\t\n\f\r ]*([A-Za-z0-9.%#(), -]*[A-Za-z0-9%)-])[\t\n\f\r ]*(?:;[\t\n\f\r ]*|$)/y;
 const limit = 8;
 
-function recognized(name: string, value: string): boolean {
-  return sizes.test(name) ? length.test(value) : (keywords.get(name)?.test(value) ?? false);
+const isKnown = (name: string) =>
+  longhands.has(name) || shorthands.has(name) || customName.test(name);
+
+const hexColor = /#(?:[0-9a-f]{6}|[0-9a-f]{3})(?![0-9A-Za-z])/gi;
+const unitlessZero = /(?<![^ ])0(?![^ ])/g;
+function decimalColor(hex: string): string {
+  const digits = hex.length === 4 ? hex.replace(/[0-9a-f]/gi, "$&$&") : hex;
+  const channels = [1, 3, 5].map((start) => Number.parseInt(digits.slice(start, start + 2), 16));
+  return `rgb(${channels.join(", ")})`;
 }
 
-/** Parses a bounded list of distinct longhands. Other inputs retain the full CSSOM parser. */
+/** The stored spelling of a supported value, or undefined when only the CSS parser can tell. */
+function storedValue(name: string, value: string): string | undefined {
+  const pattern = longhands.get(name) ?? shorthands.get(name);
+  if (!pattern) return customName.test(name) && customValue.test(value) ? value : undefined;
+  if (pattern.test(value)) return value;
+  const stored = value.includes("#")
+    ? value.replace(hexColor, decimalColor)
+    : value.replace(unitlessZero, "0px");
+  return stored !== value && pattern.test(stored) ? stored : undefined;
+}
+
+/** The value a lone longhand stores, when it is known without the CSS parser. */
+export function independentLonghand(name: string, value: string): string | undefined {
+  return longhands.has(name) ? storedValue(name, value) : undefined;
+}
+
+/** Whether `name` can join the entries without overlapping them or completing a shorthand. */
+function isIndependent(entries: InlineBlock["entries"], name: string): boolean {
+  const family = families.get(name);
+  if (!family) return true;
+  let related = 0;
+  for (const [other] of entries) {
+    if (families.get(other) !== family) continue;
+    if (shorthands.has(other) || shorthands.has(name) || ++related === 3) return false;
+  }
+  return true;
+}
+
+function blockOf(entries: InlineBlock["entries"]): InlineBlock {
+  let text = "";
+  let hasShorthand = false;
+  for (const [name, value] of entries) {
+    text += (text ? " " : "") + name + ": " + value + ";";
+    hasShorthand ||= shorthands.has(name);
+  }
+  return { text, entries, hasShorthand };
+}
+
+// Script usually reads or writes one declaration several times in a row.
+let recentSource = "";
+let recentBlock: InlineBlock | undefined = empty;
+
+/** Parses a bounded list of independent declarations. Other inputs retain the full CSSOM parser. */
 export function parseInlineBlock(source: string): InlineBlock | undefined {
-  if (!source) return empty;
+  if (source === recentSource) return recentBlock;
   if (source.length > 384) return;
+  recentSource = source;
+  return (recentBlock = readBlock(source));
+}
+
+function readBlock(source: string): InlineBlock | undefined {
   const entries: [string, string][] = [];
   let cursor = 0;
-  let text = "";
   while (cursor < source.length && entries.length < limit) {
     entry.lastIndex = cursor;
     const match = entry.exec(source);
     if (!match) return;
     const [, name, value] = match;
-    if (!name || !value || !recognized(name, value) || entries.some(([key]) => key === name))
-      return;
-    entries.push([name, value]);
-    text += (text ? " " : "") + name + ": " + value + ";";
+    const stored = name && value && storedValue(name, value);
+    if (!name || !stored) return;
+    if (entries.some(([key]) => key === name) || !isIndependent(entries, name)) return;
+    entries.push([name, stored]);
     cursor = entry.lastIndex;
   }
-  return cursor === source.length ? { text, entries } : undefined;
+  return cursor === source.length ? blockOf(entries) : undefined;
 }
 
-/** Resolves an independent specified longhand, including its empty value when absent. */
+/** Resolves a specified declaration, including its empty value when absent. */
 function inlineValue(block: InlineBlock, name: string): string | undefined {
-  if (!keywords.has(name) && !sizes.test(name)) return;
-  return block.entries.find(([key]) => key === name)?.[1] ?? "";
+  if (!isKnown(name)) return;
+  const own = block.entries.find(([key]) => key === name);
+  if (own) return own[1];
+  const family = families.get(name);
+  // A related declaration may supply a part of this one.
+  if (family && block.entries.some(([key]) => families.get(key) === family)) return;
+  return "";
 }
 
-/** Serializes a supported update in declaration order. Undefined delegates the whole write to CSSOM. */
-function updateInlineBlock(block: InlineBlock, name: string, value: unknown): string | undefined {
-  if (typeof value !== "string" || (value && !recognized(name, value))) return;
-  const previous = inlineValue(block, name);
-  if (previous === undefined) return;
-  if (previous === value) return block.text;
-  const declaration = name + ": " + value + ";";
-  if (!previous) {
-    if (block.entries.length === limit) return;
-    return (block.text ? block.text + " " : "") + declaration;
-  }
+/** Applies a supported update in declaration order. Undefined delegates the whole write to CSSOM. */
+function updateInlineBlock(
+  block: InlineBlock,
+  name: string,
+  value: unknown,
+): InlineBlock | undefined {
+  if (typeof value !== "string" || !isKnown(name)) return;
+  const stored = value && storedValue(name, value);
+  if (stored === undefined) return;
   const index = block.entries.findIndex(([key]) => key === name);
-  return block.entries
-    .map(([key, current], i) =>
-      i === index ? (value ? declaration : "") : key + ": " + current + ";",
-    )
-    .filter(Boolean)
-    .join(" ");
+  if (index >= 0) {
+    if (block.entries[index]?.[1] === stored) return block;
+    const entries = stored
+      ? block.entries.with(index, [name, stored])
+      : block.entries.toSpliced(index, 1);
+    return blockOf(entries);
+  }
+  if (!stored) return inlineValue(block, name) === undefined ? undefined : block;
+  if (block.entries.length === limit || !isIndependent(block.entries, name)) return;
+  return blockOf([...block.entries, [name, stored]]);
 }
 
 type InlineAccess<Node> = {
@@ -95,13 +215,13 @@ export class InlineDeclaration<Node> implements DeclarationImplementation {
   }
   get _length(): number {
     const block = this.block();
-    if (block) return block.entries.length;
+    if (block && !block.hasShorthand) return block.entries.length;
     const style = this.materialize();
     return style.publicNames?.()?.length ?? style._length;
   }
   item(index: number): string | undefined {
     const block = this.block();
-    if (block) return block.entries[index]?.[0];
+    if (block && !block.hasShorthand) return block.entries[index]?.[0];
     const style = this.materialize();
     const names = style.publicNames?.();
     return names ? names[index] : style[index];
@@ -134,7 +254,11 @@ export class InlineDeclaration<Node> implements DeclarationImplementation {
     if (!block) return false;
     const next = updateInlineBlock(block, name, value);
     if (next === undefined) return false;
-    if (next !== block.text) this.access.update(this.node, next);
+    if (next !== block) {
+      this.access.update(this.node, next.text);
+      recentSource = next.text;
+      recentBlock = next;
+    }
     return true;
   }
   getPropertyValue(name: string): string {

@@ -34,7 +34,7 @@ import {
 import { ownedString } from "./owned-string.js";
 import { createRequire } from "node:module";
 import { serializePhysicalBorder, isPhysicalBorder } from "./css-border-serialization.js";
-import { InlineDeclaration, parseInlineBlock } from "./inline-declaration.js";
+import { independentLonghand, InlineDeclaration, parseInlineBlock } from "./inline-declaration.js";
 import { parseSizeDeclaration } from "./css-sizing.js";
 import { inheritedProperties as inherited } from "./css-inherited.js";
 import {
@@ -2595,7 +2595,7 @@ function createDeclarationInterface(key: symbol) {
       if (property === "caret-color" && value) {
         // A computed auto inherits as auto, and each element uses its own color for it.
         const currentColor = completedForegrounds.get(this) ?? super.getPropertyValue("color");
-        const colorScheme = super.getPropertyValue("color-scheme") || "normal";
+        const colorScheme = this._dark ? "dark" : "light";
         const [caret = "", text = "auto"] = value.split(/ (?![^(]*\))/);
         const used = (part: string) =>
           part === "auto" ? currentColor : resolveColor(part, { currentColor, colorScheme });
@@ -2654,15 +2654,47 @@ function createDeclarationInterface(key: symbol) {
       const ordered = orderedStyles.get(this);
       this.#updateStyle(() => {
         const previous = requestedStyleWrites.get(this);
+        const order = this._length > 1 ? this.#storedNames() : undefined;
         requestedStyleWrites.set(this, { property: name.toLowerCase(), priority: importance });
         try {
           this.#setPropertyValue(name, text, importance);
+          if (order) this.#restoreOrder(name, order);
           ordered?.setProperty(name, text, importance);
         } finally {
           if (previous) requestedStyleWrites.set(this, previous);
           else requestedStyleWrites.delete(this);
         }
       });
+    }
+    #storedNames(): string[] {
+      return Array.from({ length: this._length }, (_, index) => this[index] ?? "");
+    }
+    /** A rewritten declaration keeps its place; cssstyle's shorthand setters append theirs anew. */
+    #restoreOrder(written: string, previous: readonly string[]): void {
+      const current = this.#storedNames();
+      const kept = previous.filter((name) => this._values.has(name));
+      if (kept.every((name, index) => name === current[index])) return;
+      const members = new Set([
+        ...writes(written),
+        ...(referenceShorthands().get(written)?.flat() ?? []),
+      ]);
+      const isMember = (name: string) => name === written || members.has(name);
+      const start = previous.findIndex(isMember);
+      const end = previous.findLastIndex(isMember);
+      // cssstyle's own order within one shorthand is the one publicNames() reads.
+      const group = previous.slice(start, end + 1).every(isMember) ? current.filter(isMember) : [];
+      const names = new Set<string>();
+      for (const name of kept) {
+        if (isMember(name)) for (const member of group) names.add(member);
+        names.add(name);
+      }
+      for (const name of current) names.add(name);
+      this.#indexRevision++;
+      let index = 0;
+      for (const name of names) {
+        this[index] = name;
+        this._propertyIndices.set(name, index++);
+      }
     }
     #setPropertyValue(property: string, value: string, priority: string): void {
       if (
@@ -2758,6 +2790,7 @@ function createDeclarationInterface(key: symbol) {
       ) {
         const parsed = expandedDeclaration(name, value, priority === "important");
         if (!parsed) return;
+        if (name === "background") this.#removeProperty(name);
         for (const [child, component] of parsed.entries) {
           this._setProperty(child, component, priority);
         }
@@ -7403,7 +7436,7 @@ export function createStyles(input: {
     const text = node.attrs.find((attr) => !attr.namespace && attr.name === "style")?.value;
     if (text) {
       const block = parseInlineBlock(text);
-      if (block) {
+      if (block && !block.hasShorthand) {
         // These disjoint longhands already own CSSOM's exact specified values.
         // Seed the fresh indices in source order without issuing a second attribute mutation.
         state.style._updating = true;
@@ -9097,8 +9130,7 @@ export function createStyles(input: {
           !statefulInline.test(name) &&
           !/[\t\n\f\r]| {2}/.test(value)
             ? // The inline recognizer's values are the ones inlineStyle() seeds into cssstyle.
-              (leanStoredValue(name, value) ??
-              parseInlineBlock(`${name}: ${value}`)?.entries[0]?.[1])
+              (leanStoredValue(name, value) ?? independentLonghand(name, value))
             : undefined;
         if (stored === undefined) {
           values.clear();
