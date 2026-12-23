@@ -1359,6 +1359,8 @@ const realmTreeOperations = new WeakMap<
       fragment: Raw.DocumentFragment,
       settings: ShadowSettings,
     ) => object;
+    /** Tracks shadow trees that arrive from another Window, whose sheets now register here. */
+    receiveShadowTrees: (trees: readonly Raw.DocumentFragment[]) => void;
     enableForeignCapabilities: () => void;
     revision: () => number;
     /** Records that a node left this Window for another, which changes its child lists. */
@@ -1422,14 +1424,16 @@ const realmTreeOperations = new WeakMap<
 function rememberCreationRealm({
   root,
   realm,
-  isForeignTransfer = false,
+  destination,
 }: {
   root: Raw.Node;
   realm: symbol;
-  isForeignTransfer?: boolean;
+  /** The Window a foreign subtree moves to. */
+  destination?: symbol;
 }): void {
   const pending = [root];
-  const creators = isForeignTransfer ? new Set([realm]) : undefined;
+  const creators = destination ? new Set([realm]) : undefined;
+  const shadows: Raw.DocumentFragment[] = [];
   // Moving a subtree preserves original prototypes, including descendants never previously exposed.
   while (pending.length) {
     const node = pending.pop();
@@ -1445,10 +1449,15 @@ function rememberCreationRealm({
     const content = templateContent(node);
     if (content) pending.push(content);
     const shadow = tree.isElementNode(node) && shadowRoots.get(node);
-    if (shadow) pending.push(shadow);
+    if (shadow) {
+      pending.push(shadow);
+      shadows.push(shadow);
+    }
   }
   if (creators)
     for (const creator of creators) realmTreeOperations.get(creator)?.enableForeignCapabilities();
+  if (destination && shadows.length)
+    realmTreeOperations.get(destination)?.receiveShadowTrees(shadows);
 }
 
 const realmWrappers = new WeakMap<symbol, (node: Raw.Node) => { nodeType: number }>();
@@ -3259,12 +3268,7 @@ function buildWindow(
       assignedSlot,
       shadowRoot: (node) => shadowRoots.get(node),
       shadowHost: (root) => shadowHosts.get(root),
-      shadowTrees: () => {
-        const live = shadowTrees.flatMap((reference) => reference.deref() ?? []);
-        if (live.length < shadowTrees.length)
-          shadowTrees = shadowTrees.filter((reference) => reference.deref());
-        return live;
-      },
+      shadowTrees: liveShadowTrees,
       hasShadowTrees: () => shadowTrees.length !== 0,
       isConnected: (node) => isDocumentRecord(treeRoot(node, true)),
       styleScope,
@@ -3705,6 +3709,13 @@ function buildWindow(
   realmDocuments.set(token, source);
   realmTreeOperations.set(token, {
     enableForeignCapabilities,
+    receiveShadowTrees(trees) {
+      const known = new Set(liveShadowTrees());
+      for (const root of trees) {
+        if (!known.has(root)) shadowTrees.push(new WeakRef(root));
+        shadowSheetsChanged(root);
+      }
+    },
     installShadowRoot: (host, fragment, settings) =>
       installShadowRoot(wrapElement(host), host, fragment, settings),
     documentFactory: intrinsicDocumentFactory,
@@ -5760,7 +5771,7 @@ function buildWindow(
         rememberCreationRealm({
           root: member,
           realm: creationRealm(member) === token ? priorRealm : creationRealm(member),
-          isForeignTransfer: true,
+          destination: token,
         });
         if (member.parentNode) realmTreeOperations.get(priorRealm)?.remove(member);
       } else if (member.parentNode) {
@@ -17951,7 +17962,7 @@ function buildWindow(
     const fragment = tree.createDocumentFragment();
     for (let index = 0; index < count; index++) {
       const option = tree.createElement("option", html.NS.HTML, []);
-      if (realm !== token) rememberCreationRealm({ root: option, realm, isForeignTransfer: true });
+      if (realm !== token) rememberCreationRealm({ root: option, realm, destination: realm });
       tree.appendChild(fragment, option);
     }
     const handle = owned(new DocumentFragment(token, fragment), owner);
@@ -19293,7 +19304,11 @@ function buildWindow(
       const destinationRealm = documentRealms.get(owner) ?? token;
       if (previousRealm !== destinationRealm) {
         realmTreeOperations.get(previousRealm)?.structureChanged();
-        rememberCreationRealm({ root: record.node, realm: record.realm, isForeignTransfer: true });
+        rememberCreationRealm({
+          root: record.node,
+          realm: record.realm,
+          destination: destinationRealm,
+        });
       }
       const attributeOwner = attrOwners?.get(node);
       if (attributeOwner) {
@@ -22921,12 +22936,36 @@ function buildWindow(
     request?.abort.abort();
   }
 
+  /** Whether removing the subtree can remove a sheet owner, in it or in a shadow tree it hosts. */
+  function mayHoldSheetOwner(root: Raw.Element): boolean {
+    if (!hasShadowRoots) return containsSheetOwner(root);
+    if (!root.childNodes.length && !shadowRoots.has(root)) return isSheetOwner(root);
+    // Only a recorded summary covers shadow trees.
+    const summary = subtreeSummary(root);
+    return summary === undefined || (summary & SubtreeKind.sheetOwner) !== 0;
+  }
+
+  /** Forgets the sheets collected from a shadow tree that the document's own changes do not name. */
+  function shadowSheetsChanged(root: Raw.Node): void {
+    stylesheetDiscoveryRevision++;
+    styleBinding?.invalidateSheetMembership(root);
+  }
+
+  function liveShadowTrees(): Raw.DocumentFragment[] {
+    const live = shadowTrees.flatMap((reference) => reference.deref() ?? []);
+    if (live.length < shadowTrees.length)
+      shadowTrees = shadowTrees.filter((reference) => reference.deref());
+    return live;
+  }
+
   function disconnectResourcesIn(root: Raw.ChildNode): void {
     // A style element that returns gets a new sheet, without the edits scripts made to the old one.
-    // shortcut: a style inside a shadow tree keeps its sheet when its host moves; walk shadow trees here if pages notice.
-    if (styleBinding && isRawElement(root) && containsSheetOwner(root)) {
-      invalidateStyleSource(root);
-      for (const node of descendants(root)) if (isRawElement(node)) invalidateStyleSource(node);
+    if (styleBinding && isRawElement(root) && mayHoldSheetOwner(root)) {
+      for (const node of shadowIncludingElements(root)) {
+        if (!invalidateStyleSource(node) || !hasShadowRoots) continue;
+        const holder = treeRoot(node);
+        if (shadowHosts.has(holder)) shadowSheetsChanged(holder);
+      }
     }
     if ((!frameStates.size && !linkRequests) || !isRawElement(root)) return;
     let frameRemoved = false;

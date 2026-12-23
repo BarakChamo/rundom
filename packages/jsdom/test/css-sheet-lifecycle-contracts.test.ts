@@ -145,4 +145,72 @@ describe.each([
     // Then: the retained computed style follows it.
     expect(computed.color).toBe("rgb(0, 128, 0)");
   });
+
+  const angle = `<style>@property --angle { syntax: "<angle>"; inherits: false; initial-value: 7deg }</style>`;
+  function shadowHost(document: Window["document"], markup: string) {
+    const host = document.createElement("div");
+    const shadow = host.attachShadow({ mode: "open" });
+    shadow.innerHTML = markup;
+    return { host, shadow };
+  }
+
+  it("registers @property from a shadow tree in the document it moves to", () => {
+    // Given: a page and a frame that both read an unregistered property.
+    const document = open("<iframe></iframe>");
+    const frame = (element(document, "iframe") as InstanceType<Window["HTMLIFrameElement"]>)
+      .contentWindow as Window;
+    const read = () =>
+      [w, frame].map((view) =>
+        view.getComputedStyle(view.document.body!).getPropertyValue("--angle"),
+      );
+    const { host, shadow } = shadowHost(document, angle);
+    expect(read()).toEqual(["", ""]);
+    // When/Then: the registration follows the host back and forth, and when adopted while detached.
+    document.body!.append(host);
+    expect(read()).toEqual(["7deg", ""]);
+    frame.document.body!.append(host);
+    expect(read()).toEqual(["", "7deg"]);
+    document.body!.append(host);
+    expect(read()).toEqual(["7deg", ""]);
+    host.remove();
+    frame.document.adoptNode(host);
+    expect(read()).toEqual(["", ""]);
+    frame.document.body!.append(host);
+    expect(read()).toEqual(["", "7deg"]);
+    // And: a later edit of the moved sheet applies there.
+    shadow.querySelector("style")!.textContent = "";
+    expect(read()).toEqual(["", ""]);
+  });
+
+  it("gives a style in a shadow tree a new sheet when its host moves", () => {
+    // Given: nested shadow trees whose sheets a script edited.
+    const document = open("<section></section>");
+    const { host, shadow } = shadowHost(document, "<style>p { color: red }</style><p></p>");
+    const inner = shadowHost(document, "<style>b {}</style>");
+    shadow.append(inner.host);
+    document.body!.append(host);
+    const [style, innerStyle] = [shadow, inner.shadow].map(
+      (root) => root.querySelector("style") as InstanceType<Window["HTMLStyleElement"]>,
+    );
+    if (!style || !innerStyle) throw new Error("Expected both styles");
+    const target = shadow.querySelector("p")!;
+    const sheets = () => [style.sheet, innerStyle.sheet];
+    const first = sheets();
+    first[0]!.insertRule("p { color: blue }", 1);
+    expect(w.getComputedStyle(target).color).toBe("rgb(0, 0, 255)");
+    // When: the host moves within the document.
+    element(document, "section").append(host);
+    // Then: both sheets are new and the edit is gone.
+    const second = sheets();
+    expect([second[0] === first[0], second[1] === first[1]]).toEqual([false, false]);
+    expect([first[0]!.ownerNode, second[0]!.ownerNode]).toEqual([null, style]);
+    expect([...shadow.styleSheets]).toEqual([second[0]]);
+    expect(w.getComputedStyle(target).color).toBe("rgb(255, 0, 0)");
+    // When/Then: an ancestor's removal and return do the same.
+    element(document, "section").remove();
+    expect([...sheets(), shadow.styleSheets.length]).toEqual([null, null, 0]);
+    document.body!.append(host);
+    expect(sheets().map((sheet, index) => sheet === second[index])).toEqual([false, false]);
+    expect(shadow.styleSheets.length).toBe(1);
+  });
 });

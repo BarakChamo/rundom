@@ -417,7 +417,7 @@ First-use CSS cost (2026-12-17). A contextual longhand (easing lists, CSS-wide k
 
 **State that selectors read outside the tree.** The fragment target and user validity are not attributes, so code that changes them calls `elementStateChanged()`; otherwise computed styles go stale.
 
-**A returning style element gets a new sheet.** Removing a `<style>` and inserting it again parses its text afresh, as in jsdom, so rules added with `insertRule` are lost. A style inside a shadow tree keeps its sheet when its host moves.
+**A returning style element gets a new sheet.** Removing a `<style>` and inserting it again parses its text afresh, as in jsdom, so rules added with `insertRule` are lost. The same holds for a style inside a shadow tree when its host moves.
 
 **Which stylesheet errors reach the virtual console.** jsdom reports broken tokens and unbalanced blocks and stays silent about invalid rules. `css-diagnostics.ts` scans for those and lets the bundled jsdom parser word the few it finds; css-tree's own errors are never shown.
 
