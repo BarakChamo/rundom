@@ -7850,14 +7850,14 @@ export function createStyles(input: {
   };
   const privateRuleEntries = new WeakMap<DeclarationImplementation, readonly CascadeEntry[]>();
   const themeBlocks = new WeakMap<readonly CascadeEntry[], CustomBlock>();
-  const recentThemeEntries = new WeakMap<
+  const recentRuleEntries = new WeakMap<
     DeclarationImplementation,
     WeakRef<readonly CascadeEntry[]>
   >();
   function ruleEntries(style: DeclarationImplementation): readonly CascadeEntry[] {
     const known =
       privateRuleEntries.get(style) ??
-      (style._length > 96 ? recentThemeEntries.get(style)?.deref() : undefined);
+      (style._length > 96 ? recentRuleEntries.get(style)?.deref() : undefined);
     if (known) return known;
     const entries: CascadeEntry[] = [];
     const order = borderColorSourceOrder.get(style);
@@ -7873,7 +7873,9 @@ export function createStyles(input: {
         order: order?.get(name),
       });
     }
+    // Siblings share a frame only while they share the list, so a long one lasts as long as its use.
     if (entries.length <= 96) privateRuleEntries.set(style, entries);
+    else recentRuleEntries.set(style, new WeakRef(entries));
     if (
       entries.length >= minimumPackedTokens &&
       entries.length <= 512 &&
@@ -7882,7 +7884,6 @@ export function createStyles(input: {
       const block = customBlock(new Map(entries.map(({ name, value }) => [name, value])));
       if (block.characters <= 32768) {
         themeBlocks.set(entries, block);
-        if (entries.length > 96) recentThemeEntries.set(style, new WeakRef(entries));
       }
     }
     return entries;

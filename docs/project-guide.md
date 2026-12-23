@@ -393,6 +393,8 @@ First-use CSS cost (2026-12-17). A contextual longhand (easing lists, CSS-wide k
 
 **Cached styles do not hold rules.** Computed frames name the rules they took by number, so a removed sheet and its rules can be collected while the element lives on.
 
+**Long rules keep one entry list.** Siblings share a frame only when they match the same entry list. A rule with more than 96 declarations (`all` expands to about 560) keeps its list through a weak reference while any frame uses it; rebuilding it per element made `all: revert-layer` cost about 0.8 ms per sibling instead of about 12 µs.
+
 **A document without a `<base>` remembers that.** Resolving the document base searched the whole tree after every URL change. The cache now also records that there is no base element, and an inserted `<base>` clears it: `history.replaceState` on a 600-element page went from 26 µs to 0.2 (jsdom 27).
 
 **Running Web Platform Tests locally.** `qualification/wpt-local.mjs` runs named test titles against RunDOM or jsdom without CI. Start the servers with its `serve` command and `WPT_CHECKOUT` pointing at a checkout of the revision jsdom pins, then run titles by substring; `--reference` runs jsdom and `--known` lists the recorded gaps.
