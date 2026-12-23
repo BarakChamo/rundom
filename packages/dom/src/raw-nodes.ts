@@ -106,6 +106,9 @@ export function createRawFragment(): Raw.DocumentFragment {
   return node;
 }
 
+// The parser may create these again from the same token when markup is misnested.
+const formattingTags = new Set("a b big code em font i nobr s small strike strong tt u".split(" "));
+
 /**
  * parse5's default adapter with node construction routed through the creators above. Its text and
  * doctype insertion build literals internally, so those three methods are restated with the same
@@ -115,7 +118,13 @@ export const rawTreeAdapter: TreeAdapter<Raw.DefaultTreeAdapterMap> = {
   ...defaultTreeAdapter,
   createDocument: () => createRawDocument(),
   createDocumentFragment: createRawFragment,
-  createElement: createRawElement,
+  createElement: (tagName, namespaceURI, attrs) =>
+    createRawElement(
+      tagName,
+      namespaceURI,
+      // Copies made from one token must not share attributes: editing one would edit them all.
+      formattingTags.has(tagName) ? attrs.map((attribute) => ({ ...attribute })) : attrs,
+    ),
   createCommentNode: (data) => createRawComment(data),
   createTextNode: (value) => createRawText(value),
   insertText(parentNode, text) {

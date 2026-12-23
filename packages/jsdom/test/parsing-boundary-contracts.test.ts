@@ -33,6 +33,28 @@ describe.each([
     },
   );
 
+  it.each([
+    '<p><b class="x">1</p><p>2</p>',
+    "<p><b>1</p><p>2</p>",
+    '<a class="x">1<button><a>2</a></button>',
+  ])("gives elements repeated by misnested %s their own attributes", (markup) => {
+    // Given: one start tag the parser turns into two elements, in a document and a fragment.
+    const { window } = new Constructor(`<!doctype html><body>${markup}`);
+    const container = window.document.createElement("div");
+    container.innerHTML = markup;
+    for (const root of [window.document.body!, container]) {
+      const [first, second] = root.querySelectorAll("a, b");
+      const before = second?.outerHTML;
+      // When: the first is edited in place and given another attribute.
+      first?.setAttribute("class", "changed");
+      first?.setAttribute("title", "added");
+      // Then: the second keeps what the start tag said.
+      expect(before).toBeDefined();
+      expect(second?.outerHTML).toBe(before);
+    }
+    window.close();
+  });
+
   it("accepts a borrowed XMLSerializer receiver and rejects a forged receiver", () => {
     // Given: one Window supplies the method and another supplies a genuine serializer.
     const left = new Constructor("<p>text</p>");
