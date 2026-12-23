@@ -8,15 +8,15 @@ const white = "rgb(255, 255, 255)";
 const foreground: PaletteColor = [black, white];
 const background: PaletteColor = [white, black];
 const selection: PaletteColor = ["rgb(0, 153, 255)", "rgb(0, 51, 255)"];
-// System palettes are UA-defined. Keep the deterministic jsdom 30.1.3 palette,
-// including its button-text value, so headless consumers have reproducible results.
+// System palettes are UA-defined. Keep jsdom 31.3.0's deterministic palette, so headless
+// consumers have reproducible results.
 const palette = new Map<string, PaletteColor>([
   ["accentcolor", selection],
   ["accentcolortext", foreground],
   ["activetext", ["rgb(255, 0, 0)", "rgb(255, 102, 102)"]],
   ["buttonborder", ["rgb(51, 51, 51)", "rgb(204, 204, 204)"]],
   ["buttonface", ["rgb(204, 204, 204)", "rgb(51, 51, 51)"]],
-  ["buttontext", [black, "rgb(255, 255, 155)"]],
+  ["buttontext", foreground],
   ["canvas", background],
   ["canvastext", foreground],
   ["field", background],
@@ -28,7 +28,7 @@ const palette = new Map<string, PaletteColor>([
   ["mark", ["rgb(255, 255, 0)", "rgb(204, 0, 153)"]],
   ["marktext", foreground],
   ["selecteditem", selection],
-  ["selecteditemtext", foreground],
+  ["selecteditemtext", background],
   ["visitedtext", ["rgb(128, 0, 128)", "rgb(255, 51, 255)"]],
 ]);
 const aliases = new Map([

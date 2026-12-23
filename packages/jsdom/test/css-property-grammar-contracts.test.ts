@@ -117,6 +117,42 @@ describe.each([
     }
   });
 
+  it.each([
+    ["caret-color", "auto", "rgb(1, 2, 3)"],
+    ["caret-color", "currentcolor red", "rgb(1, 2, 3) rgb(255, 0, 0)"],
+    ["scrollbar-color", "red blue", "rgb(255, 0, 0) rgb(0, 0, 255)"],
+    ["accent-color", "auto", "auto"],
+    ["text-shadow", "1em 1px red", "rgb(255, 0, 0) 10px 1px"],
+    ["text-decoration", "underline red", "underline rgb(255, 0, 0)"],
+    ["text-decoration", "none", "none"],
+    ["font-variation-settings", '"wght" 1, "opsz" 2, "wght" 3', '"opsz" 2, "wght" 3'],
+    ["animation-duration", "2s, auto", "2s, 0s"],
+    [
+      "background-image",
+      "cross-fade(red 33%, blue)",
+      "cross-fade(rgb(255, 0, 0) 33%, rgb(0, 0, 255))",
+    ],
+    ["width", "env(missing, 7px)", "7px"],
+    ["color", "var(--missing, {rgb(4, 5, 6)})", "rgb(4, 5, 6)"],
+    ["display", "math", "inline"],
+    ["display", "block math", "block"],
+    ["border-top", "thin", "0px rgb(1, 2, 3)"],
+  ])("computes %s: %s", (name, value, expected) => {
+    // Given: a declared value whose computed text differs from its specified text
+    const { window: w } = new Constructor("<p></p>");
+    try {
+      const target = w.document.querySelector("p");
+      if (!target) throw new Error("Expected target");
+      target.style.cssText = `color: rgb(1, 2, 3); font-size: 10px; ${name}: ${value}`;
+      // When: the computed value is read
+      const computed = w.getComputedStyle(target).getPropertyValue(name);
+      // Then: colors, lists and omitted parts have their computed form
+      expect(computed).toBe(expected);
+    } finally {
+      w.close();
+    }
+  });
+
   it("exposes the CSS namespace class-string descriptor", () => {
     // Given: namespace identity has a configurable, readonly, non-enumerable symbol tag.
     const { window: w } = new Constructor();

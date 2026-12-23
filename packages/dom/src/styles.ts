@@ -757,6 +757,9 @@ function declarationProperties(): readonly StyleProperty[] {
             .replace(/^webkit-/, "-webkit-"),
   })));
 }
+const textDecorationLonghands = ["line", "thickness", "style", "color"].map(
+  (part) => `text-decoration-${part}`,
+);
 const deferredShorthandLonghands = new Map<string, readonly string[]>([
   ["margin", borderSides.map((side) => `margin-${side}`)],
   ["padding", borderSides.map((side) => `padding-${side}`)],
@@ -1278,7 +1281,7 @@ const plainReference = /^var\(--[\w-]+\)$/i;
 /** Whether cssstyle's verdict and spelling of a lone keyword, number or reference match jsdom's. */
 function selfSerialized(name: string, value: string): boolean {
   return (
-    plainKeyword.test(value) ||
+    (plainKeyword.test(value) && !(name === "display" && value === "flow")) ||
     plainDimension.test(value) ||
     plainReference.test(value) ||
     ((name === "z-index" || name === "order") && /^-[1-9]\d{0,5}$/.test(value))
@@ -2282,6 +2285,8 @@ function createDeclarationInterface(key: symbol) {
           clip = read("background-clip");
         if (origin === clip) {
           output.push(origin);
+        } else if (origin === "border-box" && clip.startsWith("border-area")) {
+          output.push(clip);
         } else if (origin !== "padding-box" || clip !== "border-box") output.push(origin, clip);
         const color = read("background-color");
         if (index === count - 1 && color !== "transparent") output.push(color);
@@ -2360,7 +2365,7 @@ function createDeclarationInterface(key: symbol) {
       if (property === "border-image" && this._values.has(property))
         return super.getPropertyValue(property);
       const children =
-        (property === "font" && this._computed) ||
+        ((property === "font" || property === "text-decoration") && this._computed) ||
         (property === "size" && !(this instanceof CSSStyleProperties)) ||
         // A longhand of jsdom's sheet has no components; this skips loading the grammar's shorthand map.
         isUserAgentLonghand(property)
@@ -2381,7 +2386,11 @@ function createDeclarationInterface(key: symbol) {
         return serializeShorthand(
           property,
           children,
-          (child) => this.getPropertyValue(child),
+          (child) =>
+            // The duration's used value depends on the timeline; the shorthand keeps its auto.
+            this._computed && child === "animation-duration"
+              ? super.getPropertyValue(child) || "auto"
+              : this.getPropertyValue(child),
           (child) => super.getPropertyPriority(child),
           this._computed && property === "outline",
         );
@@ -2467,7 +2476,11 @@ function createDeclarationInterface(key: symbol) {
           if (size !== "auto") parts.push("/", size);
           if (repeat !== "repeat") parts.push(repeat);
           if (attachment !== "scroll") parts.push(attachment);
-          if (origin !== "padding-box" || clip !== "border-box") parts.push(origin);
+          if (
+            (origin !== "padding-box" || clip !== "border-box") &&
+            !(origin === "border-box" && clip?.startsWith("border-area"))
+          )
+            parts.push(origin);
           if (clip !== "border-box") parts.push(clip);
           if (index === count - 1) parts.push(this.getPropertyValue("background-color"));
           return parts.join(" ") || "none";
@@ -2477,11 +2490,15 @@ function createDeclarationInterface(key: symbol) {
         const read = (side: string) => this.getPropertyValue(`${property}-${side}`);
         return serializeBox(read("top"), read("right"), read("bottom"), read("left"));
       }
-      if (property === "font" && this._computed) {
+      if ((property === "font" || property === "text-decoration") && this._computed) {
         return serializeShorthand(
-          "font",
-          grammarLonghands("font")!,
-          (child) => this.getPropertyValue(child),
+          property,
+          property === "font" ? grammarLonghands(property)! : textDecorationLonghands,
+          (child) =>
+            // The shorthand omits a color that computes to currentcolor, whatever its used value.
+            child === "text-decoration-color"
+              ? super.getPropertyValue(child) || "currentcolor"
+              : this.getPropertyValue(child),
           () => "",
           true,
         );
@@ -2502,6 +2519,7 @@ function createDeclarationInterface(key: symbol) {
       if (borderSideShorthands.has(property) && this._computed) {
         return ["width", "style", "color"]
           .map((suffix) => this.getPropertyValue(`${property}-${suffix}`))
+          .filter((value) => value !== "none")
           .join(" ");
       }
       if (
@@ -2534,6 +2552,10 @@ function createDeclarationInterface(key: symbol) {
         const simplified = value.replace(/calc\(([+-]?(?:\d*\.)?\d+(?:%|[a-z]+))\)/gi, "$1");
         if (simplified !== value) return specifiedDeclaration(property, simplified) ?? value;
       }
+      if (property === "animation-duration" && value.includes("auto"))
+        return (super.getPropertyValue("animation-timeline") || "auto") === "auto"
+          ? value.replaceAll("auto", "0s")
+          : value;
       if (property === "position-area" && value)
         return value === "initial" || value === "unset" ? "none" : computedPositionArea(value);
       const colorPair = logicalBorderColorShorthands.get(property);
@@ -2569,6 +2591,15 @@ function createDeclarationInterface(key: symbol) {
               colorScheme: super.getPropertyValue("color-scheme") || "normal",
             })
           : currentColor;
+      }
+      if (property === "caret-color" && value) {
+        // A computed auto inherits as auto, and each element uses its own color for it.
+        const currentColor = completedForegrounds.get(this) ?? super.getPropertyValue("color");
+        const colorScheme = super.getPropertyValue("color-scheme") || "normal";
+        const [caret = "", text = "auto"] = value.split(/ (?![^(]*\))/);
+        const used = (part: string) =>
+          part === "auto" ? currentColor : resolveColor(part, { currentColor, colorScheme });
+        return text === "auto" ? used(caret) : `${used(caret)} ${used(text)}`;
       }
       if (value && usedColorProperties.has(property) && /currentcolor/i.test(value))
         return resolveColor(value, {
@@ -2713,11 +2744,7 @@ function createDeclarationInterface(key: symbol) {
             /[0-9](?:dpi|dpcm|rad|cm|mm|q|pt)\b/i.test(value) &&
             /\d\.\d+/.test(serialized)
           ) {
-            calculationSources ??= new WeakMap();
-            let source = calculationSources.get(this);
-            if (!source) calculationSources.set(this, (source = new Map()));
-            source.set(name, value);
-            this.#precisionRevision++;
+            this.#retainCalculation(name, value);
           }
         }
         return;
@@ -3037,6 +3064,13 @@ function createDeclarationInterface(key: symbol) {
         if (value && !name.startsWith("--")) this.#setSpecified(name, value, priority);
       }
     }
+    #retainCalculation(name: string, value: string): void {
+      calculationSources ??= new WeakMap();
+      let source = calculationSources.get(this);
+      if (!source) calculationSources.set(this, (source = new Map()));
+      source.set(name, value);
+      this.#precisionRevision++;
+    }
     /** Stores jsdom's parse of a value cssstyle would reject or keep in the author's spelling. */
     #setSpecified(name: string, value: string, priority: string): void {
       if (propertyDefinitions.get(name)?.longhands) {
@@ -3052,6 +3086,9 @@ function createDeclarationInterface(key: symbol) {
       if (serialized === undefined) return;
       this.#releaseStoredShorthands(name, true);
       this._setProperty(name, serialized, priority);
+      // `block math` prints as `math` but computes to block outside MathML.
+      if (name === "display" && serialized === "math" && value !== serialized)
+        this.#retainCalculation(name, value.toLowerCase());
     }
   }
 
@@ -6433,11 +6470,13 @@ function simplifyCSSCalculation(value: string): string {
 // These dimensions need font metrics or a writing mode from the element's cascade.
 // These longhands normalize lists, coordinates or ratios using the element's style context.
 const contextualLonghand =
-  /^(?:box-shadow(?:-(?:blur|color|spread|position|offset))?|(?:column|row)-rule-(?:style|color|width)|aspect-ratio|translate|transition-timing-function|counter-reset|counter-increment|counter-set|border-spacing|grid-auto-flow|font-style|rotate|background-size|grid-auto-rows|grid-auto-columns|zoom|scale|shape-outside|object-position|perspective-origin|transform-origin|offset-(?:anchor|path|position|rotate)|list-style-image|overflow-clip-margin(?:-|$)|text-box-edge|background-position-[xy])$/;
+  /^(?:box-shadow(?:-(?:blur|color|spread|position|offset))?|(?:column|row)-rule-(?:style|color|width)|aspect-ratio|translate|transition-timing-function|counter-reset|counter-increment|counter-set|border-spacing|grid-auto-flow|font-style|rotate|background-size|grid-auto-rows|grid-auto-columns|zoom|scale|shape-outside|object-position|perspective-origin|transform-origin|offset-(?:anchor|path|position|rotate)|text-shadow|scrollbar-color|font-variation-settings|image-resolution|link-parameters|mask-position|text-decoration-inset|border-shape|list-style-image|overflow-clip-margin(?:-|$)|text-box-edge|background-position-[xy])$/;
 // The pinned evaluator has a fixed viewport. RunDOM resolves physical viewport
 // math against the dimensions captured for the declaration, including var() input.
 function usesDynamicViewportMath(value: string): boolean {
-  return /calc\(/i.test(value) && /[0-9](?:[sld])?v(?:w|h|min|max)\b/i.test(value);
+  return (
+    /^calc\((?!.*sibling-)[^,]*\)$/i.test(value) && /[0-9](?:[sld])?v(?:w|h|min|max)\b/i.test(value)
+  );
 }
 
 function usesTypedValueGrammar(name: string, text: string): boolean {
@@ -6454,7 +6493,7 @@ function usesTypedValueGrammar(name: string, text: string): boolean {
       name === "filter" ||
       name === "backdrop-filter" ||
       (name === "transform" && /[0-9](?:grad|rad|turn)\b/i.test(text)) ||
-      /(?:^|[^\w-])(?:src|alpha|palette-mix|light-dark|random-item|calc-size|sibling-count|sibling-index|image|image-set|min|max|clamp|acos|asin|atan2?|cos|sin|tan|hypot|pow|sqrt|log|exp|round|mod|rem|abs|sign|progress)\(/i.test(
+      /(?:^|[^\w-])(?:src|alpha|palette-mix|light-dark|cross-fade|random-item|calc-size|sibling-count|sibling-index|image|image-set|min|max|clamp|acos|asin|atan2?|cos|sin|tan|hypot|pow|sqrt|log|exp|round|mod|rem|abs|sign|progress)\(/i.test(
         text,
       ) ||
       ((name === "transform" || /[/*]|\b(?:nan|infinity)\b/i.test(text)) && /calc\(/i.test(text)))
@@ -8626,7 +8665,7 @@ export function createStyles(input: {
           name === "flex" ||
           borderShorthands.has(name) ||
           boxShorthands.has(name) ||
-          ((name === "font" || name === "background") && !variableSyntax.test(value))
+          (/^(?:font|background|text-decoration)$/.test(name) && !variableSyntax.test(value))
         )
           continue;
         if (
@@ -9604,8 +9643,11 @@ export function createStyles(input: {
         setComputedProperty(result, name, computed);
         continue;
       }
-      if (name === "outline-color" && value.toLowerCase() === "auto") {
-        result._setProperty(name, "auto", "");
+      if (
+        name === "caret-color" ||
+        (value.toLowerCase() === "auto" && (name === "outline-color" || name === "accent-color"))
+      ) {
+        result._setProperty(name, replaceSystemColors(value, colorScheme), "");
         continue;
       }
       // A colour computes with `currentcolor` kept as the keyword, so it inherits as one, as in
@@ -10865,6 +10907,7 @@ export function createStyles(input: {
                 ((name === "container-type" || name === "container") &&
                   /(?:^|[ /])(?:inline-)?size(?:$| )/.test(value)) ||
                 (value.includes("(") && substitutionFunction.test(value)) ||
+                (value.includes("{") && variableSyntax.test(value) && !name.startsWith("--")) ||
                 (!name.startsWith("--") && elementDimension.test(value));
               usesSubstitution ||= evaluated || environmentSubstitution;
             }
@@ -10933,7 +10976,7 @@ export function createStyles(input: {
               name === "flex" ||
               borderShorthands.has(name) ||
               boxShorthands.has(name) ||
-              ((name === "font" || name === "background") && !variableSyntax.test(value))
+              (/^(?:font|background|text-decoration)$/.test(name) && !variableSyntax.test(value))
             )
               continue;
             consider(name, winner);
@@ -11310,9 +11353,11 @@ export function createStyles(input: {
           if (value === "inherit") return prior?.getPropertyValue(name) || fallback;
           return value && !/^(?:initial|unset|revert(?:-layer)?)$/.test(value) ? value : fallback;
         };
-        const display = layoutValue("display", "inline");
+        let display = layoutValue("display", "inline");
         const rootBox = documentChild && !activePseudo;
         let transformedDisplay: string | undefined;
+        if (display.includes("math") && (activePseudo || element.namespaceURI !== html.NS.MATHML))
+          transformedDisplay = display = display.includes("block") ? "block" : "inline";
         if (display === "contents") {
           if (rootBox) transformedDisplay = "block";
         } else if (
