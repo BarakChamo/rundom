@@ -8,7 +8,11 @@ type Entry = { blob: Blob; origin: string; owner: Set<string> };
 const entries = new Map<string, Entry>();
 
 /** Creates a Window-local URL constructor and Blob URL access scope. */
-export function createBlobURLs(origin: () => string, closed: () => boolean) {
+export function createBlobURLs(
+  origin: () => string,
+  closed: () => boolean,
+  realm: { searchParamsPrototype: () => object | undefined },
+) {
   const owned = new Set<string>();
   function permits(entry: Entry): boolean {
     const current = origin();
@@ -37,6 +41,17 @@ export function createBlobURLs(origin: () => string, closed: () => boolean) {
     }
   }
   Object.defineProperty(URL, "name", { value: "URL", configurable: true });
+  Object.defineProperty(URL.prototype, "searchParams", {
+    configurable: true,
+    enumerable: true,
+    get(this: object): URLSearchParams {
+      const params: URLSearchParams = Reflect.get(HostURL.prototype, "searchParams", this);
+      const prototype = realm.searchParamsPrototype();
+      if (prototype && Object.getPrototypeOf(params) !== prototype)
+        Object.setPrototypeOf(params, prototype);
+      return params;
+    },
+  });
   return {
     URL,
     resolve(url: string): Entry | null {

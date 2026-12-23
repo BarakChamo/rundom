@@ -1,0 +1,223 @@
+// Runs the same page scripts in RunDOM and the installed jsdom, so Web IDL conversions, event handlers and document loading keep jsdom's behaviour.
+import { createRequire } from "node:module";
+import { describe, expect, it } from "vitest";
+import * as rundom from "@run-dom/jsdom";
+
+type Implementation = Pick<typeof rundom, "JSDOM" | "VirtualConsole">;
+const reference: Implementation = createRequire(import.meta.url)("jsdom");
+
+/** Runs a script that calls `log(...values)` and returns what it logged. */
+async function run(implementation: Implementation, markup: string, script: string) {
+  const { window } = new implementation.JSDOM(markup, {
+    runScripts: "dangerously",
+    url: "https://example.test/",
+    virtualConsole: new implementation.VirtualConsole(),
+  });
+  const logged: string[] = [];
+  Object.assign(window, {
+    log: (...values: unknown[]) => logged.push(values.map(String).join(" ")),
+  });
+  await window.eval(`(async () => {
+    const thrown = (run) => { try { run(); return "nothing"; } catch (error) {
+      return [error.name, error instanceof TypeError].join();
+    } };
+    ${script}
+  })()`);
+  window.close();
+  return logged;
+}
+
+type Case = readonly [name: string, script: string, markup?: string];
+
+const webIDL: readonly Case[] = [
+  [
+    "converts character data with null as empty and rejects symbols",
+    `const text = document.createTextNode("a");
+     text.data = null; log(JSON.stringify(text.data));
+     log(thrown(() => { text.data = Symbol(); }).split(",")[0]);
+     log(thrown(() => { document.body.textContent = Symbol(); }).split(",")[0]);`,
+  ],
+  [
+    "keeps dataset and slot apart from namespaced attributes",
+    `const div = document.createElement("div");
+     div.setAttributeNS("urn:x", "data-a", "namespaced"); div.setAttributeNS("urn:x", "slot", "s");
+     div.dataset.a = "own"; log(div.attributes.length, div.getAttributeNS(null, "data-a"), JSON.stringify(div.slot));
+     delete div.dataset.a; log(div.attributes.length);`,
+  ],
+  [
+    "gives a lone selected option when multiple goes, and asks again when an option is enabled",
+    `const [first, second] = document.querySelectorAll("select");
+     first.removeAttribute("multiple"); log([...first.options].map((o) => o.selected));
+     log(second.value); second.options[0].disabled = false; log(second.value);`,
+    `<select multiple><option selected disabled>a<option selected>b</select><select><option disabled>c<option disabled>d</select>`,
+  ],
+  [
+    "leaves images out of option text",
+    `const option = document.createElement("option"); const image = new Image();
+     image.append("image text"); option.append("before", image, " after");
+     log(option.text, option.value, option.label);`,
+  ],
+  [
+    "parses image dimensions without image data",
+    `for (const value of ["10px", "50%", "-10", " +7", "x", "4294967296"]) {
+       const image = new Image(); image.setAttribute("width", value); log(value, image.width);
+     }`,
+  ],
+  [
+    "treats capture and clear methods as no-ops",
+    `log(document.clear(), document.captureEvents(), document.releaseEvents(),
+         window.captureEvents(), window.releaseEvents());`,
+  ],
+  [
+    "accepts only the mouse as an active pointer",
+    `const { body } = document; const loose = document.createElement("p");
+     log(body.setPointerCapture(1), body.hasPointerCapture(1), body.releasePointerCapture(1));
+     log(thrown(() => body.setPointerCapture(2)), thrown(() => loose.setPointerCapture(1)));`,
+  ],
+  [
+    "forwards an assigned style through the attribute's own getter",
+    `const div = document.createElement("div"); const fake = { cssText: "" };
+     const { set } = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "style");
+     Object.defineProperty(div, "style", { get: () => fake, set, configurable: true });
+     div.style = "color: red"; log(fake.cssText);
+     Object.defineProperty(div, "style", { get: () => null, set });
+     log(thrown(() => { div.style = "color: red"; }).split(",")[0]);`,
+  ],
+  [
+    "exposes NodeFilter as a function that cannot be called",
+    `const own = Object.getOwnPropertyDescriptor(window, "NodeFilter");
+     log(typeof NodeFilter, NodeFilter.name, NodeFilter.length, own.writable, own.enumerable,
+         Object.hasOwn(NodeFilter, "prototype"), NodeFilter.SHOW_TEXT);
+     log(thrown(() => NodeFilter()).split(",")[0]);`,
+  ],
+  [
+    "defines an assigned interface on the receiver",
+    `const heir = Object.create(window); const value = () => {};
+     heir.Blob = value; heir.Location = value;
+     log(heir.Blob === value, window.Blob === value, window.Location === value);`,
+  ],
+  [
+    "answers indexed properties of a select like a legacy platform object",
+    `const select = document.querySelector("select"); select.extra = 1;
+     const own = Object.getOwnPropertyDescriptor(select, "0");
+     log(own.value === select.options[0], own.writable, own.enumerable, own.configurable);
+     log(Object.getOwnPropertyDescriptor(select, "5"), Object.keys(select).join());
+     document.body.attributes.extra = 1; log(Reflect.ownKeys(document.body.attributes).join());`,
+    `<body id="i"><select><option>a<option>b</select>`,
+  ],
+  [
+    "returns Blob, URLSearchParams and Headers results of the Window's realm",
+    `const blob = new Blob(["ab"]); const file = new File(["cd"], "n.txt", { lastModified: 5 });
+     const iteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+     log(await blob.arrayBuffer() instanceof ArrayBuffer, await blob.slice(1).bytes() instanceof Uint8Array);
+     log(file instanceof Blob, file.name, file.lastModified, await file.text(), String(file));
+     for (const iterator of [new URLSearchParams("a=1").entries(), new Headers({ b: "2" }).entries()]) {
+       log(Object.getPrototypeOf(Object.getPrototypeOf(iterator)) === iteratorPrototype);
+       log(JSON.stringify([...iterator]));
+     }
+     log(new URL("https://a.test/?q=1").searchParams instanceof URLSearchParams);
+     let reads = 0;
+     new URLSearchParams({ get [Symbol.iterator]() { reads++; return [][Symbol.iterator]; }, length: 0 });
+     log(reads);`,
+  ],
+  [
+    "rejects foreign receivers but lets lenient handlers ignore them",
+    `const { set } = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "onmouseenter");
+     log(set.call({}, null), set.call(undefined, null));
+     log(thrown(() => new Proxy(document.body, {}).addEventListener("x", () => {})));
+     log(thrown(() => new ShadowRoot()).split(",")[0]);`,
+  ],
+  [
+    "gives each interface its own handler accessors",
+    `const accessor = (type) => Object.getOwnPropertyDescriptor(type.prototype, "onload")?.get;
+     log(accessor(HTMLElement) === accessor(SVGElement), accessor(HTMLElement) === accessor(Document));`,
+  ],
+  [
+    "lists the sheets of a connected shadow root only",
+    `const host = document.createElement("div"); const root = host.attachShadow({ mode: "open" });
+     root.innerHTML = "<style>p {}</style>"; log(root.styleSheets.length);
+     document.body.append(host); log(root.styleSheets.length);`,
+  ],
+  [
+    "converts a timer handler to a string when the timer is set",
+    `const order = []; let done; const finished = new Promise((resolve) => { done = resolve; });
+     window.note = (value) => { order.push(value); if (order.length === 2) done(); };
+     setTimeout({ toString() { setTimeout("note('first')"); return "note('second')"; } });
+     await finished; log(order.join());`,
+  ],
+];
+
+const eventHandlers: readonly Case[] = [
+  [
+    "keeps an object handler without calling it",
+    `const button = document.createElement("button"); const handler = { handleEvent() { log("called"); } };
+     button.onclick = handler; log(button.onclick === handler); button.click();
+     button.onclick = 5; log(button.onclick);`,
+  ],
+  [
+    "reports an uncallable handleEvent with the Window's own TypeError",
+    `const errors = []; addEventListener("error", (event) => { errors.push(event.error); event.preventDefault(); });
+     const target = new EventTarget(); target.addEventListener("x", { handleEvent: 1 });
+     target.dispatchEvent(new Event("x")); log(errors.length, errors[0] instanceof TypeError);`,
+  ],
+  [
+    "passes an ErrorEvent's five values to a body handler set by markup",
+    `document.body.outerHTML = "<body onerror='log(arguments.length, message)'></body>".replace("message", "event");
+     log(onerror.length); dispatchEvent(new ErrorEvent("error", { message: "m" }));`,
+  ],
+  [
+    "clears a handler that does not compile and reports the document's URL",
+    `addEventListener("error", (event) => { log(event.filename, event.isTrusted, event.error.name); event.preventDefault(); });
+     const paragraph = document.createElement("p"); paragraph.setAttribute("onclick", "{");
+     log(paragraph.onclick, paragraph.onclick);`,
+  ],
+  [
+    "replaces an earlier script's window.onerror with the body attribute",
+    `log(window.onerror);`,
+    `<script>window.onerror = () => log("ran");</script><body onerror="{">`,
+  ],
+  [
+    "reports any value, reading properties of native errors only",
+    `addEventListener("error", (event) => {
+       log(event.message, event.error === value, event.lineno > 0, event.isTrusted); event.preventDefault();
+     });
+     let value; reportError(value); value = new TypeError(); reportError(value);
+     value = { get name() { log("read"); return "n"; }, get message() { log("read"); return "m"; } };
+     reportError(value); log(thrown(() => reportError()));`,
+  ],
+  [
+    "retargets a toggle event's source for each listener and after dispatch",
+    `const host = document.createElement("div"); document.body.append(host);
+     const source = document.createElement("i"); const root = host.attachShadow({ mode: "open" });
+     root.append(source); let inside;
+     source.addEventListener("toggle", (event) => { inside = event.source; });
+     const event = new ToggleEvent("toggle", { composed: true, source }); source.dispatchEvent(event);
+     log(inside === source, event.source === host);`,
+  ],
+  [
+    "counts one required argument in event constructors and rejects null ports",
+    `log(UIEvent.length, MouseEvent.length, KeyboardEvent.length, ToggleEvent.length, SubmitEvent.length);
+     log(thrown(() => new MessageEvent("m", { ports: null })).split(",")[0]);
+     log(thrown(() => new MessageEvent("m").initMessageEvent("m", false, false, null, "", "", null, null)).split(",")[0]);`,
+  ],
+];
+
+const groups = {
+  "Web IDL behaviour": webIDL,
+  "Event handlers and error reports": eventHandlers,
+};
+for (const [group, cases] of Object.entries(groups))
+  describe(group, () => {
+    for (const [name, script, markup = "<body></body>"] of cases)
+      it(name, async () => {
+        // Given: the same document in both implementations.
+        // When: the script runs in each.
+        const [ours, theirs] = await Promise.all([
+          run(rundom, markup, script),
+          run(reference, markup, script),
+        ]);
+        // Then: it observes the same values.
+        expect(theirs.length).toBeGreaterThan(0);
+        expect(ours).toEqual(theirs);
+      });
+  });

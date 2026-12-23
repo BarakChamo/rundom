@@ -7880,7 +7880,8 @@ export function createStyles(input: {
   function listEntries(list: StyleSheetList): SheetRecord[] {
     const root = styleSheetRoots.get(list);
     if (!root) throw new TypeError("Illegal invocation");
-    return collect(root);
+    const host = input.shadowHost(root);
+    return host && !input.isConnected(host) ? [] : collect(root);
   }
 
   class StyleSheetList {

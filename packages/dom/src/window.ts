@@ -59,7 +59,7 @@ import {
   Blob as NodeBlob,
   File as NodeFile,
 } from "node:buffer";
-import { types } from "node:util";
+import { inspect, types } from "node:util";
 import { cpus } from "node:os";
 import { performance as monotonicClock } from "node:perf_hooks";
 import { markAsUncloneable } from "node:worker_threads";
@@ -119,6 +119,7 @@ import { hostGlobal } from "./host-globals.js";
 import { exposeInterfaceMembers, exposeInterfaces, iterateAsArray } from "./interface-members.js";
 import { createMessageChannels } from "./message-channel.js";
 import { createGeometry, createRectList } from "./geometry.js";
+import { createRealmInterfaces } from "./realm-interfaces.js";
 import { createEventHandlers } from "./event-handlers.js";
 import {
   checkedness,
@@ -142,7 +143,7 @@ import {
   supportsInputDate,
   supportsInputNumber,
 } from "./input-numeric.js";
-import { createEvents } from "./events.js";
+import { createEvents, retarget } from "./events.js";
 import { createHistory } from "./history.js";
 import {
   compileEventHandler,
@@ -412,6 +413,32 @@ function reflectedLong(element: Raw.Element, name: string, fallback: number): nu
   return number >= -0x80000000 && number <= 0x7fffffff ? number | 0 : fallback;
 }
 
+/** An image without data takes its dimensions from the attributes alone. */
+function imageDimension(element: Raw.Element, name: "width" | "height"): number {
+  const digits = /^[\t\n\f\r ]*(?:\+?([0-9]+))/.exec(attribute(element, name) ?? "")?.[1];
+  const number = Number(digits ?? 0);
+  return number <= 0xffffffff ? number : 0;
+}
+
+// The id Blink and WebKit give the mouse, as jsdom does.
+const mousePointerId = 1;
+
+// A legacy callback interface object: constants on a function that can be neither called nor constructed.
+const nodeFilterDescriptors: PropertyDescriptorMap = Object.fromEntries(
+  Object.entries(nodeFilterConstants).map(([name, value]) => [name, { value, enumerable: true }]),
+);
+function createNodeFilter(): typeof nodeFilterConstants {
+  const interfaceObject: object = {
+    NodeFilter() {
+      throw new TypeError("Illegal constructor");
+    },
+  }.NodeFilter;
+  return Object.defineProperties(
+    interfaceObject as typeof nodeFilterConstants,
+    nodeFilterDescriptors,
+  );
+}
+
 // HTML names that currently use the generic wrapper, including legacy elements.
 const genericHTMLNames: ReadonlySet<string> = new Set(
   (
@@ -487,7 +514,8 @@ type WindowSettings = {
   url?: string;
   referrer?: string;
   runScripts?: ScriptMode;
-  reportScriptError?: (cause: unknown) => void;
+  /** `description` is how a console shows the thrown value. */
+  reportScriptError?: (cause: unknown, description: string) => void;
   reportUnsupported?: (description: string) => void;
   pretendToBeVisual?: boolean;
   storageQuota?: number;
@@ -1241,6 +1269,7 @@ const windowControls = new WeakMap<
     close: () => void;
     stop: () => void;
     navigate: (url: URL, replace?: boolean) => void;
+    reportError: (cause: unknown, callerStack: string) => void;
   }
 >();
 const domParserOwners = new WeakMap<object, (markup: string, contentType: string) => object>();
@@ -2030,15 +2059,29 @@ function handlerTable(target: EventHandlerTarget): HandlerTable {
   return table;
 }
 
+// These attributes ignore a receiver of the wrong type instead of throwing ([LegacyLenientThis]).
+const lenientHandlerEvents: ReadonlySet<string> = new Set([
+  "mouseenter",
+  "mouseleave",
+  "readystatechange",
+]);
+
+function isHandlerTarget(receiver: EventHandlerTarget): boolean {
+  return records.has(receiver) || windowHandlerTables.has(receiver);
+}
+
 function handlerDescriptor(type: string, reflected = false): PropertyDescriptor {
+  const lenient = lenientHandlerEvents.has(type);
   return {
     configurable: true,
     enumerable: true,
     get(this: EventHandlerTarget) {
+      if (lenient && !isHandlerTarget(this)) return undefined;
       const target = handlerTarget(this, reflected);
       return target ? handlerTable(target).get(target, type) : null;
     },
     set(this: EventHandlerTarget, handler: EventHandlerCallback) {
+      if (lenient && !isHandlerTarget(this)) return;
       const target = handlerTarget(this, reflected);
       if (target) handlerTable(target).set(target, type, handler);
     },
@@ -2067,26 +2110,22 @@ function installInterfaceTable(target: object, table: PropertyDescriptorMap): vo
   for (const [name, descriptor] of entries) Object.defineProperty(target, name, descriptor);
 }
 
-const globalHandlerDescriptors: PropertyDescriptorMap = {};
-const bodyHandlerDescriptors: PropertyDescriptorMap = {};
-const windowHandlerDescriptors: PropertyDescriptorMap = {};
-for (const name of globalHandlerEvents) {
-  const type = legacyEventTypes.get(name) ?? name;
-  const descriptor = handlerDescriptor(
-    type,
-    reflectedWindowEvents.some((event) => event === name),
-  );
-  globalHandlerDescriptors[`on${name}`] = descriptor;
-  windowHandlerDescriptors[`on${name}`] = descriptor;
+// Web IDL gives every interface that includes a handler attribute accessors of its own.
+function handlerDescriptors(...groups: readonly (readonly string[])[]): PropertyDescriptorMap {
+  const descriptors: PropertyDescriptorMap = {};
+  for (const name of groups.flat())
+    descriptors[`on${name}`] = handlerDescriptor(
+      legacyEventTypes.get(name) ?? name,
+      reflectedWindowEvents.some((event) => event === name),
+    );
+  return descriptors;
 }
-for (const name of windowHandlerEvents) {
-  const descriptor = handlerDescriptor(name, true);
-  bodyHandlerDescriptors[`on${name}`] = descriptor;
-  windowHandlerDescriptors[`on${name}`] = descriptor;
-}
-const documentHandlerDescriptors = { ...globalHandlerDescriptors };
-for (const name of documentHandlerEvents)
-  documentHandlerDescriptors[`on${name}`] = handlerDescriptor(name);
+const htmlHandlerDescriptors = handlerDescriptors(globalHandlerEvents);
+const svgHandlerDescriptors = handlerDescriptors(globalHandlerEvents);
+const documentHandlerDescriptors = handlerDescriptors(globalHandlerEvents, documentHandlerEvents);
+const bodyHandlerDescriptors = handlerDescriptors(windowHandlerEvents);
+const framesetHandlerDescriptors = handlerDescriptors(windowHandlerEvents);
+const windowHandlerDescriptors = handlerDescriptors(globalHandlerEvents, windowHandlerEvents);
 
 const performanceStarts = new WeakMap<object, number>();
 
@@ -2830,8 +2869,7 @@ function buildWindow(
         try {
           return getter.call(this);
         } catch {
-          const ErrorType = context ? Reflect.get(context, "TypeError") : TypeError;
-          throw new ErrorType("Illegal invocation");
+          throw windowTypeError("Illegal invocation");
         }
       },
     });
@@ -2900,10 +2938,13 @@ function buildWindow(
   let styleFocusRevision = 0;
   function matchesHyperlink(node: Raw.Element): boolean {
     const name = elementLocalName(node);
+    if (node.namespaceURI === html.NS.HTML)
+      return (name === "a" || name === "area") && attribute(node, "href") !== null;
     return (
-      ((node.namespaceURI === html.NS.HTML && (name === "a" || name === "area")) ||
-        (node.namespaceURI === html.NS.SVG && name === "a")) &&
-      attribute(node, "href") !== null
+      node.namespaceURI === html.NS.SVG &&
+      name === "a" &&
+      (attribute(node, "href") !== null ||
+        findAttributeNS(node, html.NS.XLINK, "href") !== undefined)
     );
   }
   const statePseudos = {
@@ -3140,7 +3181,7 @@ function buildWindow(
     try {
       if (typeof handler === "function") Reflect.apply(handler, window, args);
       else if (context && options.runScripts === "dangerously")
-        evaluateClassicScript({ context, source: String(handler), url: url.href, lineOffset: 0 });
+        evaluateClassicScript({ context, source: handler, url: url.href, lineOffset: 0 });
     } catch (cause) {
       if (typeof handler === "function")
         reportCallbackException(handler, cause, reportRuntimeError);
@@ -3157,6 +3198,8 @@ function buildWindow(
     isDefaultPassiveTarget,
     (target) => windowObjects.has(target),
     () => window,
+    windowTypeError,
+    (target) => records.has(target),
   );
   const {
     Event,
@@ -3219,7 +3262,8 @@ function buildWindow(
           scopes,
         });
       } catch (cause) {
-        reportRuntimeError(cause);
+        // The stack of a compile error names only the compiler.
+        reportRuntimeError(cause, "");
         return null;
       }
     },
@@ -3253,6 +3297,13 @@ function buildWindow(
     return true;
   }
 
+  /** Gives the Window the handlers that markup put on a new body or frameset. */
+  function bindMarkupHandlers(node: Raw.Node): void {
+    if (options.runScripts !== "dangerously" || !isRawElement(node)) return;
+    for (const attr of node.attrs)
+      if (!attr.namespace) updateReflectedWindowAttribute(node, attr.name);
+  }
+
   let erasedInlineHandlers: WeakSet<Raw.Element> | undefined;
   function initializeHandlers(handle: Element, record: Raw.Element): void {
     if (options.runScripts !== "dangerously" || erasedInlineHandlers?.delete(record)) return;
@@ -3267,7 +3318,15 @@ function buildWindow(
 
   let blobURLs: ReturnType<typeof createBlobURLs> | undefined;
   function blobs() {
-    return (blobURLs ??= createBlobURLs(documentOrigin, () => closed));
+    return (blobURLs ??= createBlobURLs(documentOrigin, () => closed, {
+      searchParamsPrototype: () => realmInterfaces()?.URLSearchParams.prototype,
+    }));
+  }
+  let scriptInterfaces: ReturnType<typeof createRealmInterfaces> | undefined;
+  /** Web classes that belong to the script realm; a Window without scripts shares Node's. */
+  function realmInterfaces(): ReturnType<typeof createRealmInterfaces> | undefined {
+    if (!context) return undefined;
+    return (scriptInterfaces ??= createRealmInterfaces(context as typeof globalThis));
   }
 
   let xhrBindings: ReturnType<typeof createXHR<Document>> | undefined;
@@ -5105,7 +5164,9 @@ function buildWindow(
     const realm = owningRealm(target);
     const insert = realm === token ? insertNodeRecord : realmTreeOperations.get(realm)?.insert;
     if (!insert) throw new Error("A node must have an insertion realm");
+    const added = fragment.childNodes.slice();
     insert(target, fragment, target.childNodes[index + 1] ?? null, false, record);
+    added.forEach(bindMarkupHandlers);
   }
 
   function detachWithRecord(node: Raw.ChildNode, notify = true): void {
@@ -5838,7 +5899,7 @@ function buildWindow(
     set nodeValue(value: string | null) {
       const record = raw(this);
       if (isCharacterData(record))
-        replaceData(record, 0, dataOf(record).length, value == null ? "" : String(value));
+        replaceData(record, 0, dataOf(record).length, value == null ? "" : domString(value));
     }
     get textContent(): string | null {
       const record = raw(this);
@@ -5850,7 +5911,7 @@ function buildWindow(
     }
     set textContent(value: string | null) {
       const record = raw(this);
-      const text = value == null ? "" : String(value);
+      const text = value == null ? "" : domString(value);
       if (isCharacterData(record)) {
         replaceData(record, 0, dataOf(record).length, text);
       } else if (!isDocumentRecord(record) && "childNodes" in record) {
@@ -6544,7 +6605,7 @@ function buildWindow(
     }
     set data(value: string) {
       const node = characterDataRecord(this);
-      replaceData(node, 0, dataOf(node).length, String(value));
+      replaceData(node, 0, dataOf(node).length, value === null ? "" : domString(value));
     }
     get length(): number {
       return this.data.length;
@@ -6853,7 +6914,15 @@ function buildWindow(
         updateOptionSelection(record, attribute(record, "selected") !== null);
       }
       if (record.tagName === "select" && (name === "multiple" || name === "size")) {
+        // Without `multiple` only the first selected option stays, even a disabled one.
+        if (name === "multiple" && attribute(record, "multiple") === null)
+          for (const option of [...optionMembers(record)].filter(optionSelected).slice(1))
+            setOptionSelected(option, false);
         normalizeSelection(record, selectMembers(record));
+      }
+      if (name === "disabled" && (record.tagName === "option" || record.tagName === "optgroup")) {
+        const select = optionSelect(record);
+        if (select) normalizeSelection(select, selectMembers(select));
       }
     }
     if (
@@ -7042,12 +7111,13 @@ function buildWindow(
           return Reflect.has(target, property) || lookup(target, property) !== undefined;
         },
         ownKeys(target) {
-          const keys = new Set(Reflect.ownKeys(target));
+          const keys = new Set<string | symbol>();
           for (let index = 0; index < record.attrs.length; index++) keys.add(String(index));
           for (const attr of record.attrs) {
             const name = qualifiedAttributeName(attr);
             if (attributeName(record, name) === name && !Reflect.has(target, name)) keys.add(name);
           }
+          for (const key of Reflect.ownKeys(target)) keys.add(key);
           return [...keys];
         },
         getOwnPropertyDescriptor(target, property) {
@@ -7175,7 +7245,8 @@ function buildWindow(
     }
     toJSON() {
       const { x, y, width, height, top, right, bottom, left } = this;
-      return { x, y, width, height, top, right, bottom, left };
+      const json = { x, y, width, height, top, right, bottom, left };
+      return context ? Object.assign(new (Reflect.get(context, "Object"))(), json) : json;
     }
   }
 
@@ -7394,7 +7465,11 @@ function buildWindow(
     }
   }
 
-  interface Element extends AriaStringProperties, AriaReferenceProperties<Element> {}
+  interface Element extends AriaStringProperties, AriaReferenceProperties<Element> {
+    // HTML and SVG elements define it; most callers hold one without its narrower type.
+    get style(): InlineStyle;
+    set style(value: string);
+  }
   function adjacentInsertionPoint(
     node: Raw.Element,
     position: string,
@@ -7417,6 +7492,16 @@ function buildWindow(
       default:
         throw new DOMException("Invalid adjacent insertion position", "SyntaxError");
     }
+  }
+
+  function requireActivePointer(argumentCount: number, pointerId: number): void {
+    if (argumentCount < 1) throw new TypeError("A pointerId is required");
+    const id = Number(pointerId) | 0;
+    if (id !== mousePointerId)
+      throw new DOMException(
+        `No active pointer with the given id (${id}) is found.`,
+        "NotFoundError",
+      );
   }
 
   class Element extends Node {
@@ -7476,13 +7561,34 @@ function buildWindow(
     }
 
     get slot(): string {
-      return this.getAttribute("slot") ?? "";
+      return attribute(element(this), "slot") ?? "";
     }
     set slot(value: string) {
       this.setAttribute("slot", value);
     }
     get assignedSlot(): HTMLSlotElement | null {
       return visibleAssignedSlot(this);
+    }
+
+    // The mouse is the only active pointer, and never has a pressed button to capture.
+    setPointerCapture(pointerId: number): void {
+      const node = element(this);
+      requireActivePointer(arguments.length, pointerId);
+      if (!connected(node))
+        throw new DOMException(
+          "Cannot set pointer capture on an element that is not connected.",
+          "InvalidStateError",
+        );
+    }
+    releasePointerCapture(pointerId: number): void {
+      element(this);
+      requireActivePointer(arguments.length, pointerId);
+    }
+    hasPointerCapture(pointerId: number): boolean {
+      element(this);
+      if (arguments.length < 1) throw new TypeError("A pointerId is required");
+      void (Number(pointerId) | 0);
+      return false;
     }
 
     attachShadow(options: {
@@ -7686,18 +7792,7 @@ function buildWindow(
       }
       return existing !== undefined;
     }
-    get style(): ReturnType<ReturnType<typeof styles>["inlineStyle"]> {
-      const record = records.read(this);
-      if (record?.realm === token && record.kind === "element")
-        return styles().inlineStyle(record.node);
-      const foreign = foreignIdentity(this);
-      return foreign
-        ? (foreign.style(this) as ReturnType<ReturnType<typeof styles>["inlineStyle"]>)
-        : styles().inlineStyle(element(this));
-    }
-    set style(value: string) {
-      styles().inlineStyle(element(this)).cssText = `${value}`;
-    }
+
     matches(selector: string): boolean {
       const record = element(this);
       if (arguments.length < 1) throw new TypeError("1 argument required");
@@ -8668,7 +8763,15 @@ function buildWindow(
       const write = (name: string, value: unknown) => {
         if (/-[a-z]/.test(name))
           throw new DOMException(`'${name}' is not a valid property name`, "SyntaxError");
-        Element.prototype.setAttribute.call(owner, toAttribute(name), String(value));
+        const text = domString(value);
+        const attributeName = toAttribute(name);
+        if (!validAttributeName(attributeName))
+          throw new DOMException("Invalid attribute name", "InvalidCharacterError");
+        // A namespaced attribute of the same name is not the property's attribute.
+        setAttributeValue(owner, findAttributeNS(record, null, attributeName), {
+          name: attributeName,
+          value: text,
+        });
         return true;
       };
       return new Proxy(this, {
@@ -8687,7 +8790,8 @@ function buildWindow(
         },
         deleteProperty(target, key) {
           if (typeof key !== "string") return Reflect.deleteProperty(target, key);
-          if (!/-[a-z]/.test(key)) Element.prototype.removeAttribute.call(owner, toAttribute(key));
+          if (!/-[a-z]/.test(key))
+            removeAttributeRecord(owner, findAttributeNS(record, null, toAttribute(key)));
           return true;
         },
         defineProperty(target, key, descriptor) {
@@ -8771,7 +8875,30 @@ function buildWindow(
     );
   }
 
+  type InlineStyle = ReturnType<ReturnType<typeof styles>["inlineStyle"]>;
+  function inlineStyle(owner: Element): InlineStyle {
+    const record = records.read(owner);
+    if (record?.realm === token && record.kind === "element")
+      return styles().inlineStyle(record.node);
+    const foreign = foreignIdentity(owner);
+    return foreign ? (foreign.style(owner) as InlineStyle) : styles().inlineStyle(element(owner));
+  }
+  /** Forwards an assignment to `style` to the object the attribute answers with, as Web IDL does. */
+  function setInlineStyle(owner: HTMLElement | SVGElement, value: string): void {
+    element(owner);
+    const style: unknown = owner.style;
+    if ((typeof style !== "object" && typeof style !== "function") || style === null)
+      throw windowTypeError("The style attribute must hold an object");
+    Reflect.set(style, "cssText", value);
+  }
+
   class SVGElement extends Element {
+    override get style(): InlineStyle {
+      return inlineStyle(this);
+    }
+    override set style(value: string) {
+      setInlineStyle(this, value);
+    }
     get tabIndex(): number {
       const node = element(this);
       return reflectedLong(node, "tabindex", node.tagName === "a" ? 0 : -1);
@@ -9725,6 +9852,12 @@ function buildWindow(
   }
 
   class HTMLElement extends Element {
+    override get style(): InlineStyle {
+      return inlineStyle(this);
+    }
+    override set style(value: string) {
+      setInlineStyle(this, value);
+    }
     get contentEditable(): string {
       return contentEditableState(element(this));
     }
@@ -10212,14 +10345,14 @@ function buildWindow(
 
     constructor(
       type: string,
-      init?: {
+      init: {
         bubbles?: boolean;
         cancelable?: boolean;
         composed?: boolean;
         oldState?: string;
         newState?: string;
         source?: Element | null;
-      },
+      } = {},
     ) {
       if (arguments.length === 0) throw new TypeError("Expected an event type");
       super(type, init);
@@ -10239,7 +10372,10 @@ function buildWindow(
       return this.#newState;
     }
     get source(): Element | null {
-      return this.#source;
+      const source = this.#source;
+      if (!source) return null;
+      bindPath(raw(source), true);
+      return retarget(source, this.currentTarget ?? undefined) as Element;
     }
     override get [Symbol.toStringTag](): string {
       return "ToggleEvent";
@@ -10251,12 +10387,14 @@ function buildWindow(
 
     constructor(
       type: string,
-      init?: {
-        bubbles?: boolean;
-        cancelable?: boolean;
-        composed?: boolean;
-        submitter?: HTMLElement | null;
-      },
+      init:
+        | {
+            bubbles?: boolean;
+            cancelable?: boolean;
+            composed?: boolean;
+            submitter?: HTMLElement | null;
+          }
+        | undefined = undefined,
     ) {
       if (arguments.length === 0) throw new TypeError("Expected an event type");
       super(type, init);
@@ -14576,8 +14714,7 @@ function buildWindow(
       elementLocalName(node) === tag
     )
       return hyperlinkHref(node);
-    const Exception: TypeErrorConstructor = context ? Reflect.get(context, "TypeError") : TypeError;
-    throw new Exception("Expected an HTML hyperlink of the matching interface");
+    throw windowTypeError("Expected an HTML hyperlink of the matching interface");
   }
 
   function reflectedLoading(node: Raw.Element): string {
@@ -15778,13 +15915,13 @@ function buildWindow(
       setReflectedSpacing(this, "vspace", value);
     }
     get width(): number {
-      return Number(attribute(element(this), "width")) >>> 0;
+      return imageDimension(element(this), "width");
     }
     set width(value: number) {
       this.setAttribute("width", String(+value >>> 0));
     }
     get height(): number {
-      return Number(attribute(element(this), "height")) >>> 0;
+      return imageDimension(element(this), "height");
     }
     set height(value: number) {
       this.setAttribute("height", String(+value >>> 0));
@@ -16117,6 +16254,7 @@ function buildWindow(
       readonly mode: "open" | "closed",
       readonly delegatesFocus: boolean,
     ) {
+      if (key !== token) throw new TypeError("Illegal constructor");
       super(key, record);
     }
     get clonable(): boolean {
@@ -17023,7 +17161,8 @@ function buildWindow(
         !(
           child.tagName === "script" &&
           (child.namespaceURI === html.NS.HTML || child.namespaceURI === html.NS.SVG)
-        )
+        ) &&
+        !(child.tagName === "img" && child.namespaceURI === html.NS.HTML)
       ) {
         for (let index = child.childNodes.length - 1; index >= 0; index--) {
           const next = child.childNodes[index];
@@ -17516,6 +17655,39 @@ function buildWindow(
                   setSelectOption(node, index, value);
                   return true;
                 },
+                getOwnPropertyDescriptor(target, property) {
+                  const index = indexedProperty(property);
+                  if (index === undefined)
+                    return Reflect.getOwnPropertyDescriptor(target, property);
+                  const option = selectMembers(node)[index];
+                  return (
+                    option && {
+                      value: wrapElement(option),
+                      writable: true,
+                      enumerable: true,
+                      configurable: true,
+                    }
+                  );
+                },
+                defineProperty(target, property, descriptor) {
+                  const index = indexedProperty(property);
+                  if (index === undefined)
+                    return Reflect.defineProperty(target, property, descriptor);
+                  if (!("value" in descriptor)) return false;
+                  setSelectOption(node, index, descriptor.value);
+                  return true;
+                },
+                deleteProperty(target, property) {
+                  const index = indexedProperty(property);
+                  return index === undefined
+                    ? Reflect.deleteProperty(target, property)
+                    : index >= selectMembers(node).length;
+                },
+                ownKeys: (target) => [
+                  ...selectMembers(node).map((_, index) => String(index)),
+                  ...Reflect.ownKeys(target),
+                ],
+                preventExtensions: () => false,
               })
           : undefined,
       );
@@ -18466,6 +18638,15 @@ function buildWindow(
     get activeElement(): Element | null {
       return activeElementInRoot(raw(this)) ?? this.body;
     }
+    clear(): void {
+      ownerRecord(raw(this));
+    }
+    captureEvents(): void {
+      ownerRecord(raw(this));
+    }
+    releaseEvents(): void {
+      ownerRecord(raw(this));
+    }
     hasFocus(): boolean {
       return focusedDocuments.has(ownerRecord(raw(this)));
     }
@@ -18511,10 +18692,10 @@ function buildWindow(
       return record ? (wrapElement(record) as HTMLElement) : null;
     }
     set body(value: HTMLElement | null) {
-      raw(this);
+      if (!isDocumentRecord(raw(this))) throw new TypeError("Expected a Document");
       const candidate = value && nodeRecord(value)?.node;
       if (
-        value !== null &&
+        value != null &&
         (!candidate || !tree.isElementNode(candidate) || candidate.namespaceURI !== html.NS.HTML)
       )
         throw new TypeError("Expected an HTMLElement body");
@@ -19024,19 +19205,21 @@ function buildWindow(
     readonly filename: string;
     readonly lineno: number;
     readonly colno: number;
-    readonly error: unknown;
+    error: unknown;
     constructor(
       type: string,
-      init?: {
-        cancelable?: boolean;
-        bubbles?: boolean;
-        composed?: boolean;
-        message?: string;
-        filename?: string;
-        lineno?: number;
-        colno?: number;
-        error?: unknown;
-      },
+      init:
+        | {
+            cancelable?: boolean;
+            bubbles?: boolean;
+            composed?: boolean;
+            message?: string;
+            filename?: string;
+            lineno?: number;
+            colno?: number;
+            error?: unknown;
+          }
+        | undefined = undefined,
     ) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
@@ -19049,8 +19232,49 @@ function buildWindow(
     }
   }
 
+  /** A property of a thrown value; a throwing getter must not stop the report. */
+  function errorProperty(cause: unknown, key: "name" | "message" | "stack"): unknown {
+    if ((typeof cause !== "object" && typeof cause !== "function") || cause === null)
+      return undefined;
+    try {
+      return Reflect.get(cause, key);
+    } catch {
+      return undefined;
+    }
+  }
+
+  function describe(value: unknown): string {
+    try {
+      return inspect(value, { customInspect: false });
+    } catch {
+      return `[${typeof value}]`;
+    }
+  }
+
+  /** How a console shows a thrown value. */
+  function errorSummary(cause: unknown, message = errorProperty(cause, "message")): string {
+    const name = errorProperty(cause, "name");
+    return typeof name === "string" &&
+      name &&
+      typeof message === "string" &&
+      errorProperty(cause, "stack")
+      ? `[${name}: ${message}]`
+      : describe(cause);
+  }
+
+  /** The first author frame; a compile error's own frames only name the compiler. */
+  function stackFrame(stack: unknown): RegExpExecArray | undefined {
+    if (typeof stack !== "string") return undefined;
+    for (const line of stack.split("\n").slice(1)) {
+      const frame = /^\s+at (?:.+? \()?(.+?):(\d+):(\d+)\)?/.exec(line);
+      if (frame && !frame[1]?.startsWith("node:")) return frame;
+    }
+    return undefined;
+  }
+
   let reportingError = false;
-  function reportRuntimeError(cause: unknown): void {
+  /** Reports `cause` at Window; `callerStack` replaces the location its own stack would give. */
+  function reportRuntimeError(cause: unknown, callerStack?: string): void {
     if (!options.reportScriptError) {
       queueMicrotask(() => {
         throw cause;
@@ -19058,28 +19282,31 @@ function buildWindow(
       return;
     }
     if (closed) return;
+    // `reportError()` must not run the getters of a value that is no native error.
+    const readable = !callerStack || types.isNativeError(cause);
+    const ownMessage = readable ? errorProperty(cause, "message") : undefined;
+    const text =
+      ownMessage === "" && callerStack ? errorProperty(cause, "name") || ownMessage : ownMessage;
+    const message = typeof text === "string" ? text : `uncaught exception: ${describe(cause)}`;
+    const description = readable ? errorSummary(cause, text) : describe(cause);
     if (reportingError) {
-      options.reportScriptError(cause);
+      options.reportScriptError(cause, description);
       return;
     }
-    const value = typeof cause === "object" && cause !== null ? cause : {};
-    const message =
-      "message" in value && typeof value.message === "string"
-        ? value.message
-        : "Uncaught exception";
-    const stack = "stack" in value && typeof value.stack === "string" ? value.stack : "";
-    const frame = /(?:^|\n)\s+at (?:[^\n]+? \()?(.+?):(\d+):(\d+)\)?/.exec(stack);
+    const frame = stackFrame(callerStack ?? errorProperty(cause, "stack"));
     const error = new ErrorEvent("error", {
       cancelable: true,
       message,
       filename: frame?.[1] ?? url.href,
       lineno: Number(frame?.[2] ?? 0),
       colno: Number(frame?.[3] ?? 0),
-      error: cause,
     });
+    // The dictionary would turn a thrown `undefined` into null.
+    error.error = cause;
     reportingError = true;
     try {
-      if (window.dispatchEvent(error)) options.reportScriptError(cause);
+      if (window.dispatchEvent(events.trusted(error)))
+        options.reportScriptError(cause, description);
     } finally {
       reportingError = false;
     }
@@ -19863,7 +20090,6 @@ function buildWindow(
     return storage().get(kind);
   }
 
-  let nodeFilter: Readonly<typeof nodeFilterConstants> | undefined;
   const performanceKey = Symbol();
   const performanceEntryKey = Symbol();
   type TextResourceLoader = NonNullable<WindowSettings["loadTextResource"]>;
@@ -20437,8 +20663,14 @@ function buildWindow(
   function windowControl(receiver: unknown) {
     const target = receiver == null ? window : receiver;
     const control = typeof target === "object" && target !== null && windowControls.get(target);
-    if (!control) throw new TypeError("Expected a Window");
+    if (!control) throw windowTypeError("Expected a Window");
     return control;
+  }
+
+  /** An error of the Window's own realm, for `instanceof` checks in its scripts. */
+  function windowTypeError(message: string): TypeError {
+    const Exception: TypeErrorConstructor = context ? Reflect.get(context, "TypeError") : TypeError;
+    return new Exception(message);
   }
 
   function cancelResourceRequests(): void {
@@ -20679,7 +20911,7 @@ function buildWindow(
       return hostResponse();
     }
     get Headers() {
-      return hostHeaders();
+      return realmInterfaces()?.Headers ?? hostHeaders();
     }
     get ReadableStream() {
       return hostReadableStream();
@@ -20803,7 +21035,7 @@ function buildWindow(
     }
     readonly FormDataEvent = FormDataEvent;
     get Blob() {
-      return NodeBlob;
+      return realmInterfaces()?.Blob ?? NodeBlob;
     }
     get FileReader() {
       return fileReader();
@@ -20821,12 +21053,14 @@ function buildWindow(
       return filesAPI().DataTransferItemList;
     }
     get File() {
-      return NodeFile;
+      return realmInterfaces()?.File ?? NodeFile;
     }
     get URL() {
       return blobs().URL;
     }
-    readonly URLSearchParams = URLSearchParams;
+    get URLSearchParams() {
+      return realmInterfaces()?.URLSearchParams ?? URLSearchParams;
+    }
     readonly ValidityState = ValidityState;
     readonly CustomEvent = CustomEvent;
     readonly UIEvent = UIEvent;
@@ -21066,9 +21300,7 @@ function buildWindow(
     get TreeWalker() {
       return traversal().TreeWalker;
     }
-    get NodeFilter() {
-      return (nodeFilter ??= Object.freeze({ ...nodeFilterConstants }));
-    }
+    readonly NodeFilter = createNodeFilter();
     readonly PopStateEvent = PopStateEvent;
     get history() {
       return navigation().history;
@@ -21094,6 +21326,19 @@ function buildWindow(
     stop(): void {
       windowControl(this).stop();
     }
+    reportError(cause: unknown): void {
+      const control = windowControl(this);
+      if (arguments.length === 0) throw windowTypeError("A value to report is required");
+      const caller = { stack: "" };
+      Error.captureStackTrace(caller, WindowMembers.prototype.reportError);
+      control.reportError(cause, caller.stack);
+    }
+    captureEvents(): void {
+      windowControl(this);
+    }
+    releaseEvents(): void {
+      windowControl(this);
+    }
     close(): void {
       windowControl(this).close();
     }
@@ -21101,10 +21346,7 @@ function buildWindow(
   class Window extends EventTarget {
     constructor() {
       super();
-      const Exception: TypeErrorConstructor = context
-        ? Reflect.get(context, "TypeError")
-        : TypeError;
-      throw new Exception("Illegal constructor");
+      throw windowTypeError("Illegal constructor");
     }
     get [Symbol.toStringTag](): string {
       return "Window";
@@ -21225,11 +21467,11 @@ function buildWindow(
     Reflect.deleteProperty(WindowMembers.prototype, "Request");
     Reflect.deleteProperty(WindowMembers.prototype, "Response");
   }
-  installInterfaceTable(HTMLElement.prototype, globalHandlerDescriptors);
-  installInterfaceTable(SVGElement.prototype, globalHandlerDescriptors);
+  installInterfaceTable(HTMLElement.prototype, htmlHandlerDescriptors);
+  installInterfaceTable(SVGElement.prototype, svgHandlerDescriptors);
   installInterfaceTable(Document.prototype, documentHandlerDescriptors);
   installInterfaceTable(HTMLBodyElement.prototype, bodyHandlerDescriptors);
-  installInterfaceTable(HTMLFrameSetElement.prototype, bodyHandlerDescriptors);
+  installInterfaceTable(HTMLFrameSetElement.prototype, framesetHandlerDescriptors);
   installInterfaceTable(Element.prototype, elementAriaDescriptors);
   installAriaReferences(Element.prototype, false);
   const childUnscopables = ["before", "after", "replaceWith", "remove"];
@@ -21275,6 +21517,22 @@ function buildWindow(
     DOMException.prototype,
     (context ? Reflect.get(context, "Error") : Error).prototype,
   );
+  /** Assigns over a lazy Window member; an object inheriting from the Window gets its own property. */
+  function replaceWindowMember(input: {
+    receiver: unknown;
+    name: string;
+    value: unknown;
+    enumerable: boolean;
+  }): void {
+    const { receiver, name, value, enumerable } = input;
+    const inherits = typeof receiver === "object" && receiver !== null && receiver !== window;
+    Object.defineProperty(inherits ? receiver : window, name, {
+      configurable: true,
+      enumerable: inherits || enumerable,
+      writable: true,
+      value,
+    });
+  }
   // The private member holder is never the public prototype. Copy its members
   // one by one instead of materializing a descriptor map of the whole holder.
   for (const name of Object.getOwnPropertyNames(windowMembers)) {
@@ -21286,13 +21544,8 @@ function buildWindow(
     // jsdom's interface objects are writable data properties, and test setups
     // replace them; a lazily created one becomes that on its first assignment.
     if (isInterface && descriptor.get && !descriptor.set) {
-      descriptor.set = (value: unknown) => {
-        Object.defineProperty(window, name, {
-          configurable: true,
-          enumerable: descriptor.enumerable ?? false,
-          writable: true,
-          value,
-        });
+      descriptor.set = function (this: unknown, value: unknown) {
+        replaceWindowMember({ receiver: this, name, value, enumerable: name === "XPathException" });
       };
     }
     Object.defineProperty(window, name, descriptor);
@@ -21461,7 +21714,12 @@ function buildWindow(
     : ArrayBuffer;
   const registryPromise: PromiseConstructor = context ? Reflect.get(context, "Promise") : Promise;
   windowObjects.add(window);
-  windowControls.set(window, { close: closeWindow, stop: stopWindow, navigate: navigateLocation });
+  windowControls.set(window, {
+    close: closeWindow,
+    stop: stopWindow,
+    navigate: navigateLocation,
+    reportError: reportRuntimeError,
+  });
   const embeddingFrame = options.frameElement && nodeRecord(options.frameElement)?.node;
   if (embeddingFrame && tree.isElementNode(embeddingFrame))
     focusFrameOwners.set(source, embeddingFrame);
@@ -21473,13 +21731,8 @@ function buildWindow(
       configurable: true,
       enumerable,
       get,
-      set(value: unknown) {
-        Object.defineProperty(window, name, {
-          configurable: true,
-          enumerable,
-          writable: true,
-          value,
-        });
+      set(this: unknown, value: unknown) {
+        replaceWindowMember({ receiver: this, name, value, enumerable });
       },
     });
   }
@@ -21720,7 +21973,7 @@ function buildWindow(
       () => resources.delete(pending),
       (error: unknown) => {
         resources.delete(pending);
-        if (options.reportScriptError) options.reportScriptError(error);
+        if (options.reportScriptError) options.reportScriptError(error, errorSummary(error));
         else
           queueMicrotask(() => {
             throw error;
@@ -22334,6 +22587,8 @@ function buildWindow(
     const body = bodyRecord();
     if (!body) return;
     didBindBody = true;
+    // The parser set these attributes after earlier scripts ran, so they replace those handlers.
+    bindMarkupHandlers(body);
     wrapElement(body);
   }
 
@@ -22713,7 +22968,7 @@ function buildWindow(
                     : undefined,
                 );
               } else if (options.frameFailed) options.frameFailed(error);
-              else options.reportScriptError?.(error);
+              else options.reportScriptError?.(error, errorSummary(error));
             });
           return;
         }
@@ -22891,11 +23146,11 @@ function buildWindow(
           parser?.tokenizer.resume(finishParsedMarkup);
         } catch (error) {
           if (options.frameFailed) options.frameFailed(error);
-          else options.reportScriptError?.(error);
+          else options.reportScriptError?.(error, errorSummary(error));
         }
       };
       void pending.then(resume, (error: unknown) => {
-        if (options.reportScriptError) options.reportScriptError(error);
+        if (options.reportScriptError) options.reportScriptError(error, errorSummary(error));
         else
           queueMicrotask(() => {
             throw error;
@@ -22973,7 +23228,7 @@ function buildWindow(
         parsing,
         (error) => {
           if (options.frameFailed) options.frameFailed(error);
-          else options.reportScriptError?.(error);
+          else options.reportScriptError?.(error, errorSummary(error));
         },
       );
       const active = scripts;
