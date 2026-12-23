@@ -621,3 +621,176 @@ describe("Canvas without a canvas package", () => {
     expect(reports[0]!.messages).toHaveLength(3);
   });
 });
+
+describe.each(providers)("$name link activation", ({ Constructor }) => {
+  it("should navigate to a clicked fragment link in a later task", async () => {
+    // Given: a page with a fragment link and a recorder of what script can see.
+    const { window } = new Constructor(`<a href="#target">Go</a>`, {
+      url: "https://example.test/",
+    });
+    const seen: string[] = [];
+    window.addEventListener("hashchange", () => seen.push("hashchange"));
+    try {
+      // When: the link is clicked and only microtasks run.
+      htmlElement(window, window.document.querySelector("a")).click();
+      await Promise.resolve();
+      seen.push(window.location.hash);
+      // Then: the location changes in the next task, and its event follows in another.
+      await new Promise(setImmediate);
+      seen.push(window.location.hash);
+      await new Promise(setImmediate);
+      expect(seen).toEqual(["", "#target", "hashchange"]);
+    } finally {
+      window.close();
+    }
+  });
+
+  it("should let script navigate before a clicked link does", async () => {
+    // Given: a fragment link.
+    const { window } = new Constructor(`<a href="#link">Go</a>`, { url: "https://example.test/" });
+    try {
+      // When: script sets the hash right after the click.
+      htmlElement(window, window.document.querySelector("a")).click();
+      window.location.hash = "script";
+      // Then: the link's navigation comes last.
+      expect(window.location.hash).toBe("#script");
+      await new Promise(setImmediate);
+      expect(window.location.hash).toBe("#link");
+      expect(window.history.length).toBe(3);
+    } finally {
+      window.close();
+    }
+  });
+});
+
+describe.each(providers)("$name HTMLElement.innerText", ({ Constructor }) => {
+  it("should be absent, because there is no rendering to read", () => {
+    // Given: an element with text.
+    const { window } = new Constructor(`<p>text</p>`);
+    try {
+      const paragraph = htmlElement(window, window.document.querySelector("p"));
+      expect(Reflect.get(paragraph, "innerText")).toBeUndefined();
+      // When: script assigns the property.
+      Reflect.set(paragraph, "innerText", "other");
+      // Then: it is an ordinary property and the tree is untouched.
+      expect([Reflect.get(paragraph, "innerText"), paragraph.textContent]).toEqual([
+        "other",
+        "text",
+      ]);
+    } finally {
+      window.close();
+    }
+  });
+});
+
+describe.each(providers)("$name calculations with viewport units", ({ Constructor }) => {
+  it.each([
+    ["width", "calc(1px - 1vw)", "0px"],
+    ["height", "calc(1em - 50vh)", "0px"],
+    ["min-width", "calc(-1 * 1vw)", "0px"],
+    ["min-height", "calc(1px - 1vmin)", "0px"],
+    ["max-width", "calc(1px - 1vw)", "0px"],
+    ["font-size", "calc(10% - 1vw)", "0px"],
+    ["margin-left", "calc(0px - 1vw)", "-10.24px"],
+    ["width", "calc(1px + 1vw)", "11.24px"],
+  ])("should clamp %s: %s to the property's range", (property, value, expected) => {
+    // Given: a length that depends on the 1024 by 768 viewport.
+    const { window } = new Constructor(`<p style="${property}: ${value}"></p>`);
+    try {
+      // When: its computed value is read.
+      const style = window.getComputedStyle(window.document.querySelector("p")!);
+      // Then: a result below the property's range becomes zero, not the initial value.
+      expect(style.getPropertyValue(property)).toBe(expected);
+    } finally {
+      window.close();
+    }
+  });
+});
+
+describe.each(providers)("$name declarations that hold a block", ({ Constructor }) => {
+  it.each([
+    ["p { a:{b:c} b{color:red} }", "rgb(255, 0, 0)"],
+    ["p { a : {b:{c:d}} b{color:red} }", "rgb(255, 0, 0)"],
+    ["p { a:{b:c} color:red }", "rgb(255, 0, 0)"],
+    ["p { a:{b:c} @media all { b{color:red} } }", "rgb(255, 0, 0)"],
+    ["@scope (p) { a:{b:c} b{color:red} }", "rgb(255, 0, 0)"],
+    ["p { --a:{b:c} b{color:red} }", "rgb(0, 0, 0)"],
+    ["p { a:{b:c", "rgb(0, 0, 0)"],
+    ["p { color:{ var(--x) } b{color:red} }", "rgb(255, 0, 0)"],
+  ])("should end at the closing brace in %s", (css, color) => {
+    // Given: a style rule whose first declaration has a block for a value.
+    const { window } = new Constructor(`<style>${css}</style><p><b>text</b></p>`);
+    try {
+      // When: the nested element's color is computed.
+      const style = window.getComputedStyle(window.document.querySelector("b")!);
+      // Then: what follows the block applies; only a custom property takes in the text after it.
+      expect(style.color).toBe(color);
+    } finally {
+      window.close();
+    }
+  });
+});
+
+describe.each(providers)("$name prefixed XML select elements", ({ Constructor }) => {
+  it("should track selection like unprefixed ones", () => {
+    // Given: an XML document whose HTML elements carry a prefix.
+    const { window } = new Constructor("");
+    try {
+      const xml = new window.DOMParser().parseFromString(
+        `<r xmlns:h="http://www.w3.org/1999/xhtml"><h:select><h:optgroup>` +
+          `<h:option>A</h:option></h:optgroup><h:option>B</h:option></h:select></r>`,
+        "application/xml",
+      );
+      const select = xml.getElementsByTagName("h:select")[0];
+      const group = xml.getElementsByTagName("h:optgroup")[0];
+      const last = xml.getElementsByTagName("h:option")[1];
+      if (!(select instanceof window.HTMLSelectElement) || !group || !last)
+        throw new Error("Expected a select with options");
+      // Then: the first option is selected by default.
+      expect([select.options.length, select.selectedIndex, select.value]).toEqual([2, 0, "A"]);
+      // When: another option gains the attribute, then loses it with the first group disabled.
+      last.setAttribute("selected", "");
+      expect(select.selectedIndex).toBe(1);
+      last.removeAttribute("selected");
+      expect(select.selectedIndex).toBe(0);
+      select.selectedIndex = -1;
+      group.setAttribute("disabled", "");
+      // Then: the reset skips the disabled group.
+      expect(select.selectedIndex).toBe(1);
+    } finally {
+      window.close();
+    }
+  });
+});
+
+describe.each(providers)("$name scripts from markup in an inert document", ({ Constructor }) => {
+  const markup = "<script>window.runs = (window.runs ?? 0) + 1</script>";
+  it.each([
+    ["an inert HTML document", 1],
+    ["the page", 0],
+    ["an inert XHTML document", 0],
+  ])("should run copies but never the original from %s", (kind, copyRuns) => {
+    // Given: a script made by innerHTML.
+    const { window } = new Constructor("", { runScripts: "dangerously" });
+    try {
+      const { document } = window;
+      const owner =
+        kind === "the page"
+          ? document
+          : kind === "an inert HTML document"
+            ? document.implementation.createHTMLDocument("")
+            : document.implementation.createDocument("http://www.w3.org/1999/xhtml", "html");
+      const holder = owner.createElementNS("http://www.w3.org/1999/xhtml", "div");
+      holder.innerHTML = markup.replace("<script", `<script xmlns="http://www.w3.org/1999/xhtml"`);
+      const copy = document.importNode(holder, true);
+      // When: the original and then its copy enter the page.
+      document.body?.append(holder);
+      expect(window.eval("window.runs ?? 0")).toBe(0);
+      document.body?.append(copy);
+      // Then: only a copy from a document that runs no scripts executes.
+      expect(window.eval("window.runs ?? 0")).toBe(copyRuns);
+    } finally {
+      window.close();
+    }
+  });
+});

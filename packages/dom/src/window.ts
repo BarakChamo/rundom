@@ -333,15 +333,17 @@ function markScriptsInert(root: Raw.ParentNode): void {
 }
 
 /**
- * Scripts from a markup setter never run. In a template's own content they do not run when they
- * are moved out, but their copies do.
+ * Scripts from a markup setter never run. In a template's own content, or in an HTML document that
+ * runs no scripts, they do not run when they are moved out, but their copies do.
  */
 function markFragmentScripts(
   root: Raw.ParentNode,
   context: Raw.ParentNode,
   owner: Raw.Document,
 ): void {
-  const inTemplate = templateContent(context) !== undefined;
+  const copiesRun =
+    templateContent(context) !== undefined ||
+    (!xmlDocuments.has(owner) && (!documentViews.has(owner) || scriptlessDocuments.has(owner)));
   for (const node of descendants(root)) {
     if (!tree.isElementNode(node)) continue;
     const content = templateContent(node);
@@ -352,7 +354,7 @@ function markFragmentScripts(
     )
       continue;
     scriptAsyncCleared.add(node);
-    if (inTemplate) parserScripts.set(node, owner);
+    if (copiesRun) parserScripts.set(node, owner);
     else startedScripts.add(node);
   }
 }
@@ -365,7 +367,7 @@ function* optionMembers(root: Raw.Element): Generator<Raw.Element> {
     if (!entry) break;
     const { node, inGroup } = entry;
     if (!tree.isElementNode(node)) continue;
-    const name = node.namespaceURI === html.NS.HTML ? node.tagName : "";
+    const name = node.namespaceURI === html.NS.HTML ? elementLocalName(node) : "";
     if (name === "option") {
       yield node;
       continue;
@@ -1337,7 +1339,8 @@ const windowControls = new WeakMap<
   {
     close: () => void;
     stop: () => void;
-    navigate: (url: URL, replace?: boolean) => void;
+    /** Follows a link: navigates in a task of its own, after the click's microtasks. */
+    navigate: (url: URL) => void;
     reportError: (cause: unknown, callerStack: string) => void;
   }
 >();
@@ -7193,21 +7196,24 @@ function buildWindow(
           enforceDetailsGroup(record, false);
         }
       }
-      if (record.tagName === "option" && name === "selected" && !optionStates.get(record)?.dirty) {
-        optionStates.delete(record);
-        optionSelectionRevision++;
-        updateOptionSelection(record, attribute(record, "selected") !== null);
-      }
-      if (record.tagName === "select" && (name === "multiple" || name === "size")) {
-        // Without `multiple` only the first selected option stays, even a disabled one.
-        if (name === "multiple" && attribute(record, "multiple") === null)
-          for (const option of [...optionMembers(record)].filter(optionSelected).slice(1))
-            setOptionSelected(option, false);
-        normalizeSelection(record, selectMembers(record));
-      }
-      if (name === "disabled" && (record.tagName === "option" || record.tagName === "optgroup")) {
-        const select = optionSelect(record);
-        if (select) normalizeSelection(select, selectMembers(select));
+      if (name === "selected" || name === "multiple" || name === "size" || name === "disabled") {
+        const tag = elementLocalName(record);
+        if (tag === "option" && name === "selected" && !optionStates.get(record)?.dirty) {
+          optionStates.delete(record);
+          optionSelectionRevision++;
+          updateOptionSelection(record, attribute(record, "selected") !== null);
+        }
+        if (tag === "select" && (name === "multiple" || name === "size")) {
+          // Without `multiple` only the first selected option stays, even a disabled one.
+          if (name === "multiple" && attribute(record, "multiple") === null)
+            for (const option of [...optionMembers(record)].filter(optionSelected).slice(1))
+              setOptionSelected(option, false);
+          normalizeSelection(record, selectMembers(record));
+        }
+        if (name === "disabled" && (tag === "option" || tag === "optgroup")) {
+          const select = optionSelect(record);
+          if (select) normalizeSelection(select, selectMembers(select));
+        }
       }
     }
     if (
@@ -10199,13 +10205,6 @@ function buildWindow(
         return;
       }
       return constructHTMLElement(HTMLElement, new.target);
-    }
-    get innerText(): string {
-      // A headless document uses the descendant-text fallback for unrendered elements.
-      return this.textContent ?? "";
-    }
-    set innerText(value: string | null) {
-      replaceChildren(element(this), renderedTextChildren(value));
     }
     get outerText(): string {
       return this.textContent ?? "";
@@ -17607,7 +17606,7 @@ function buildWindow(
     return (
       attribute(option, "disabled") !== null ||
       (parent?.namespaceURI === html.NS.HTML &&
-        parent.tagName === "optgroup" &&
+        elementLocalName(parent) === "optgroup" &&
         attribute(parent, "disabled") !== null)
     );
   }
@@ -17615,9 +17614,9 @@ function buildWindow(
   function optionSelect(option: Raw.Element): Raw.Element | null {
     for (let parent = parentElementRecord(option); parent; parent = parentElementRecord(parent)) {
       if (parent.namespaceURI !== html.NS.HTML) continue;
-      if (parent.tagName === "select") return parent;
-      if (parent.tagName === "option" || parent.tagName === "datalist" || parent.tagName === "hr")
-        break;
+      const name = elementLocalName(parent);
+      if (name === "select") return parent;
+      if (name === "option" || name === "datalist" || name === "hr") break;
     }
     return null;
   }
@@ -20038,7 +20037,7 @@ function buildWindow(
       session.history.replaceState(null, "", next.href);
       session.cancelTraversal();
     } else session.history.pushState(null, "", next.href);
-    timers.setTimeout(() => dispatchHistoryEvents(null, previous, next));
+    queueTask(() => dispatchHistoryEvents(null, previous, next));
     updateTargetElement();
     revealTarget();
   }
@@ -22444,7 +22443,7 @@ function buildWindow(
       if (!options.frameElement) closeWindow();
     },
     stop: stopWindow,
-    navigate: navigateLocation,
+    navigate: (next) => queueTask(() => navigateLocation(next)),
     reportError: reportRuntimeError,
   });
   const embeddingFrame = options.frameElement && nodeRecord(options.frameElement)?.node;

@@ -90,6 +90,47 @@ function declaration(this: BlockParser): CssNode {
   if (this.tokenType === css().tokenTypes.Semicolon) this.next();
   return node;
 }
+/** The token closing the braces of `name:{…}`, except of a custom property, which may hold more. */
+function declarationBlockEnd(parser: BlockParser): number | undefined {
+  const tokens = css().tokenTypes;
+  if (parser.tokenType !== tokens.Ident) return;
+  let offset = 1;
+  const skipTrivia = () => {
+    while (
+      parser.tokenIndex + offset < parser.tokenCount &&
+      (parser.lookupType(offset) === tokens.WhiteSpace ||
+        parser.lookupType(offset) === tokens.Comment)
+    )
+      offset++;
+  };
+  skipTrivia();
+  if (parser.lookupType(offset) !== tokens.Colon) return;
+  offset++;
+  skipTrivia();
+  if (parser.lookupType(offset) !== tokens.LeftCurlyBracket) return;
+  const name = parser.source.slice(parser.tokenStart, parser.tokenEnd);
+  if (css().ident.decode(name).startsWith("--")) return;
+  const closing = parser.getBlockTokenPairIndex(parser.tokenIndex + offset);
+  return closing < 0 ? parser.tokenCount : closing;
+}
+/** Whether nothing but `!important` follows a declaration's braces, so they can be its whole value. */
+function endsDeclaration(parser: BlockParser, closing: number): boolean {
+  const tokens = css().tokenTypes;
+  let index = closing + 1;
+  while (
+    index < parser.tokenCount &&
+    (parser.getTokenType(index) === tokens.WhiteSpace ||
+      parser.getTokenType(index) === tokens.Comment)
+  )
+    index++;
+  if (index >= parser.tokenCount) return true;
+  const type = parser.getTokenType(index);
+  return (
+    type === tokens.Semicolon ||
+    type === tokens.RightCurlyBracket ||
+    parser.source[parser.getTokenStart(index)] === "!"
+  );
+}
 function startsRule(parser: BlockParser, nested: boolean): boolean {
   if (parser.isDelim(38)) return true;
   const tokens = css().tokenTypes;
@@ -99,24 +140,6 @@ function startsRule(parser: BlockParser, nested: boolean): boolean {
     css().ident.decode(parser.source.slice(parser.tokenStart, parser.tokenEnd)).startsWith("--")
   )
     return false;
-  // Outside a style rule nothing is a declaration, so recovery consumes the block as a rule's.
-  if (nested && parser.tokenType === tokens.Ident) {
-    let offset = 1;
-    const skipTrivia = () => {
-      while (
-        parser.tokenIndex + offset < parser.tokenCount &&
-        (parser.lookupType(offset) === tokens.WhiteSpace ||
-          parser.lookupType(offset) === tokens.Comment)
-      )
-        offset++;
-    };
-    skipTrivia();
-    if (parser.lookupType(offset) === tokens.Colon) {
-      offset++;
-      skipTrivia();
-      if (parser.lookupType(offset) === tokens.LeftCurlyBracket) return false;
-    }
-  }
   let depth = 0;
   // Lookahead cannot exceed the finite native token stream; strings and comments are atomic tokens.
   for (let offset = 0; parser.tokenIndex + offset < parser.tokenCount; offset++) {
@@ -156,8 +179,18 @@ function block(this: BlockParser, nested = false): Block {
           return this.Atrule(nested);
         }, raw),
       );
-      // A stray declaration in a rule-only block ends at its semicolon, sparing the rule after it.
-    } else children.push((startsRule(this, nested) ? rule : declaration).call(this));
+      continue;
+    }
+    // Outside a style rule nothing is a declaration, so recovery consumes the block as a rule's.
+    const closing = nested ? declarationBlockEnd(this) : undefined;
+    // Text after the braces makes the declaration invalid; it ends there, sparing what follows.
+    if (closing !== undefined && !endsDeclaration(this, closing)) {
+      this.skip(closing - this.tokenIndex + 1);
+      continue;
+    }
+    // A stray declaration in a rule-only block ends at its semicolon, sparing the rule after it.
+    const isRule = closing === undefined && startsRule(this, nested);
+    children.push((isRule ? rule : declaration).call(this));
   }
   if (!this.eof) this.eat(tokens.RightCurlyBracket);
   const loc = this.getLocation(start, this.tokenStart);
