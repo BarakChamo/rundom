@@ -53,6 +53,21 @@ function serializeDimension(text: string, accepts: Accepts): string | undefined 
   return serializeNumber(value) + unit;
 }
 
+const calcTerm = `(${number})(px|em|rem|%|vh|vw)`;
+const calcSum = new RegExp(`^calc\\(${calcTerm} ([+-]) ${calcTerm}\\)$`);
+
+/** A calc() sum of two different units, which the reference sorts: the percentage, then by unit name. */
+function serializeSum(text: string): string | undefined {
+  const match = calcSum.exec(text);
+  if (!match || match[2] === match[5]) return undefined;
+  const left = { value: Number(match[1]), unit: match[2]! };
+  const right = { value: Number(match[3] + "1") * Number(match[4]), unit: match[5]! };
+  const isSorted = left.unit === "%" || (right.unit !== "%" && left.unit < right.unit);
+  const [first, second] = isSorted ? [left, right] : [right, left];
+  const sign = second.value < 0 ? "-" : "+";
+  return `calc(${serializeNumber(first.value)}${first.unit} ${sign} ${serializeNumber(Math.abs(second.value))}${second.unit})`;
+}
+
 /** The reference's CSS-wide keywords (the grammar of `all`); css-direct-values.test.ts compares them. */
 export const cssWideKeywords: ReadonlySet<string> = new Set([
   "initial",
@@ -139,6 +154,17 @@ function serializeContent(value: string): string | undefined {
   return quoted ? `"${quoted[1] ?? quoted[2]}"` : undefined;
 }
 
+const plainURL = /^[\x21\x23-\x26\x2a-\x5b\x5d-\x7e]+$/;
+
+/** One url() without escapes, which the reference reprints with a double-quoted address. */
+function serializeURL(value: string): string | undefined {
+  const address = /^url\((.+)\)$/.exec(value)?.[1];
+  if (address === undefined) return undefined;
+  if (plainURL.test(address)) return `url("${address}")`;
+  const quoted = plainString.exec(address);
+  return quoted ? `url("${quoted[1] ?? quoted[2]}")` : undefined;
+}
+
 // Keyword-only values the reference reprints as written.
 const keywordValues = new Map<string, ReadonlySet<string>>([
   ["text-transform", new Set(["none", "uppercase", "lowercase", "capitalize"])],
@@ -188,6 +214,7 @@ export function directSpecifiedValue(name: string, value: string): string | unde
   if (keywordValues.get(name)?.has(value)) return value;
   if (name === "font-family") return serializeFamilyList(value);
   if (name === "content") return serializeContent(value);
+  if (name === "background-image") return serializeURL(value);
   // Emotion's prefixer writes flex-grow under this legacy name too.
   if (name === "-webkit-box-flex") return serializeFactor(value);
   if (name === "transition-timing-function" || name === "animation-timing-function")
@@ -206,7 +233,7 @@ export function directSpecifiedValue(name: string, value: string): string | unde
       text === "normal" || text === "allow-discrete" ? text : undefined,
     );
   const accepts = dimensionProperties.get(name);
-  return accepts && serializeDimension(value, accepts);
+  return accepts && (serializeDimension(value, accepts) ?? serializeSum(value));
 }
 
 const radiusLonghands = [
