@@ -60,6 +60,16 @@ import {
 } from "./color-scheme.js";
 import { parseMediaQuery, type MediaEnvironment } from "./media-query.js";
 import {
+  breakImage,
+  createCanvasOperations,
+  decodeImage,
+  nativeImage,
+  resetNativeImage,
+  resizeCanvas,
+  type CanvasBinding,
+} from "./canvas.js";
+export type { CanvasBinding } from "./canvas.js";
+import {
   createRenderingScheduler,
   type RenderingParticipant,
   type RenderingScheduler,
@@ -423,6 +433,15 @@ function reflectedLong(element: Raw.Element, name: string, fallback: number): nu
   return number >= -0x80000000 && number <= 0x7fffffff ? number | 0 : fallback;
 }
 
+/** The attribute's size, or the loaded picture's own. */
+function imageDimension(element: Raw.Element, name: "width" | "height"): number {
+  const digits = /^[\t\n\f\r ]*([+-]?[0-9]+)/.exec(attribute(element, name) ?? "")?.[1];
+  const size = digits === undefined ? -1 : Number(digits);
+  // Adding zero turns the valid "-0" into 0.
+  if (size >= 0 && size <= 0xffffffff) return size + 0;
+  return nativeImage(element)?.[name === "width" ? "naturalWidth" : "naturalHeight"] ?? 0;
+}
+
 // HTML names that currently use the generic wrapper, including legacy elements.
 const genericHTMLNames: ReadonlySet<string> = new Set(
   (
@@ -553,8 +572,16 @@ type WindowSettings = {
       lastModifiedMs?: number | undefined;
     };
   }>;
+  /** Loads the optional canvas backend; absent when none is installed, which also leaves images unloaded. */
+  loadCanvas?: (() => CanvasBinding | undefined) | undefined;
+  loadImage?: (input: {
+    url: string;
+    referrer: string;
+    element: object;
+    signal: AbortSignal;
+  }) => Promise<Uint8Array>;
   reportResourceError?: (
-    kind: "script" | "stylesheet" | "frame",
+    kind: "script" | "stylesheet" | "frame" | "img",
     url: string,
     cause: unknown,
   ) => void;
@@ -4154,6 +4181,7 @@ function buildWindow(
     setOwner(copy, owner);
     const handle = wrap(copy);
     if (hasCustomElements && owner === source) updateCustomSubtree(copy);
+    startImagesIn(copy);
     return handle;
   }
 
@@ -5070,6 +5098,7 @@ function buildWindow(
     // their original realm before it moves them to the destination document.
     if (realm !== token) rememberCreationRealm({ root: fragment, realm });
     if (!effects || effects.hasScripts) markScriptsInert(fragment);
+    startImagesIn(fragment);
     return { fragment, effects };
   }
 
@@ -5100,6 +5129,7 @@ function buildWindow(
     const realm = documentRealms.get(owner) ?? token;
     if (realm !== token) rememberCreationRealm({ root: content, realm });
     markScriptsInert(content);
+    startImagesIn(content);
     const shadows = /shadowrootmode/i.test(markup) ? materializeParsedShadows(content) : [];
     return { content, shadows };
   }
@@ -5145,6 +5175,7 @@ function buildWindow(
           options: detailsParserOptions(markup, inertParsing),
         });
     markScriptsInert(fragment);
+    startImagesIn(fragment);
     const index = positionOf(target.childNodes, record);
     if (index < 0) throw new Error("Parent must contain its child's reciprocal edge");
     const realm = owningRealm(target);
@@ -6820,6 +6851,16 @@ function buildWindow(
     forgetSelectorSignature(record);
     const { name, namespace } = attr;
     if (record.tagName === "meta") pageSchemesStale = true;
+    if (options.loadCanvas && !namespace && record.namespaceURI === html.NS.HTML) {
+      if (record.tagName === "canvas" && (name === "width" || name === "height"))
+        resizeCanvas(record, name, canvasDimensions(record)[name]);
+      else if (
+        record.tagName === "img" &&
+        (name === "src" ||
+          ((name === "srcset" || name === "sizes") && attribute(record, name) !== oldValue))
+      )
+        updateImage(record);
+    }
     if (!namespace && name === "style") {
       if (attr.value !== oldValue && /(?:url|image-set|var)\(/i.test(attr.value))
         styles().captureInlineBase(record);
@@ -7847,6 +7888,7 @@ function buildWindow(
             options: detailsParserOptions(markup, inertParsing),
           });
       markScriptsInert(fragment);
+      startImagesIn(fragment);
       const realm = owningRealm(target);
       const insert = realm === token ? insertNodeRecord : realmTreeOperations.get(realm)?.insert;
       if (!insert) throw new Error("A node must have an insertion realm");
@@ -15686,21 +15728,155 @@ function buildWindow(
         `HTMLCanvasElement's ${method}() method: without installing the @napi-rs/canvas npm package`,
       );
     }
-    getContext(contextId: string, ..._options: unknown[]): null {
+    getContext(contextId: string, ..._options: unknown[]): object | null {
       if (!arguments.length) throw new TypeError("A canvas context identifier is required");
-      void `${contextId}`;
-      this.#reportUnsupported("getContext");
-      return null;
+      const context = canvasOperations().context(element(this), this, `${contextId}`);
+      if (context === undefined) this.#reportUnsupported("getContext");
+      return context ?? null;
     }
-    toDataURL(type?: string, _quality?: unknown): string | null {
-      if (type !== undefined) void `${type}`;
-      this.#reportUnsupported("toDataURL");
-      return null;
+    toDataURL(type?: string, quality?: unknown): string | null {
+      const url = canvasOperations().dataURL(
+        element(this),
+        type === undefined ? type : `${type}`,
+        quality,
+      );
+      if (url === undefined) this.#reportUnsupported("toDataURL");
+      return url ?? null;
     }
-    toBlob(callback: (blob: NodeBlob | null) => void, type?: string, _quality?: unknown): void {
+    toBlob(callback: (blob: NodeBlob | null) => void, type?: string, quality?: unknown): void {
       if (typeof callback !== "function") throw new TypeError("A canvas blob callback is required");
-      if (type !== undefined) void `${type}`;
-      this.#reportUnsupported("toBlob");
+      const encoded = canvasOperations().encoded(
+        element(this),
+        type === undefined ? type : `${type}`,
+        quality,
+      );
+      if (!encoded) return this.#reportUnsupported("toBlob");
+      void encoded.then((picture) => {
+        if (closed) return;
+        const blob = picture && new NodeBlob([picture.bytes], { type: picture.type });
+        timers.setTimeout(() => callback(blob));
+      });
+    }
+  }
+
+  let canvasBinding: ReturnType<typeof createCanvasOperations> | undefined;
+  function canvasOperations(): ReturnType<typeof createCanvasOperations> {
+    return (canvasBinding ??= createCanvasOperations({
+      binding: () => options.loadCanvas?.(),
+      dimensions: canvasDimensions,
+      recordOf(value) {
+        const node =
+          typeof value === "object" && value !== null ? nodeRecord(value, true)?.node : undefined;
+        return node && tree.isElementNode(node) && node.namespaceURI === html.NS.HTML
+          ? node
+          : undefined;
+      },
+      DOMException,
+      createMatrix: (values) => new (geometry().DOMMatrix)(values),
+    }));
+  }
+
+  function canvasDimensions(node: Raw.Element): { width: number; height: number } {
+    const read = (name: string, fallback: number) => {
+      const value = reflectedLong(node, name, fallback);
+      return value < 0 ? fallback : value;
+    };
+    return { width: read("width", 300), height: read("height", 150) };
+  }
+
+  type ImageRequest = {
+    status: "unavailable" | "broken" | "available";
+    currentSrc: string;
+    abort?: AbortController;
+  };
+  let imageRequests: WeakMap<Raw.Element, ImageRequest> | undefined;
+
+  /** Loads the images of parsed or copied content; attribute writes load the rest. */
+  function startImagesIn(root: Raw.Node): void {
+    if (!options.loadCanvas || closed) return;
+    for (const node of shadowIncludingElements(root))
+      if (isImage(node) && attribute(node, "src") !== null && !imageRequests?.has(node))
+        updateImage(node);
+  }
+
+  function isImage(node: Raw.Element): boolean {
+    return node.tagName === "img" && node.namespaceURI === html.NS.HTML;
+  }
+
+  function updateImage(node: Raw.Element): void {
+    if (!options.loadCanvas || closed || actualOwnerRecord(node) !== source) return;
+    const requests = (imageRequests ??= new WeakMap());
+    requests.get(node)?.abort?.abort();
+    resetNativeImage(node);
+    const request: ImageRequest = { status: "unavailable", currentSrc: "" };
+    requests.set(node, request);
+    const src = attribute(node, "src");
+    if (src === null) return;
+    const target = src === "" ? null : parseElementURL(node, src);
+    if (src !== "" && (!target || !options.loadImage)) return;
+    request.abort = new AbortController();
+    const signal = AbortSignal.any([
+      request.abort.signal,
+      (resourceAbort ??= new AbortController()).signal,
+    ]);
+    trackResource(loadImage({ node, request, url: target?.href, signal }), "load");
+  }
+
+  async function loadImage(input: {
+    node: Raw.Element;
+    request: ImageRequest;
+    /** Undefined for an empty source, which fails without a request. */
+    url: string | undefined;
+    signal: AbortSignal;
+  }): Promise<void> {
+    const { node, request, url: target, signal } = input;
+    const handle = wrapElement(node);
+    // Settles in its own task, which a newer request or a closing Window cancels.
+    const settle = (steps: () => void) =>
+      new Promise<void>((resolve) => {
+        if (signal.aborted) return resolve();
+        signal.addEventListener("abort", () => resolve(), { once: true });
+        timers.setTimeout(() => {
+          if (!signal.aborted) steps();
+          resolve();
+        });
+      });
+    const fire = (type: "load" | "error") =>
+      EventTarget.prototype.dispatchEvent.call(handle, events.trusted(new Event(type)));
+    if (target === undefined) {
+      // A later write in the same task supersedes the empty source.
+      await Promise.resolve();
+      if (signal.aborted) return;
+      request.status = "broken";
+      return settle(() => fire("error"));
+    }
+    try {
+      const started = relativeHighResolutionTime(windowStarted);
+      const bytes = await options.loadImage?.({
+        url: target,
+        referrer: url.href,
+        element: handle,
+        signal,
+      });
+      signal.throwIfAborted();
+      recordResourceTiming(target, started, "img");
+      const binding = options.loadCanvas?.();
+      // A backend that cannot load leaves images unloaded, as when it is absent.
+      if (!binding || !bytes) return;
+      await decodeImage(binding, node, bytes);
+      await settle(() => {
+        request.currentSrc = target;
+        request.status = "available";
+        fire("load");
+      });
+    } catch (cause) {
+      await settle(() => {
+        const binding = options.loadCanvas?.();
+        if (binding) breakImage(binding, node);
+        request.status = "broken";
+        fire("error");
+        options.reportResourceError?.("img", target, cause);
+      });
     }
   }
 
@@ -15819,28 +15995,30 @@ function buildWindow(
       setReflectedSpacing(this, "vspace", value);
     }
     get width(): number {
-      return Number(attribute(element(this), "width")) >>> 0;
+      return imageDimension(element(this), "width");
     }
     set width(value: number) {
       this.setAttribute("width", String(+value >>> 0));
     }
     get height(): number {
-      return Number(attribute(element(this), "height")) >>> 0;
+      return imageDimension(element(this), "height");
     }
     set height(value: number) {
       this.setAttribute("height", String(+value >>> 0));
     }
     get naturalWidth(): number {
-      return 0;
+      return nativeImage(element(this))?.naturalWidth ?? 0;
     }
     get naturalHeight(): number {
-      return 0;
+      return nativeImage(element(this))?.naturalHeight ?? 0;
     }
     get currentSrc(): string {
-      return "";
+      return imageRequests?.get(element(this))?.currentSrc ?? "";
     }
     get complete(): boolean {
-      return !attribute(element(this), "src");
+      const node = element(this);
+      const status = imageRequests?.get(node)?.status;
+      return !attribute(node, "src") || status === "broken" || status === "available";
     }
   }
 
@@ -22603,6 +22781,7 @@ function buildWindow(
     needsParserRadioScan = false;
     scanParsedFrames();
     didScanFrames = true;
+    startImagesIn(source);
     bindBodyHandlers();
     if (!didScanStyles && options.hasMarkupStyles && !closed) {
       didScanStyles = true;

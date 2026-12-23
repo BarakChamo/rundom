@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { inspect } from "node:util";
 import type { Context } from "node:vm";
 import type { CookieJar as BaseCookieJar } from "tough-cookie";
+import { loadCanvas } from "./canvas.js";
 import { requestSynchronousHTTP } from "./synchronous-http.js";
 import { fetchResource, type TransportOptions } from "./main-resource.js";
 import { normalizeMarkup, normalizeFrameMarkup } from "./markup-input.js";
@@ -140,6 +141,7 @@ export class JSDOM {
     this.#realm = createWindow({
       ...markup,
       jsdomCompatibility: true,
+      loadCanvas,
       lastModifiedMs: options[sourceLastModified],
       createWebSocket: (context) =>
         createWebSocketClass({
@@ -162,6 +164,17 @@ export class JSDOM {
       ...(resources === undefined
         ? {}
         : {
+            loadImage: async (request) => {
+              // An error status still carries a picture, which is what fires `load`.
+              const { bytes } = await fetchResource({
+                ...request,
+                allowErrorStatus: true,
+                cookieJar: this.cookieJar,
+                userAgent: userAgentFor(resources),
+                ...(transport ? { transport } : {}),
+              });
+              return new Uint8Array(bytes);
+            },
             loadTextResource: async ({
               kind,
               url,
