@@ -20,7 +20,7 @@ console.log(dom.window.document.querySelector("button").textContent); // Apply
 dom.window.close();
 ```
 
-Use the **[jsdom documentation](https://github.com/jsdom/jsdom#readme)** for the API, constructor options and examples. RunDOM aims to match jsdom’s observable behavior. The development build passed the same 672 API tests as jsdom 31.0.1. RunDOM passes every Svelte case that passed on jsdom in the tested selection. Web Platform Tests still show compatibility gaps. [Version-specific compatibility and benchmark results](docs/jsdom-31-css-values-qualification.md)
+Use the **[jsdom documentation](https://github.com/jsdom/jsdom#readme)** for the API, constructor options and examples. RunDOM aims to match jsdom’s observable behavior. The development build passes the same 680 API tests as jsdom 31.3.0, and 687 with the optional `@napi-rs/canvas` package installed. Web Platform Tests still show compatibility gaps, each recorded in [wpt-known-gaps.json](qualification/wpt-known-gaps.json). [How compatibility is measured](docs/project-guide.md#contracts-and-tests)
 
 ## Measured time and memory
 
