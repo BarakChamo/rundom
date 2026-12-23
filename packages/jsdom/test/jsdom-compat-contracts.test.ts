@@ -706,3 +706,27 @@ describe.each(providers)("$name calculations with viewport units", ({ Constructo
     }
   });
 });
+
+describe.each(providers)("$name declarations that hold a block", ({ Constructor }) => {
+  it.each([
+    ["p { a:{b:c} b{color:red} }", "rgb(255, 0, 0)"],
+    ["p { a : {b:{c:d}} b{color:red} }", "rgb(255, 0, 0)"],
+    ["p { a:{b:c} color:red }", "rgb(255, 0, 0)"],
+    ["p { a:{b:c} @media all { b{color:red} } }", "rgb(255, 0, 0)"],
+    ["@scope (p) { a:{b:c} b{color:red} }", "rgb(255, 0, 0)"],
+    ["p { --a:{b:c} b{color:red} }", "rgb(0, 0, 0)"],
+    ["p { a:{b:c", "rgb(0, 0, 0)"],
+    ["p { color:{ var(--x) } b{color:red} }", "rgb(255, 0, 0)"],
+  ])("should end at the closing brace in %s", (css, color) => {
+    // Given: a style rule whose first declaration has a block for a value.
+    const { window } = new Constructor(`<style>${css}</style><p><b>text</b></p>`);
+    try {
+      // When: the nested element's color is computed.
+      const style = window.getComputedStyle(window.document.querySelector("b")!);
+      // Then: what follows the block applies; only a custom property takes in the text after it.
+      expect(style.color).toBe(color);
+    } finally {
+      window.close();
+    }
+  });
+});
