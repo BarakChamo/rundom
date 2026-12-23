@@ -78,19 +78,39 @@ const mentions = new Map([
 ]);
 const mentionsEverything = /\\|\ball\b/i;
 const inheritedPoints = new Set(["direction", "pointer-events", "visibility"]);
-// Keywords that compute to themselves whatever else the element declares; `display` also needs
-// the blockification check below. Any other winner sends the read to the full cascade.
+// Keywords that compute to themselves whatever else the element declares, before `display` is
+// blockified. Any other winner but a plain length sends the read to the full cascade.
 const literalValues = new Map(
   Object.entries({
+    "animation-name": "none",
     direction: "ltr rtl",
     display:
       "none inline block inline-block flex inline-flex grid inline-grid contents flow-root list-item table",
+    float: "none left right",
     opacity: "0 1",
+    "overflow-x": "visible hidden clip scroll auto",
+    "overflow-y": "visible hidden clip scroll auto",
     "pointer-events": "auto none",
     position: "static relative absolute fixed sticky",
     visibility: "visible hidden collapse",
   }).map(([name, values]) => [name, new Set(values.split(" "))]),
 );
+const lengths = new Set([
+  "height",
+  "margin-bottom",
+  "margin-left",
+  "margin-right",
+  "margin-top",
+  "width",
+]);
+// Few enough digits that serialization cannot round them.
+const plainLength = /^-?(?:0|[1-9][0-9]{0,4})(?:\.[0-9]{0,2}[1-9])?px$/;
+const blockified = new Map([
+  ["inline", "block"],
+  ["inline-block", "block"],
+  ["inline-flex", "flex"],
+  ["inline-grid", "grid"],
+]);
 const inlineWeight = 2 ** 52;
 /** The property needs the full cascade. */
 const declined = Symbol("declined");
@@ -227,7 +247,8 @@ export function createPointReader(input: {
           if (affects(name, entry.name))
             consider(entry, entry.important ? Infinity : -1, specificity, rule);
     if (declines) return declined;
-    return winner === undefined || literalValues.get(name)?.has(winner) ? winner : declined;
+    if (winner === undefined || literalValues.get(name)?.has(winner)) return winner;
+    return lengths.has(name) && plainLength.test(winner) ? winner : declined;
   }
 
   /** `display` is blockified by the root, a flex or grid parent, `position` and `float`. */
@@ -235,16 +256,26 @@ export function createPointReader(input: {
     const value = own(current, element, "display") ?? "inline";
     if (value === declined) return value;
     const parent = element.parentNode;
-    const inline = value.startsWith("inline");
-    if (!inline && value !== "contents") return value;
+    const block = blockified.get(value);
+    if (!block && value !== "contents") return value;
     if (!parent || !tree.isElementNode(parent)) return declined;
-    if (!inline) return value;
+    if (!block) return value;
     const container = own(current, parent, "display");
-    if (container === declined || (container && /flex|grid|contents/.test(container)))
-      return declined;
+    if (container === declined || container === "contents") return declined;
+    if (container && /flex|grid/.test(container)) return block;
     const position = own(current, element, "position");
-    if (position === declined || position === "absolute" || position === "fixed") return declined;
-    return own(current, element, "float") === undefined ? value : declined;
+    if (position === declined) return position;
+    if (position === "absolute" || position === "fixed") return block;
+    const float = own(current, element, "float");
+    if (float === declined) return float;
+    return float === undefined || float === "none" ? value : block;
+  }
+
+  function overflow(current: Plan, element: Raw.Element): Own {
+    const x = own(current, element, "overflow-x") ?? "visible";
+    const y = own(current, element, "overflow-y") ?? "visible";
+    if (x === declined || y === declined) return declined;
+    return x === y ? x : `${x} ${y}`;
   }
 
   return (element, name) => {
@@ -253,7 +284,12 @@ export function createPointReader(input: {
     const sheets = input.sheets();
     if (!sheets) return;
     if (plan?.sheets !== sheets) plan = { sheets, properties: new Map() };
-    let value = name === "display" ? display(plan, element) : own(plan, element, name);
+    let value =
+      name === "display"
+        ? display(plan, element)
+        : name === "overflow"
+          ? overflow(plan, element)
+          : own(plan, element, name);
     if (inheritedPoints.has(name))
       for (let parent = element.parentNode; value === undefined && parent;) {
         if (!tree.isElementNode(parent)) break;

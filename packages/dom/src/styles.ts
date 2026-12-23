@@ -8833,14 +8833,22 @@ export function createStyles(input: {
     return sheets;
   }
 
+  /** Whether shadow styles can reach `node`: it or an ancestor is in a shadow tree, or hosts one. */
+  function crossesShadowTree(node: Raw.Element): boolean {
+    let current: Raw.ParentNode | null = node;
+    for (; current && tree.isElementNode(current); current = current.parentNode)
+      if (input.shadowRoot(current)) return true;
+    return current !== input.document;
+  }
+
   let readPoint: ReturnType<typeof createPointReader> | undefined;
   /** One computed property of `node` when no stylesheet feature needs its whole declaration. */
   function pointValue(node: Raw.Element, name: string): string | undefined {
     if (
       input.isXML ||
       didAdoptStylesheets ||
-      input.hasShadowTrees() ||
       !input.isConnected(node) ||
+      (input.hasShadowTrees() && crossesShadowTree(node)) ||
       input.ownerDocument(node) !== input.document ||
       ((name === "width" || name === "height") && frameSizeInput(node, undefined))
     )
