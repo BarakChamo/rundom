@@ -1,6 +1,7 @@
 // Verifies observable behavior through the built Node compatibility facade.
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
+import { createWindow } from "@run-dom/dom";
 import { JSDOM, VirtualConsole } from "@run-dom/jsdom";
 
 const require = createRequire(import.meta.url);
@@ -3222,7 +3223,7 @@ it("checks the new ancestor display when a blur handler changes focusability", (
 
 it("uses the current viewport accessor when focusing through a media-dependent ancestor", () => {
   // Given: the native viewport matches a rule that hides a focus target's ancestor.
-  const { window } = new JSDOM(
+  const { window } = createWindow(
     "<style>@media (min-width: 800px) { section { display: none } }</style>" +
       "<section><div><button>Next</button></div></section>",
   );

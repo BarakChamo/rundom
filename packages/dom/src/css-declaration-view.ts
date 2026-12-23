@@ -31,6 +31,8 @@ export type DeclarationImplementation = {
   publicNames?: () => readonly (string | undefined)[] | undefined;
   cssText: string;
   readonly parentRule: object | null;
+  /** Its number among the declarations of one Window; see `declarationIdentity` in styles.ts. */
+  _identity?: number;
   getPropertyValue: (property: string) => string;
   getPropertyPriority: (property: string) => string;
   setProperty: (property: string, value: string, priority?: string) => void;

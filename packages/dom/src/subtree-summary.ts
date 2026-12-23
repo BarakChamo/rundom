@@ -9,6 +9,7 @@ export const SubtreeKind = {
   frameOrScript: 4,
   documentNamed: 8,
   details: 16,
+  meta: 32,
 } as const;
 
 const kindsByLocalName: ReadonlyMap<string, number> = new Map([
@@ -23,6 +24,7 @@ const kindsByLocalName: ReadonlyMap<string, number> = new Map([
   ["img", SubtreeKind.documentNamed],
   ["object", SubtreeKind.documentNamed],
   ["details", SubtreeKind.details],
+  ["meta", SubtreeKind.meta],
 ]);
 
 /**
@@ -41,18 +43,18 @@ export function elementKinds(node: Raw.Element): number {
 // subtree; entries may stay stale-true after removal. An entry also names the scanner (one per
 // Window) whose insertion scan last passed the element and its subtree.
 const summaries = new WeakMap<Raw.Node, number>();
-const kindMask = 31;
+const kindMask = 63;
 let scanners = 0;
 
 /**
  * A new scanner identity for one Window's insertion scans.
  *
- * @remarks Identities wrap after 2^25 Windows in one process; a reused identity could skip inline
+ * @remarks Identities wrap after 2^24 Windows in one process; a reused identity could skip inline
  * style capture for a subtree that the earlier holder of that identity scanned last.
  */
 export function createSubtreeScanner(): number {
-  // Entries stay small integers: 2^25 scanners times 32 kind combinations.
-  scanners = (scanners + 1) % 2 ** 25;
+  // Entries stay small integers: 2^24 scanners times 64 kind combinations.
+  scanners = (scanners + 1) % 2 ** 24;
   return scanners;
 }
 
@@ -65,12 +67,12 @@ export function subtreeSummary(node: Raw.Node): number | undefined {
 /** The recorded kinds when scanner passed this subtree last, or undefined when it must rescan. */
 export function scannedSubtreeSummary(node: Raw.Node, scanner: number): number | undefined {
   const entry = summaries.get(node);
-  return entry === undefined || entry >>> 5 !== scanner ? undefined : entry & kindMask;
+  return entry === undefined || entry >>> 6 !== scanner ? undefined : entry & kindMask;
 }
 
 /** Records the kinds of an element whose non-leaf element children already have entries. */
 export function recordSubtreeSummary(node: Raw.Element, kinds: number, scanner: number): void {
-  summaries.set(node, scanner * 32 + kinds);
+  summaries.set(node, scanner * 64 + kinds);
 }
 
 /**

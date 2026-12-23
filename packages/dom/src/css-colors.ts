@@ -1,5 +1,6 @@
 // Owns the headless system palette and adapts theme-dependent colors to the interpolation library.
 import { createRequire } from "node:module";
+import type { ColorScheme } from "./color-scheme.js";
 
 const require = createRequire(import.meta.url);
 type PaletteColor = readonly [light: string, dark: string];
@@ -58,17 +59,15 @@ const aliases = new Map([
 ]);
 
 /** Resolves a system keyword; absence means the token is not a system color. */
-export function systemColor(value: string, scheme: string): string | undefined {
+export function systemColor(value: string, scheme: ColorScheme): string | undefined {
   const keyword = value.toLowerCase();
   const color = palette.get(aliases.get(keyword) ?? keyword);
   if (!color) return undefined;
-  // The headless UA prefers light when both schemes are available.
-  const dark = /\bdark\b/i.test(scheme) && !/\blight\b/i.test(scheme);
-  return color[dark ? 1 : 0];
+  return color[scheme === "dark" ? 1 : 0];
 }
 
 /** Substitutes color identifiers in validated color/paint values, never strings or URL tokens. */
-export function replaceSystemColors(value: string, scheme: string): string {
+export function replaceSystemColors(value: string, scheme: ColorScheme): string {
   const direct = systemColor(value, scheme);
   if (direct) return direct;
   if (!/[\s(\\]/.test(value)) return value;
@@ -94,7 +93,7 @@ const functionalColor =
 export function functionalColorValue(
   value: string,
   currentColor?: string,
-  scheme = "light",
+  scheme: ColorScheme = "light",
 ): string | undefined {
   if (!functionalColor.test(value)) return;
   const {
@@ -125,7 +124,7 @@ export function functionalColorValue(
   } = require("rundom-css-reference/lib/jsdom/living/css/utils/resolve-color.js");
   const resolved = resolveColor(parsed, {
     used: true,
-    colorScheme: () => (scheme.includes("dark") && !scheme.startsWith("light") ? "dark" : "light"),
+    colorScheme: () => scheme,
     get currentColor() {
       return parseGrammar(currentColor, "<color>");
     },

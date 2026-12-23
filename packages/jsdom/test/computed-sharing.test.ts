@@ -1,11 +1,19 @@
 // Pins computed styles of sibling elements, which may share completed cascade frames.
 import { describe, expect, it } from "vitest";
+import { createWindow } from "@run-dom/dom";
 import { JSDOM } from "@run-dom/jsdom";
 
 type Window = JSDOM["window"];
 
-function withWindow(markup: string, run: (window: Window) => void): void {
-  const { window } = new JSDOM(`<!doctype html>${markup}`);
+// jsdom's CSS ignores an assigned viewport size; an engine Window follows it.
+const resizable = (markup: string) => createWindow(markup).window;
+
+function withWindow(
+  markup: string,
+  run: (window: Window) => void,
+  open = (text: string): Window => new JSDOM(text).window,
+): void {
+  const window = open(`<!doctype html>${markup}`);
   try {
     run(window);
   } finally {
@@ -288,17 +296,21 @@ describe("getComputedStyle on siblings after mutations", () => {
     ],
   ])("should follow a %s", (_route, mutate, property, expected) => {
     // Given: two equal rows read once, so the second may share the first row's frame
-    withWindow(markup, (window) => {
-      const rows = [...window.document.querySelectorAll("li")];
-      readAll(window, "li", "color");
-      readAll(window, "li", "padding-top");
-      // When: one cascade input changes
-      mutate(window, rows);
-      // Then: both original rows report their current values
-      expect(rows.map((row) => window.getComputedStyle(row).getPropertyValue(property))).toEqual(
-        expected,
-      );
-    });
+    withWindow(
+      markup,
+      (window) => {
+        const rows = [...window.document.querySelectorAll("li")];
+        readAll(window, "li", "color");
+        readAll(window, "li", "padding-top");
+        // When: one cascade input changes
+        mutate(window, rows);
+        // Then: both original rows report their current values
+        expect(rows.map((row) => window.getComputedStyle(row).getPropertyValue(property))).toEqual(
+          expected,
+        );
+      },
+      resizable,
+    );
   });
 
   it("should follow focus moving between siblings", () => {

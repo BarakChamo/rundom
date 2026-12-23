@@ -1,5 +1,6 @@
 // Guards completed-frame reuse against CSS introduction, live controls, shadow styling and adoption.
 import { describe, it, expect } from "vitest";
+import { createWindow } from "@run-dom/dom";
 import { JSDOM } from "@run-dom/jsdom";
 
 describe("getComputedStyle repeated reads", () => {
@@ -106,7 +107,7 @@ describe("getComputedStyle repeated reads", () => {
   });
   it("rechecks stylesheet list edits, stylesheet text and viewport-dependent declarations", () => {
     // Given: source membership, source text and dimensions are independent dependencies.
-    const { window } = new JSDOM("<style>p{width:10vw;color:red}</style><p>text</p>");
+    const { window } = createWindow("<style>p{width:10vw;color:red}</style><p>text</p>");
     try {
       const node = window.document.querySelector("p"),
         source = window.document.querySelector("style");

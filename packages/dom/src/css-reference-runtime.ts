@@ -100,6 +100,8 @@ const modules: Record<string, () => unknown> = {
     require("rundom-css-reference/lib/jsdom/living/css/values/value.js"),
   "lib/jsdom/living/geometry/parse-transform-list.js": () =>
     require("rundom-css-reference/lib/jsdom/living/geometry/parse-transform-list.js"),
+  "lib/jsdom/living/window/environment.js": () =>
+    require("rundom-css-reference/lib/jsdom/living/window/environment.js"),
 };
 
 module.exports = {

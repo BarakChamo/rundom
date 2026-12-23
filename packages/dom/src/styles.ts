@@ -17,14 +17,12 @@ import {
   serializeShorthand,
   serializeDeclarationBlock,
   type ShorthandSource,
-  defaultMediaQuery,
   computedPositionArea,
   computedPseudoTarget,
   longhandDefinition,
   registeredProperty,
   specifiedDeclaration,
   orderedDeclaration,
-  specifiedMediaQuery,
   type RegisteredProperty,
 } from "./css-reference.js";
 import {
@@ -94,6 +92,8 @@ import { elementLocalName, xmlSpecial } from "./xml.js";
 import { createSlotTable } from "./slot-table.js";
 import { missingAliases } from "./css-aliases.js";
 import { remembered } from "./bounded-cache.js";
+import { chooseColorScheme, type ColorScheme, type ColorSchemeChoice } from "./color-scheme.js";
+import { parseMediaQuery, sameMediaEnvironment, type MediaEnvironment } from "./media-query.js";
 import { iterateAsArray } from "./interface-members.js";
 
 const require = createRequire(import.meta.url);
@@ -352,8 +352,6 @@ type RuleList = Iterable<StyleRule> & {
   item(index: number): StyleRule | null;
 };
 
-type Viewport = { width: number; height: number; resolution: number };
-type MediaPredicate = (viewport: Viewport) => boolean | null;
 type Rule =
   | {
       kind: "style";
@@ -1040,7 +1038,7 @@ function normalizeFontLineHeight(value: string): string {
 // CSSOM orders the interpolation method after the shape or direction.
 function serializeGradientImages(
   value: string,
-  context?: { currentColor: string; colorScheme: string },
+  context?: { currentColor: string; colorScheme: ColorScheme },
 ): string {
   const { resolveGradient, utils }: typeof import("@asamuzakjp/css-color") =
     require("./css-runtime.cjs").cssColor;
@@ -1081,7 +1079,7 @@ function serializeGradientImages(
             /^#|^[+.\-\d]|^(?:rgb|hsl)a?\([^)]*,/i.test(token) ||
             (/^[a-z]+$/i.test(token) &&
               token.toLowerCase() !== "currentcolor" &&
-              !systemColor(token, "normal"))
+              !systemColor(token, "light"))
           );
         });
         if (
@@ -1370,6 +1368,8 @@ function createDeclarationInterface(key: symbol) {
     _ownerNode: object | null;
     _parentRule: object | null;
     _readonly: boolean;
+    /** Set on a computed declaration whose colors use the dark scheme. */
+    _dark?: boolean;
     _updating: boolean;
     _onChange: ((text: string) => void) | undefined;
     _setProperty(property: string, value: string, priority: string): void;
@@ -2582,14 +2582,14 @@ function createDeclarationInterface(key: symbol) {
         return value
           ? resolveColor(value, {
               currentColor,
-              colorScheme: super.getPropertyValue("color-scheme") || "normal",
+              colorScheme: this._dark ? "dark" : "light",
             })
           : currentColor;
       }
       if (value && usedColorProperties.has(property) && /currentcolor/i.test(value))
         return resolveColor(value, {
           currentColor: completedForegrounds.get(this) ?? super.getPropertyValue("color"),
-          colorScheme: super.getPropertyValue("color-scheme") || "normal",
+          colorScheme: this._dark ? "dark" : "light",
         });
       if (value) return value;
       const unset = unsetComputedValue(property);
@@ -4549,329 +4549,10 @@ function parseStyleSheetSyntax(text: string, recent?: Map<string, WeakRef<CssNod
   return { ast, errors, reused: false };
 }
 
-function mediaLength(text: string): number | undefined {
-  const match = /^([+-]?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?)(px|em|rem)?$/.exec(text);
-  if (!match) return;
-  const [, amount, unit] = match;
-  const length = Number(amount);
-  if (!Number.isFinite(length) || (!unit && length !== 0)) return;
-  return length * (unit === "em" || unit === "rem" ? 16 : 1);
-}
-
-function compareMediaLength(left: number, operator: string, right: number): boolean {
-  switch (operator) {
-    case "<":
-      return left < right;
-    case "<=":
-      return left <= right;
-    case ">":
-      return left > right;
-    case ">=":
-      return left >= right;
-    case "=":
-      return left === right;
-    default:
-      return false;
-  }
-}
-
-function mediaRange(text: string): MediaPredicate | undefined {
-  const match =
-    /^\(\s*([^<=>\s]+)\s*(<=|>=|<|>|=)\s*([^<=>\s]+)(?:\s*(<=|>=|<|>)\s*([^<=>\s]+))?\s*\)$/.exec(
-      text,
-    );
-  if (!match) return;
-  const [, left = "", operator = "", middle = "", upperOperator, right] = match;
-  if (left === "width" || left === "height") {
-    const bound = mediaLength(middle);
-    if (bound !== undefined && !upperOperator)
-      return (viewport) => compareMediaLength(viewport[left], operator, bound);
-    return;
-  }
-  if (middle !== "width" && middle !== "height") return;
-  const bound = mediaLength(left);
-  if (bound === undefined) return;
-  if (!upperOperator) return (viewport) => compareMediaLength(bound, operator, viewport[middle]);
-  if (operator[0] !== upperOperator[0]) return;
-  const upper = mediaLength(right ?? "");
-  if (upper === undefined) return;
-  return (viewport) =>
-    compareMediaLength(bound, operator, viewport[middle]) &&
-    compareMediaLength(viewport[middle], upperOperator, upper);
-}
-
-function mediaResolution(text: string): number | undefined {
-  const match = /^([+-]?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?)(dppx|dpi|dpcm|x)$/i.exec(text);
-  if (!match) return;
-  const value = Number(match[1]);
-  if (!Number.isFinite(value)) return;
-  const unit = match[2]?.toLowerCase();
-  if (unit === "dpi") return value / 96;
-  if (unit === "dpcm") return (value * 2.54) / 96;
-  return value;
-}
-
-function mediaFeature(text: string): MediaPredicate {
-  const range = mediaRange(text);
-  if (range) return range;
-  const match = /^\(\s*(?:(min|max)-)?(width|height)\s*(?::\s*([^\s)]+)\s*)?\)$/.exec(text);
-  if (match) {
-    const [, bound, axis, amount] = match;
-    const dimension = axis === "width" ? "width" : "height";
-    if (amount === undefined) return (viewport) => bound === undefined && viewport[dimension] > 0;
-    const pixels = mediaLength(amount);
-    if (pixels === undefined) return () => null;
-    const operator = bound === "min" ? ">=" : bound === "max" ? "<=" : "=";
-    return (viewport) => compareMediaLength(viewport[dimension], operator, pixels);
-  }
-  const resolution =
-    /^\(\s*(?:(min|max)-)?resolution\s*(?::\s*(?:calc\(([^()]+)\)|([^()\s]+))\s*)?\)$/.exec(text);
-  if (resolution) {
-    const [, bound, calculated, dimension] = resolution;
-    const value = calculated ?? dimension;
-    if (value === undefined) return (viewport) => bound === undefined && viewport.resolution > 0;
-    const dppx = mediaResolution(value.trim());
-    if (dppx === undefined) return () => null;
-    const operator = bound === "min" ? ">=" : bound === "max" ? "<=" : "=";
-    return (viewport) => compareMediaLength(viewport.resolution, operator, dppx);
-  }
-  const ratio =
-    /^\(\s*(?:(min|max)-)?aspect-ratio\s*:\s*(\d+(?:\.\d+)?)(?:\s*\/\s*(\d+(?:\.\d+)?))?\s*\)$/.exec(
-      text,
-    );
-  if (ratio) {
-    const [, bound, numerator, denominator = "1"] = ratio;
-    const width = Number(numerator);
-    const height = Number(denominator);
-    if (!height) return () => null;
-    return (viewport) => {
-      const actual = viewport.width * height;
-      const expected = viewport.height * width;
-      if (bound === "min") return actual >= expected;
-      if (bound === "max") return actual <= expected;
-      return actual === expected;
-    };
-  }
-  const orientation = /^\(\s*orientation\s*:\s*(portrait|landscape)\s*\)$/.exec(text)?.[1];
-  if (orientation) return ({ width, height }) => width > height === (orientation === "landscape");
-  if (/^\(\s*orientation\s*\)$/.test(text)) return () => true;
-  if (/^\(\s*aspect-ratio\s*\)$/.test(text)) return ({ width, height }) => width > 0 && height > 0;
-  return () => null;
-}
-
-// css-tree's installed declarations describe its older media query AST.
-type MediaConditionNode = {
-  type: string;
-  name?: string;
-  children?: { toArray(): MediaConditionNode[] };
-};
-type MediaQueryNode = {
-  type: string;
-  mediaType: string | null;
-  modifier: string | null;
-  condition: MediaConditionNode | null;
-};
-
-function compileMediaCondition(
-  node: MediaConditionNode,
-  render: (node: MediaConditionNode) => string,
-  allowOr = true,
-): MediaPredicate | undefined {
-  if (node.type !== "Condition") return mediaFeature(render(node).toLowerCase());
-  const children = node.children?.toArray() ?? [];
-  const [first, second] = children;
-  if (!first) return;
-  if (first.type === "Identifier" && first.name?.toLowerCase() === "not") {
-    if (!second || children.length !== 2 || second.type === "Identifier") return;
-    const match = compileMediaCondition(second, render);
-    return (
-      match &&
-      ((viewport) => {
-        const value = match(viewport);
-        return value === null ? null : !value;
-      })
-    );
-  }
-
-  const operator = second?.name?.toLowerCase();
-  if (children.length > 1 && operator !== "and" && !(allowOr && operator === "or")) return;
-  const predicates: MediaPredicate[] = [];
-  for (const [index, child] of children.entries()) {
-    if (index % 2) {
-      if (child.type !== "Identifier" || child.name?.toLowerCase() !== operator) return;
-    } else {
-      if (child.type === "Identifier") return;
-      const predicate = compileMediaCondition(child, render);
-      if (!predicate) return;
-      predicates.push(predicate);
-    }
-  }
-  if (children.length % 2 === 0) return;
-  const decisive = operator === "or";
-  return (viewport) => {
-    let unknown = false;
-    for (const predicate of predicates) {
-      const value = predicate(viewport);
-      if (value === decisive) return decisive;
-      if (value === null) unknown = true;
-    }
-    return unknown ? null : !decisive;
-  };
-}
-
 type CSSTokenizer = {
   tokenTypes: Record<string, number>;
   tokenize: (text: string, token: (type: number, start: number, end: number) => void) => void;
 };
-
-function mediaQueryMembers(query: string, { tokenize, tokenTypes }: CSSTokenizer): string[] {
-  const members: string[] = [];
-  const closers: { token: number | undefined; text: string }[] = [];
-  let start = 0;
-  let hasContent = false;
-  let unclosedComment = false;
-  tokenize(query, (type, offset, end) => {
-    if (type === tokenTypes.Comment) {
-      unclosedComment = end === query.length && !query.endsWith("*/");
-      return;
-    }
-    if (type === tokenTypes.WhiteSpace) return;
-    if (type === tokenTypes.Comma && closers.length === 0) {
-      members.push(hasContent ? query.slice(start, offset).trim() : "");
-      start = end;
-      hasContent = false;
-      return;
-    }
-    hasContent = true;
-    if (type === tokenTypes.Function || type === tokenTypes.LeftParenthesis) {
-      closers.push({ token: tokenTypes.RightParenthesis, text: ")" });
-    } else if (type === tokenTypes.LeftSquareBracket) {
-      closers.push({ token: tokenTypes.RightSquareBracket, text: "]" });
-    } else if (type === tokenTypes.LeftCurlyBracket) {
-      closers.push({ token: tokenTypes.RightCurlyBracket, text: "}" });
-    } else if (type === closers.at(-1)?.token) {
-      closers.pop();
-    }
-  });
-  if (hasContent) {
-    // CSS component values implicitly close open blocks at the end of the input.
-    const closing = closers
-      .reverse()
-      .map(({ text }) => text)
-      .join("");
-    members.push(query.slice(start).trim() + (unclosedComment ? "*/" : "") + closing);
-  } else if (members.length) members.push("");
-  return members;
-}
-
-function simplifyResolutionCalculations(
-  item: CssNode,
-  css: typeof import("css-tree") & CSSTokenizer,
-): void {
-  css.walk(item, (node) => {
-    const feature = node as unknown as { type: string; name?: string; value?: CssNode };
-    if (
-      feature.type !== "Feature" ||
-      !/^(?:(?:min|max)-)?resolution$/i.test(feature.name ?? "") ||
-      feature.value?.type !== "Function" ||
-      feature.value.name.toLowerCase() !== "calc"
-    )
-      return;
-    const expression = css.generate(feature.value);
-    let normalized = "";
-    let cursor = 0;
-    css.tokenize(expression, (type, start, end) => {
-      if (type !== css.tokenTypes.Dimension) return;
-      const resolution = mediaResolution(expression.slice(start, end));
-      if (resolution === undefined) return;
-      normalized += expression.slice(cursor, start) + `${resolution}dppx`;
-      cursor = end;
-    });
-    normalized += expression.slice(cursor);
-    const { utils }: typeof import("@asamuzakjp/css-color") = require("./css-runtime.cjs").cssColor;
-    const result = utils.cssCalc(normalized);
-    const resolution = mediaResolution(result);
-    if (resolution === undefined) return;
-    const simplified = css.parse(`calc(${resolution}dppx)`, { context: "value" });
-    if (simplified.type === "Value" && simplified.children.first)
-      feature.value = simplified.children.first;
-  });
-}
-
-/** Parses a CSSOM media query and shares its evaluator with stylesheet media rules. */
-type ParsedMediaQuery = {
-  media: string;
-  queries: string[];
-  matches: (viewport: Viewport) => boolean;
-};
-// Parsing depends only on the text, and matches() reads the viewport on every call, so one
-// shared, never-mutated parse serves every MediaList, rule and matchMedia list with that text.
-const parsedMediaQueries = new Map<string, ParsedMediaQuery>();
-export function parseMediaQuery(query: string): ParsedMediaQuery {
-  const known = parsedMediaQueries.get(query);
-  if (known) return known;
-  const parsed = readMediaQuery(query);
-  if (query.length <= 1024) rememberSyntax(parsedMediaQueries, query, parsed, 256);
-  return parsed;
-}
-
-function readMediaQuery(query: string): ParsedMediaQuery {
-  const css: typeof import("css-tree") & CSSTokenizer = require("./css-runtime.cjs").cssTree;
-  const { parse, generate } = css;
-  const render = (node: MediaConditionNode) => generate(node as CssNode);
-  const predicates: MediaPredicate[] = [];
-  const serialized = mediaQueryMembers(query, css).map((member) => {
-    if (!member) return "not all";
-    const reference = member.includes("(") ? defaultMediaQuery(member) : undefined;
-    const fallback = () => {
-      if (reference?.matches !== undefined) predicates.push(() => reference.matches!);
-      return reference?.media ?? specifiedMediaQuery(member);
-    };
-    let item: CssNode;
-    try {
-      item = parse(member, { context: "mediaQuery" });
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      return fallback();
-    }
-    if (/resolution\s*:/i.test(member) && /calc\(/i.test(member))
-      simplifyResolutionCalculations(item, css);
-    const node = item as CssNode & MediaQueryNode;
-    if (node.type !== "MediaQuery") return fallback();
-    const type = node.mediaType?.toLowerCase();
-    const modifier = node.modifier?.toLowerCase();
-    node.mediaType = type ?? null;
-    node.modifier = modifier ?? null;
-    const match = node.condition && compileMediaCondition(node.condition, render, !type);
-    if ((node.condition && !match) || type === "and" || type === "or" || type === "layer")
-      return fallback();
-    const screen = !type || type === "all" || type === "screen";
-    predicates.push((viewport) => {
-      if (
-        reference?.matches !== undefined &&
-        viewport.width === 1024 &&
-        viewport.height === 768 &&
-        viewport.resolution === 1
-      )
-        return reference.matches;
-      const value = screen ? (match ? match(viewport) : true) : false;
-      return value === null ? null : value !== (modifier === "not");
-    });
-    return (
-      reference?.media ??
-      generate(item)
-        .replace(/^all and /i, "")
-        .replace(/:(?=\S)/g, ": ")
-        .replace(/\s*(<=|>=|<|>|=)\s*/g, " $1 ")
-    );
-  });
-  return {
-    media: serialized.join(", "),
-    queries: serialized,
-    matches: (viewport) =>
-      !serialized.length || predicates.some((match) => match(viewport) === true),
-  };
-}
 
 const legacyPseudoElements = new Set(["after", "before", "first-letter", "first-line"]);
 const simplePseudoElements = new Set([
@@ -6287,7 +5968,7 @@ function parseSheet(
             condition.layerName = layer.name;
           } else {
             const tail = item.loc ? source.slice(item.loc.start.offset) : generate(item);
-            condition.media = specifiedMediaQuery(tail);
+            condition.media = parseMediaQuery(tail).media;
             break;
           }
         }
@@ -6481,7 +6162,7 @@ function usesTypedValueGrammar(name: string, text: string): boolean {
 const elementDimension =
   /^[+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?(?:r?(?:ex|cap|ch|ic|lh)|[sld]?v[ib]|cq(?:w|h|i|b|min|max)|grad|rad|turn|dpi|dpcm|dppx)$/i;
 
-function computeNumericValue(value: string, readViewport: () => Viewport): string {
+function computeNumericValue(value: string, readViewport: () => MediaEnvironment): string {
   if (value.endsWith("ms") && /^[+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?ms$/i.test(value))
     return `${Number((Number.parseFloat(value) / 1000).toPrecision(12))}s`;
   const math = /^(?:calc|min|max|clamp)\(/i.test(value);
@@ -6521,7 +6202,7 @@ function computeFontSize(
   value: string | undefined,
   parentSize: number,
   rootSize: number,
-  readViewport: () => Viewport,
+  readViewport: () => MediaEnvironment,
 ) {
   if (!value || /^(?:inherit|unset|revert(?:-layer)?)$/i.test(value)) return parentSize;
   if (/^initial$/i.test(value)) return initialFontSize;
@@ -6711,7 +6392,7 @@ function serializeHexColor(value: string): string | undefined {
 const resolvedColors = new Map<string, string>();
 function resolveColor(
   value: string,
-  options: { currentColor: string; colorScheme: string; fallback?: string | undefined },
+  options: { currentColor: string; colorScheme: ColorScheme; fallback?: string | undefined },
 ): string {
   const { currentColor, colorScheme, fallback } = options;
   if (value.length > 256 || /random/i.test(value))
@@ -6728,7 +6409,7 @@ function resolveColor(
 function resolveColorValue(
   value: string,
   currentColor: string,
-  colorScheme: string,
+  colorScheme: ColorScheme,
   fallback: string | undefined,
 ): string {
   const system = systemColor(value, colorScheme);
@@ -6752,8 +6433,8 @@ function resolveColorValue(
 function computedBoxShadow(
   value: string,
   currentColor: string,
-  colorScheme: string,
-  viewport: () => Viewport,
+  colorScheme: ColorScheme,
+  viewport: () => MediaEnvironment,
 ): string | undefined {
   if (value.toLowerCase() === "none") return "none";
   const { parse, generate, lexer }: typeof import("css-tree") =
@@ -6810,7 +6491,7 @@ function computedBoxShadow(
 function computedTextColor(
   value: string | undefined,
   inheritedColor: string,
-  colorScheme: string,
+  colorScheme: ColorScheme,
   substituted: boolean,
 ): string {
   switch (value?.toLowerCase()) {
@@ -6954,7 +6635,11 @@ export function createStyles(input: {
   shadowHost: (root: Raw.ParentNode) => Raw.Element | undefined;
   isConnected: (node: Raw.Element) => boolean;
   styleScope: (node: Raw.Element) => Raw.ParentNode | undefined;
-  viewport: () => Viewport;
+  viewport: () => MediaEnvironment;
+  /** The page's color scheme, and the preference that elements naming their own schemes choose by. */
+  colorSchemes: () => { page: ColorSchemeChoice; preference: ColorScheme };
+  /** Runs after every stylesheet or rule change, which can resize frames and change media queries. */
+  styleEdited: () => void;
   /** Tree-order descendants of root (the document by default), including every style and link element. */
   sheetOwnerCandidates: (root?: Raw.ParentNode) => Iterable<Raw.ChildNode>;
   treeRevision: (root: Raw.ParentNode) => number | undefined;
@@ -7782,6 +7467,26 @@ export function createStyles(input: {
   function linkedSheetChanged(): void {
     linkedSheetRevision++;
     invalidateSheetMembership();
+    input.styleEdited();
+  }
+
+  // Metadata and the embedding frame choose these without touching a sheet, so each read compares them.
+  let colorSchemes: ReturnType<typeof input.colorSchemes> | undefined;
+  function pollColorSchemes(): void {
+    const current = input.colorSchemes();
+    if (
+      current.page.used === (colorSchemes?.page.used ?? "light") &&
+      current.page.preferred === (colorSchemes?.page.preferred ?? "light") &&
+      current.preference === (colorSchemes?.preference ?? "light")
+    )
+      return;
+    colorSchemes = current;
+    userAgentSnapshots = undefined;
+    linkedSheetRevision++;
+  }
+  function usedColorScheme(specified: string): ColorScheme {
+    if (specified === "normal" || !specified) return colorSchemes?.page.used ?? "light";
+    return chooseColorScheme(specified, colorSchemes?.preference ?? "light").used;
   }
 
   let exposedStylesheets: WeakSet<Sheet> | undefined;
@@ -7789,10 +7494,17 @@ export function createStyles(input: {
   // Advanced by every CSSOM edit. Revisions after `declarationEdits.base` were each an edit of one
   // of its style rule declarations, which changes only the elements whose frames take it.
   let cssomRevision = 0;
-  let declarationEdits: { base: number; edited: Set<DeclarationImplementation> } | undefined;
+  let declarationEdits: { base: number; edited: Set<number> } | undefined;
   const ruleDeclarations = new WeakSet<DeclarationImplementation>();
   // `disabled` is a plain field, so exposed sheets' flags are compared on each read instead.
   const seenDisabled = new WeakMap<Sheet, boolean>();
+
+  let declarationCount = 0;
+  function declarationIdentity(style: DeclarationImplementation): number {
+    return (style._identity ??= ruleDeclarations.has(style)
+      ? ++declarationCount
+      : -++declarationCount);
+  }
 
   function cssomEdited(declaration?: DeclarationImplementation): void {
     if (declaration && !ruleDeclarations.has(declaration)) {
@@ -7801,10 +7513,15 @@ export function createStyles(input: {
       declaration = undefined;
     }
     cssomRevision++;
+    input.styleEdited();
     if (!declaration) declarationEdits = undefined;
     else if (declarationEdits && declarationEdits.edited.size < 16)
-      declarationEdits.edited.add(declaration);
-    else declarationEdits = { base: cssomRevision - 1, edited: new Set([declaration]) };
+      declarationEdits.edited.add(declarationIdentity(declaration));
+    else
+      declarationEdits = {
+        base: cssomRevision - 1,
+        edited: new Set([declarationIdentity(declaration)]),
+      };
   }
 
   function pollDisabledSheets(): void {
@@ -8187,8 +7904,11 @@ export function createStyles(input: {
     layerIndex: number | undefined;
     entries: readonly CascadeEntry[];
     userAgent?: true;
-    // The script-reachable declaration the entries were read from.
-    declaration?: DeclarationImplementation;
+    /** Mapped from content attributes: below every author declaration, and removed by `revert`. */
+    presentational?: true;
+    // Identifies the script-reachable declaration the entries were read from. Frames outlive rules,
+    // so they hold its number: positive for a style rule's declaration, negative for an inline one.
+    declaration?: number;
   };
   // One shared input per user-agent rule and specificity, so frame reuse compares identities.
   const userAgentInputs = new Map<number, CascadeInput>();
@@ -8210,6 +7930,48 @@ export function createStyles(input: {
     }
     return known;
   }
+  const dimensionAttributes = ["width", "height"] as const;
+  const attributeDimension = /^[\t\n\f\r ]*(\d+(?:\.\d*)?)(%?)/;
+
+  /** The iframe size its attributes map to, the one presentational hint jsdom implements. */
+  function frameSizeInput(
+    element: Raw.Element,
+    previous: CascadeInput | undefined,
+  ): CascadeInput | undefined {
+    if (element.tagName !== "iframe" || element.namespaceURI !== html.NS.HTML) return;
+    const entries: CascadeEntry[] = [];
+    for (const name of dimensionAttributes) {
+      const text = element.attrs.find((attr) => !attr.namespace && attr.name === name)?.value;
+      const [match, amount, percent] = (text && attributeDimension.exec(text)) || [];
+      if (match !== undefined)
+        entries.push({
+          name,
+          value: `${Number(amount)}${percent || "px"}`,
+          important: false,
+          order: undefined,
+        });
+    }
+    if (!entries.length) return;
+    // Frame reuse compares inputs by identity.
+    if (
+      previous?.presentational &&
+      previous.entries.length === entries.length &&
+      entries.every(({ name, value }, index) => {
+        const old = previous.entries[index];
+        return old?.name === name && old.value === value;
+      })
+    )
+      return previous;
+    return {
+      weight: 0,
+      hostContext: false,
+      base: undefined,
+      proximity: Infinity,
+      layerIndex: undefined,
+      entries,
+      presentational: true,
+    };
+  }
   type FrameRevision = {
     tree: number;
     linked: number;
@@ -8226,6 +7988,8 @@ export function createStyles(input: {
   // Every field is always present, so all frames share one hidden class; optional or spread-in
   // fields left frames in dictionary mode, which made the literal a third of a restyle.
   type ComputedFrame = {
+    // The color schemes the frame's colors were resolved with.
+    schemes: typeof colorSchemes;
     reuse: FrameRevision | undefined;
     winners: ReadonlyMap<string, ComputedWinner>;
     inputs: readonly CascadeInput[] | undefined;
@@ -8239,7 +8003,7 @@ export function createStyles(input: {
     fontSize: number;
     rootFontSize: number;
     color: string;
-    viewport: Viewport | undefined;
+    viewport: MediaEnvironment | undefined;
     baseURL: string | undefined;
     focusRevision: number | undefined;
     substitution: SubstitutionFrame | undefined;
@@ -8358,11 +8122,12 @@ export function createStyles(input: {
         x.proximity !== y.proximity ||
         x.layerIndex !== y.layerIndex ||
         x.outerDepth !== y.outerDepth ||
+        x.presentational !== y.presentational ||
         x.entries.length !== y.entries.length ||
         // A frame names the rule declarations it takes, so CSSOM edits find it.
         (x.declaration !== y.declaration &&
-          ((!!x.declaration && ruleDeclarations.has(x.declaration)) ||
-            (!!y.declaration && ruleDeclarations.has(y.declaration)) ||
+          ((x.declaration ?? 0) > 0 ||
+            (y.declaration ?? 0) > 0 ||
             !x.declaration !== !y.declaration))
       )
         return false;
@@ -8828,7 +8593,8 @@ export function createStyles(input: {
         state === null ||
         input.shadowRoot(element) ||
         (inlineStyles?.get(element)?.style._length ?? 0) !== 0 ||
-        element.attrs.some((attr) => !attr.namespace && attr.name === "style" && attr.value)
+        element.attrs.some((attr) => !attr.namespace && attr.name === "style" && attr.value) ||
+        frameSizeInput(element, undefined)
           ? null
           : (userAgentSnapshot(element, input, state, siblingSnapshots(element)) ?? null);
       states.set(element, state);
@@ -8840,6 +8606,8 @@ export function createStyles(input: {
     node: Raw.Element,
     revision: number | undefined,
   ): PublicDeclaration | undefined {
+    // Snapshots hold light colors.
+    if (colorSchemes?.page.used === "dark") return;
     // Focus changes advance no revision; the focus ring is read on every call.
     if (adopted.get(input.document)?.values.length || input.statePseudos["focus-visible"]?.(node))
       return;
@@ -9193,6 +8961,7 @@ export function createStyles(input: {
     const revision = input.styleRevision(root);
     const linked = linkedSheetRevision;
     pollDisabledSheets();
+    pollColorSchemes();
     const frames = computedFrames.get(node);
     if (completedFrame(frames?.target, node, revision)) return computedFrameView(frames.target);
     if (completedFrame(frames?.ancestor, node, revision)) {
@@ -9227,12 +8996,7 @@ export function createStyles(input: {
   function sameCompletedEnvironment(frame: ComputedFrame, node: Raw.Element): boolean {
     if (frame.viewport) {
       const current = input.viewport();
-      if (
-        current.width !== frame.viewport.width ||
-        current.height !== frame.viewport.height ||
-        current.resolution !== frame.viewport.resolution
-      )
-        return false;
+      if (!sameMediaEnvironment(current, frame.viewport)) return false;
     }
     return (
       frame.baseURL === undefined || frame.baseURL === input.baseURL(input.ownerDocument(node))
@@ -9396,7 +9160,7 @@ export function createStyles(input: {
     specifiedFontSize: string | undefined;
     computedFontSize: number | undefined;
     color: string;
-    colorScheme: string;
+    colorScheme: ColorScheme;
     target: boolean;
   };
 
@@ -9415,7 +9179,7 @@ export function createStyles(input: {
     winners: ReadonlyMap<string, ComputedWinner>,
     values: ResolutionValues,
     resolver: ReturnType<typeof winningValueResolver>,
-    readViewport: () => Viewport,
+    readViewport: () => MediaEnvironment,
     readBaseURL: () => string,
     property?: string,
     inheritanceOnly: boolean | "independent" = false,
@@ -9435,6 +9199,7 @@ export function createStyles(input: {
     const placements = property === undefined ? custom?.placements : undefined;
     let placementIndex = 0;
     const result = declaration();
+    if (colorScheme === "dark") result._dark = true;
     const requested = property === undefined ? undefined : winners.get(property);
     const entries =
       property === undefined
@@ -9788,7 +9553,7 @@ export function createStyles(input: {
   function canDeferValues(
     winners: ReadonlyMap<string, ComputedWinner>,
     values: ResolutionValues,
-    viewport: Viewport | undefined,
+    viewport: MediaEnvironment | undefined,
     baseURL: string | undefined,
   ): boolean {
     if (
@@ -9823,7 +9588,10 @@ export function createStyles(input: {
     return true;
   }
 
-  function capturedEnvironment(viewport: Viewport | undefined, baseURL: string | undefined) {
+  function capturedEnvironment(
+    viewport: MediaEnvironment | undefined,
+    baseURL: string | undefined,
+  ) {
     return {
       readViewport() {
         if (!viewport) throw new Error("Expected a captured viewport");
@@ -9841,7 +9609,7 @@ export function createStyles(input: {
     winners: ReadonlyMap<string, ComputedWinner>,
     values: ResolutionValues,
     resolver: ReturnType<typeof winningValueResolver>,
-    viewport: Viewport | undefined,
+    viewport: MediaEnvironment | undefined,
     baseURL: string | undefined,
     units: number,
     characters: number,
@@ -9891,7 +9659,7 @@ export function createStyles(input: {
     winners: ReadonlyMap<string, ComputedWinner>,
     values: ResolutionValues,
     resolver: ReturnType<typeof winningValueResolver>,
-    viewport: Viewport | undefined,
+    viewport: MediaEnvironment | undefined,
     baseURL: string | undefined,
   ): DeferredComputed {
     // No DOM reads can occur after publication. Cascade inputs and the prior
@@ -10017,7 +9785,7 @@ export function createStyles(input: {
       return found;
     }
 
-    let viewport: Viewport | undefined;
+    let viewport: MediaEnvironment | undefined;
     let documentBase: string | undefined;
     // Only layered styles pay for a global ordering pass. The table lives for this
     // computation, so CSSOM edits, media changes and adoption need no invalidation cache.
@@ -10243,6 +10011,10 @@ export function createStyles(input: {
         : !activePseudo && !!userAgent?.focus;
       for (const { rule, specificity } of userAgent?.rules ?? [])
         inputs.push(userAgentInput(rule, specificity));
+      if (!matched && !activePseudo) {
+        const frameSize = frameSizeInput(element, previous?.inputs?.[inputs.length]);
+        if (frameSize) inputs.push(frameSize);
+      }
       if (matched) {
         // What matching would have recorded besides the inputs; its proof rules out the rest.
         for (const source of inputs)
@@ -10253,6 +10025,7 @@ export function createStyles(input: {
       }
       function sameEnvironment(cached: ComputedFrame): boolean {
         if (
+          cached.schemes !== colorSchemes ||
           (cached.substitution && !cached.staticSubstitution) ||
           cached.siblingColor ||
           cached.registered ||
@@ -10262,10 +10035,7 @@ export function createStyles(input: {
         const currentViewport = cached.viewport && (viewport ??= input.viewport());
         const sameViewport =
           !cached.viewport ||
-          (currentViewport &&
-            cached.viewport.width === currentViewport.width &&
-            cached.viewport.height === currentViewport.height &&
-            cached.viewport.resolution === currentViewport.resolution);
+          (currentViewport && sameMediaEnvironment(cached.viewport, currentViewport));
         const currentBase =
           cached.baseURL === undefined
             ? undefined
@@ -10337,6 +10107,7 @@ export function createStyles(input: {
             });
           return;
         }
+        const identity = declarationIdentity(style);
         let entries: CascadeEntry[] | undefined;
         const declarationOrder = borderColorSourceOrder.get(style);
         let index = 0;
@@ -10378,7 +10149,7 @@ export function createStyles(input: {
         if (
           !entries &&
           old &&
-          old.declaration === style &&
+          old.declaration === identity &&
           old.weight === weight &&
           old.outerDepth === depth &&
           old.hostContext === hostContext &&
@@ -10395,7 +10166,7 @@ export function createStyles(input: {
             proximity,
             layerIndex,
             entries: entries ?? old?.entries ?? [],
-            declaration: style,
+            declaration: identity,
             ...(depth !== undefined && { outerDepth: depth }),
           });
         }
@@ -10849,21 +10620,24 @@ export function createStyles(input: {
                 ? source.outerDepth / (2 * (source.outerDepth + 1))
                 : 0;
             // User-agent declarations: normal below every author origin, important above.
+            // Presentational hints sit between the two.
             const context = source.userAgent
               ? important
                 ? Infinity
                 : -1
-              : important
-                ? hostContext
-                  ? source.outerDepth === -1
-                    ? 2.75
-                    : 3
-                  : 2 - offset
-                : hostContext
-                  ? source.outerDepth === -1
-                    ? 0.25
-                    : 0
-                  : 1 + offset;
+              : source.presentational
+                ? -0.5
+                : important
+                  ? hostContext
+                    ? source.outerDepth === -1
+                      ? 2.75
+                      : 3
+                    : 2 - offset
+                  : hostContext
+                    ? source.outerDepth === -1
+                      ? 0.25
+                      : 0
+                    : 1 + offset;
             if (value.length === 11 && value.toLowerCase() === "revert-rule") continue;
             if (
               (value.length === 6 || value.length === 12) &&
@@ -11011,7 +10785,7 @@ export function createStyles(input: {
                 candidate = candidate.previous
               ) {
                 const blocked = excluded.some((rollback) => {
-                  if (rollback.value.toLowerCase() === "revert") return candidate.context >= 0;
+                  if (rollback.value.toLowerCase() === "revert") return candidate.context > -1;
                   if (candidate.context < 0) return false;
                   const sameContext =
                     (candidate.context === 0 || candidate.context === 3) ===
@@ -11290,16 +11064,17 @@ export function createStyles(input: {
         const specifiedScheme = winners.get("color-scheme")?.value;
         const scheme =
           specifiedScheme === undefined ? undefined : resolveValue("color-scheme", specifiedScheme);
-        const colorScheme =
+        const colorScheme = usedColorScheme(
           scheme === undefined ||
-          scheme === "unset" ||
-          scheme === "inherit" ||
-          scheme === "revert" ||
-          scheme === "revert-layer"
+            scheme === "unset" ||
+            scheme === "inherit" ||
+            scheme === "revert" ||
+            scheme === "revert-layer"
             ? prior?.getPropertyValue("color-scheme") || "normal"
             : scheme === "initial"
               ? "normal"
-              : scheme;
+              : scheme,
+        );
         if (!prior) color = systemColor("canvastext", colorScheme) ?? initialColor;
         const specifiedColor = winners.get("color")?.value;
         let resolvedColor =
@@ -11522,6 +11297,7 @@ export function createStyles(input: {
           rootFontSize,
           color,
           viewport: viewport && { ...viewport },
+          schemes: colorSchemes,
           baseURL: documentBase,
           focusRevision: undefined,
           custom: custom || undefined,
@@ -11682,6 +11458,7 @@ export function createStyles(input: {
     computedStyle,
     computedPseudoTarget,
     pseudoStyle(node: Raw.Element, root: Raw.ParentNode, pseudo: string) {
+      pollColorSchemes();
       return computeStyle(node, root, collect(root), undefined, undefined, pseudo);
     },
     liveView(
@@ -11702,6 +11479,7 @@ export function createStyles(input: {
           if (!eligible()) return;
           const revision = input.styleRevision(input.document);
           pollDisabledSheets();
+          pollColorSchemes();
           if (snapshot && completedFrame(frame, node, revision)) return snapshot;
           // A completed document frame proves the element is still where read() found it: moving
           // it, or installing a shadow root above it, advances the revision. So a fresh view of an

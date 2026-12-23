@@ -1,5 +1,6 @@
 // Pins live cascade inputs and inherited directionality during repeated computed-style reads.
 import { expect, it } from "vitest";
+import { createWindow } from "@run-dom/dom";
 import { JSDOM } from "@run-dom/jsdom";
 
 it("recomputes specificity when the same declarations match with different selector branches", () => {
@@ -72,7 +73,7 @@ it("tracks automatic control direction after value changes without attribute cha
 
 it("keeps layer and media inputs current after declaration and viewport changes", () => {
   // Given: rule identity does not encode its current layer rank or media match.
-  const { window: w } = new JSDOM(
+  const { window: w } = createWindow(
     "<style>@layer first,second;@layer first{p{color:red}}@layer second{p{color:blue}}@media(min-width:1200px){p{font-size:30px}}</style><p>text</p>",
   );
   try {

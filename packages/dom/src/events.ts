@@ -21,7 +21,12 @@ type Entry = {
   removed: boolean;
   abortCleanup?: Disposable;
   reportError: ((cause: unknown) => void) | undefined;
+  /** Where this registration keeps its target alive; see `retainWhileListening`. */
+  retainedBy?: Map<object, object>;
 };
+
+// Targets that their `change` registrations keep alive, with the map that holds them.
+const retainedTargets = new WeakMap<object, Map<object, object>>();
 
 /**
  * While `holds` is above zero, removal only marks entries and counts them in `removed`;
@@ -55,6 +60,7 @@ function removeEntry(list: ListenerList, entry: Entry): void {
     const index = list.entries.indexOf(entry);
     if (index !== -1) writableEntries(list).splice(index, 1);
   }
+  entry.retainedBy?.delete(entry);
   if (entry.abortCleanup) {
     entry.abortCleanup[Symbol.dispose]();
     delete entry.abortCleanup;
@@ -1669,6 +1675,11 @@ export function createEvents(
         removed: false,
         reportError,
       };
+      const retained = type === "change" ? retainedTargets.get(this) : undefined;
+      if (retained) {
+        retained.set(entry, this);
+        entry.retainedBy = retained;
+      }
       if (signal) watchAbort(signal, list, entry);
       writableEntries(list).push(entry);
       typeListenerCounts.set(type, (typeListenerCounts.get(type) ?? 0) + 1);
@@ -2049,6 +2060,10 @@ export function createEvents(
         if (hasEntries(capture) || hasEntries(bubble)) return true;
       }
       return false;
+    },
+    /** Keeps `target` in `active` while it has `change` listeners; the caller owns the map. */
+    retainWhileListening(target: EventTarget, active: Map<object, object>): void {
+      retainedTargets.set(target, active);
     },
     clear(target: EventTarget): void {
       const byType = listeners.get(target);

@@ -52,6 +52,18 @@ import {
   withRawTreeAdapter,
 } from "./raw-nodes.js";
 import { createSlotTable } from "./slot-table.js";
+import {
+  chooseColorScheme,
+  parsePageColorSchemes,
+  type ColorScheme,
+  type ColorSchemeChoice,
+} from "./color-scheme.js";
+import { parseMediaQuery, type MediaEnvironment } from "./media-query.js";
+import {
+  createRenderingScheduler,
+  type RenderingParticipant,
+  type RenderingScheduler,
+} from "./rendering-scheduler.js";
 import { randomFillSync, randomUUID } from "node:crypto";
 import {
   atob as decodeBase64,
@@ -112,7 +124,6 @@ import {
   createStyles,
   invalidateStyleSource,
   hasAdoptedStylesheets,
-  parseMediaQuery,
   syncInlineStyle,
 } from "./styles.js";
 import { hostGlobal } from "./host-globals.js";
@@ -510,6 +521,7 @@ type WindowSettings = {
   hasMarkupDetails?: boolean;
   frameParent?: object;
   frameElement?: object;
+  embedding?: FrameEmbedding;
   frameTop?: unknown;
   inheritedOrigin?: string;
   inheritedBase?: string;
@@ -2101,7 +2113,16 @@ function performanceStart(receiver: object): number {
   return start;
 }
 
-const notifyFrameMedia = new WeakMap<object, () => void>();
+/** What a frame's Window reads from the Window that contains it. */
+type FrameEmbedding = {
+  viewport: () => { width: number; height: number };
+  preferredColorScheme: () => ColorScheme;
+  /** The frame's position among all frames of the page, from the top-level Window down. */
+  path: () => number[];
+  scheduler: () => RenderingScheduler;
+  /** The viewport when the frame started, which the first resize event compares against. */
+  initialViewport: { readonly width: number; readonly height: number };
+};
 
 const browserBarNames = [
   "locationbar",
@@ -2148,6 +2169,10 @@ const viewportDefaults = {
   screenLeft: 0,
   screenTop: 0,
 };
+
+const defaultViewport = { width: 1024, height: 768 } as const;
+const emptyViewport = { width: 0, height: 0 } as const;
+const maximumFrameSize = 2 ** 31 - 1;
 
 const controlValues = new WeakMap<Raw.Element, string>();
 type InputFileList = InstanceType<ReturnType<typeof createFileLists>["FileList"]>;
@@ -3027,7 +3052,10 @@ function buildWindow(
       }
     }
     const frame = focusFrameOwners.get(owner);
-    if (!frame) return true;
+    return !frame || isFrameRendered(frame);
+  }
+
+  function isFrameRendered(frame: Raw.Element): boolean {
     if (!eligibleComputedStyle(frame)) return false;
     const parentRealm = documentRealms.get(actualOwnerRecord(frame));
     const resolve = parentRealm && realmTreeOperations.get(parentRealm)?.computedStyle;
@@ -3066,7 +3094,9 @@ function buildWindow(
       shadowHost: (root) => shadowHosts.get(root),
       isConnected: (node) => isDocumentRecord(treeRoot(node, true)),
       styleScope,
-      viewport: mediaViewport,
+      viewport: mediaEnvironment,
+      colorSchemes,
+      styleEdited,
       sheetOwnerCandidates: (root = source) => sheetOwnerCandidates(root),
       treeRevision: (root) =>
         root === source || owningRealm(root) === token ? stylesheetDiscoveryRevision : undefined,
@@ -3559,6 +3589,13 @@ function buildWindow(
   // proves the key absent; keys awaiting repair never have an index entry.
   let sharedDocumentIds: Set<string> | undefined;
   let computedStyleRevision = 0;
+  // True while a style change can resize a frame or change a color scheme that script observes.
+  let observesRendering = false;
+  let observesColorScheme = false;
+  // Parsing, inserting or rewriting a meta element marks the supported schemes stale. Once an element
+  // supplied them, every document change does, since that element may move or leave.
+  let pageSchemesStale = true;
+  let pageSchemes: { supported: string; changes: number } | undefined;
   let stylesheetDiscoveryRevision = 0;
   let namedRevision = 0;
   // Restores the get trap of documents whose named-property index was found empty.
@@ -3822,6 +3859,7 @@ function buildWindow(
   function noteChange(kind: ChangeKind | "everything", queryIndicesKept = false): void {
     changes++;
     if (kind === "everything") {
+      pageSchemesStale = true;
       for (const each of ["id", "class", "attributePresence", "anyAttributeValue", "text"] as const)
         changeEpochs.bump(each);
     } else if (kind !== "structure") {
@@ -3902,6 +3940,13 @@ function buildWindow(
   };
   // Rows and cells per table part, for `tablePosition`; dropped with the member lists so removed rows are not kept.
   let tablePositions: WeakMap<Raw.Element, TablePositions> | undefined;
+  function advanceStyleRevision(): void {
+    computedStyleRevision++;
+    styleEdited();
+  }
+  function styleEdited(): void {
+    if (observesRendering && !closed) renderingScheduler().requestStyleUpdate();
+  }
   function advanceRevision({
     namesChanged = true,
     idsChanged = true,
@@ -3913,7 +3958,7 @@ function buildWindow(
     queryIndicesKept = false,
   } = {}): void {
     if (changed !== "recorded") noteChange(changed, queryIndicesKept);
-    if (styleChanged) computedStyleRevision++;
+    if (styleChanged) advanceStyleRevision();
     revision++;
     if (stylesheetMembershipChanged) {
       stylesheetDiscoveryRevision++;
@@ -6434,7 +6479,7 @@ function buildWindow(
     }
     const oldValue = dataOf(node);
     // Only text-reading selectors see other text; `style` sheet text advances the revision below.
-    if (styleObserves?.() !== false) computedStyleRevision++;
+    if (styleObserves?.() !== false) advanceStyleRevision();
     const removed = Math.min(count, oldValue.length - offset);
     const next = oldValue.slice(0, offset) + value + oldValue.slice(offset + removed);
     if (tree.isTextNode(node)) node.value = next;
@@ -6712,7 +6757,7 @@ function buildWindow(
       (record.parentNode !== null &&
         (oldValue === null || (record.attrs.includes(attr) ? attr.value : null) !== oldValue) &&
         (name === "class" || styleObserves?.(name) !== false));
-    if (styleChanged) computedStyleRevision++;
+    if (styleChanged) advanceStyleRevision();
     noteAttributeChange(record, attr, oldValue);
     // A detached element cannot displace a document match. Insertion invalidates its key.
     if (!namespace && name === "id" && record.parentNode) {
@@ -6774,11 +6819,7 @@ function buildWindow(
     const record = element(owner);
     forgetSelectorSignature(record);
     const { name, namespace } = attr;
-    if (!namespace && (name === "width" || name === "height")) {
-      const realm = frameStates.get(record)?.realm;
-      const child = realm instanceof InitialFrameRealm ? realm.existingWindow : realm?.window;
-      if (child) notifyFrameMedia.get(child)?.();
-    }
+    if (record.tagName === "meta") pageSchemesStale = true;
     if (!namespace && name === "style") {
       if (attr.value !== oldValue && /(?:url|image-set|var)\(/i.test(attr.value))
         styles().captureInlineBase(record);
@@ -16014,7 +16055,7 @@ function buildWindow(
     const shadow = new ShadowRoot(token, fragment, handle, mode, delegatesFocus);
     shadowHosts.set(fragment, host);
     shadowRoots.set(host, fragment);
-    computedStyleRevision++;
+    advanceStyleRevision();
     if (customStates.get(host) || constructingCustomElements.has(host))
       internalsVisibleShadows.add(fragment);
     hasShadowRoots = true;
@@ -19649,7 +19690,8 @@ function buildWindow(
     storageBinding?.close();
     options.frameClosed?.();
     mediaQueries?.clear();
-    notifyFrameMedia.delete(window);
+    activeMediaQueries.clear();
+    if (renderingParticipant) renderingScheduler().leave(renderingParticipant);
     events.clear(window);
     events.clear(document);
   }
@@ -19733,32 +19775,63 @@ function buildWindow(
     colno?: number,
     error?: unknown,
   ) => unknown;
+  let scheduler: RenderingScheduler | undefined;
+  function renderingScheduler(): RenderingScheduler {
+    return (scheduler ??=
+      options.embedding?.scheduler() ??
+      createRenderingScheduler((run, delayMs) => timers.setTimeout(run, delayMs)));
+  }
+
+  let renderingParticipant: RenderingParticipant | undefined;
+  function joinRendering(): RenderingParticipant {
+    if (renderingParticipant) return renderingParticipant;
+    renderingParticipant = {
+      path: renderingPath,
+      reportResize,
+      reportMediaChanges: notifyMediaQueries,
+      runFrame,
+    };
+    renderingScheduler().join(renderingParticipant);
+    return renderingParticipant;
+  }
+
+  function renderingPath(): number[] {
+    return options.embedding?.path() ?? [];
+  }
+
+  let reportedViewport = options.embedding?.initialViewport;
+  function reportResize(): void {
+    if (!reportedViewport) return;
+    const previous = reportedViewport;
+    const { width, height } = (reportedViewport = nativeViewport());
+    if (previous.width !== width || previous.height !== height)
+      EventTarget.prototype.dispatchEvent.call(window, events.trusted(new Event("resize")));
+  }
+
   let frameId = 0;
-  let frameTimer = 0;
   let frameCallbacks: Map<number, (time: number) => void> | undefined;
   function requestAnimationFrame(callback: (time: number) => void): number {
     if (typeof callback !== "function") throw new TypeError("Expected an animation frame callback");
     if (closed) return 0;
     const id = ++frameId;
     (frameCallbacks ??= new Map()).set(id, callback);
-    if (!frameTimer)
-      frameTimer = timers.setTimeout(() => {
-        frameTimer = 0;
-        const callbacks = frameCallbacks;
-        if (!callbacks) return;
-        const timestamp = relativeHighResolutionTime(windowStarted);
-        const frame = Array.from(callbacks);
-        for (const [id, handler] of frame) {
-          if (closed) break;
-          if (!callbacks.delete(id)) continue;
-          try {
-            handler(timestamp);
-          } catch (cause) {
-            reportCallbackException(handler, cause, reportRuntimeError);
-          }
-        }
-      }, 16);
+    renderingScheduler().requestFrame(joinRendering());
     return id;
+  }
+
+  function runFrame(): void {
+    const callbacks = frameCallbacks;
+    if (!callbacks) return;
+    const timestamp = relativeHighResolutionTime(windowStarted);
+    for (const [id, handler] of Array.from(callbacks)) {
+      if (closed) break;
+      if (!callbacks.delete(id)) continue;
+      try {
+        handler(timestamp);
+      } catch (cause) {
+        reportCallbackException(handler, cause, reportRuntimeError);
+      }
+    }
   }
 
   function cancelAnimationFrame(id: number): void {
@@ -20288,27 +20361,114 @@ function buildWindow(
   let mediaQueries: Set<WeakRef<MediaQueryList>> | undefined;
   let mediaQueryFinalizer: FinalizationRegistry<WeakRef<MediaQueryList>> | undefined;
 
-  function frameViewportDimension(axis: "width" | "height"): number | undefined {
-    // jsdom frames expose the default headless viewport independently of their container.
-    if (options.jsdomCompatibility) return undefined;
-    const frame = options.frameElement && nodeRecord(options.frameElement)?.node;
-    if (!frame || !tree.isElementNode(frame) || frame.tagName !== "iframe") return undefined;
-    const value = attribute(frame, axis)?.trim();
-    if (!value || !/^\d+$/.test(value)) return axis === "width" ? 300 : 150;
-    return Number(value);
+  // Keeps a list alive while script listens to it, as jsdom does.
+  const activeMediaQueries = new Map<object, object>();
+
+  /** This Window's own viewport, whatever script assigned to `innerWidth` or `innerHeight`. */
+  function nativeViewport(): { readonly width: number; readonly height: number } {
+    if (closed) return emptyViewport;
+    return options.embedding?.viewport() ?? defaultViewport;
   }
 
-  function mediaViewport() {
+  /**
+   * The content box of an iframe, from definite cascaded sizes: with no layout, a size that depends
+   * on the containing block falls back to 300 by 150. Other frame kinds fill the screen.
+   */
+  function frameViewport(frame: Raw.Element): { readonly width: number; readonly height: number } {
+    if (frame.tagName !== "iframe") return defaultViewport;
+    if (!isFrameRendered(frame)) return emptyViewport;
+    const style = styles().computedStyle(frame, styleScope(frame));
+    const pixels = (name: string) => {
+      const value = style.getPropertyValue(name);
+      return value.endsWith("px") ? Number.parseFloat(value) : undefined;
+    };
+    const borderBox = style.getPropertyValue("box-sizing") === "border-box";
+    const dimension = (axis: "width" | "height", fallback: number, sides: readonly string[]) => {
+      let edges = 0;
+      for (const side of borderBox ? sides : []) {
+        const padding = pixels(`padding-${side}`);
+        if (padding === undefined) return fallback;
+        edges += padding + (pixels(`border-${side}-width`) ?? 0);
+      }
+      const content = (name: string, otherwise: number) => {
+        const size = pixels(name);
+        return size === undefined ? otherwise : Math.min(size, maximumFrameSize) - edges;
+      };
+      const size = Math.min(content(axis, fallback), content(`max-${axis}`, Infinity));
+      return Math.round(Math.max(0, size, content(`min-${axis}`, 0)));
+    };
     return {
-      width: window.innerWidth,
-      height: window.innerHeight,
-      resolution: window.devicePixelRatio,
+      width: dimension("width", 300, ["left", "right"]),
+      height: dimension("height", 150, ["top", "bottom"]),
+    };
+  }
+
+  function framePosition(frame: Raw.Element): number {
+    let position = 0;
+    if (frameStates.size === 1) return position;
+    for (const node of descendants(source)) {
+      if (node === frame) break;
+      if (tree.isElementNode(node) && frameStates.has(node)) position++;
+    }
+    return position;
+  }
+
+  function pageSupportedSchemes(): string {
+    if (pageSchemes ? pageSchemes.changes !== changes : pageSchemesStale) {
+      pageSchemesStale = false;
+      pageSchemes = undefined;
+      for (const node of descendants(source)) {
+        if (
+          !tree.isElementNode(node) ||
+          node.tagName !== "meta" ||
+          node.namespaceURI !== html.NS.HTML
+        )
+          continue;
+        if (attribute(node, "name")?.toLowerCase() !== "color-scheme") continue;
+        const content = attribute(node, "content");
+        const supported = content === null ? undefined : parsePageColorSchemes(content);
+        if (supported === undefined) continue;
+        pageSchemes = { supported, changes };
+        break;
+      }
+    }
+    return pageSchemes?.supported ?? "normal";
+  }
+
+  function colorSchemes(): { page: ColorSchemeChoice; preference: ColorScheme } {
+    const preference = options.embedding?.preferredColorScheme() ?? "light";
+    return { page: chooseColorScheme(pageSupportedSchemes(), preference), preference };
+  }
+
+  function elementColorScheme(node: Raw.Element): ColorSchemeChoice {
+    const { page, preference } = colorSchemes();
+    const specified = styles()
+      .computedStyle(node, styleScope(node))
+      .getPropertyValue("color-scheme");
+    return !specified || specified === "normal" ? page : chooseColorScheme(specified, preference);
+  }
+
+  const pageColorScheme = () => colorSchemes().page.preferred;
+  function mediaEnvironment(): MediaEnvironment {
+    // jsdom's CSS reads its own viewport; a plain Window lets tests resize it by assignment.
+    const { width, height } = options.jsdomCompatibility
+      ? nativeViewport()
+      : { width: window.innerWidth, height: window.innerHeight };
+    return {
+      width,
+      height,
+      resolution: options.jsdomCompatibility
+        ? viewportDefaults.devicePixelRatio
+        : window.devicePixelRatio,
+      closed,
+      pageScheme: pageColorScheme,
     };
   }
 
   function notifyMediaQueries(): void {
-    const viewport = mediaViewport();
-    for (const reference of mediaQueries ?? []) {
+    const viewport = mediaEnvironment();
+    for (const reference of Array.from(mediaQueries ?? [])) {
+      if (closed) return;
       const query = reference.deref();
       const state = query && mediaQueryStates.get(query);
       if (!query || !state) continue;
@@ -20320,6 +20480,21 @@ function buildWindow(
         events.trusted(new MediaQueryListEvent("change", { media: state.media, matches })),
       );
     }
+  }
+
+  function observeMediaQuery(list: MediaQueryList, scheme: boolean): void {
+    if (!mediaQueries) {
+      const lists = (mediaQueries = new Set<WeakRef<MediaQueryList>>());
+      mediaQueryFinalizer = new FinalizationRegistry((reference) => lists.delete(reference));
+      joinRendering();
+      if (!options.jsdomCompatibility)
+        EventTarget.prototype.addEventListener.call(window, "resize", notifyMediaQueries);
+    }
+    const reference = new WeakRef(list);
+    mediaQueries.add(reference);
+    mediaQueryFinalizer?.register(list, reference);
+    events.retainWhileListening(list, activeMediaQueries);
+    if (scheme) observesRendering = observesColorScheme = true;
   }
 
   class MediaQueryListEvent extends Event {
@@ -20355,7 +20530,7 @@ function buildWindow(
     constructor(key: symbol, query: ReturnType<typeof parseMediaQuery>) {
       super();
       if (key !== mediaQueryKey) throw new TypeError("Illegal constructor");
-      mediaQueryStates.set(this, { ...query, previous: query.matches(mediaViewport()) });
+      mediaQueryStates.set(this, { ...query, previous: query.matches(mediaEnvironment()) });
     }
     #state(): MediaQueryState {
       const state = mediaQueryStates.get(this);
@@ -20366,7 +20541,7 @@ function buildWindow(
       return this.#state().media;
     }
     get matches(): boolean {
-      return this.#state().matches(mediaViewport());
+      return this.#state().matches(mediaEnvironment());
     }
     get onchange(): Handler | null {
       return handlers.get(this, "change");
@@ -20998,26 +21173,15 @@ function buildWindow(
     readonly MediaQueryListEvent = MediaQueryListEvent;
     matchMedia(query: string): MediaQueryList {
       if (arguments.length === 0) throw new TypeError("A media query is required");
-      const list = new MediaQueryList(mediaQueryKey, parseMediaQuery(`${query}`));
-      if (!mediaQueries) {
-        mediaQueries = new Set();
-        mediaQueryFinalizer = new FinalizationRegistry((ref) => mediaQueries?.delete(ref));
-        EventTarget.prototype.addEventListener.call(window, "resize", notifyMediaQueries);
-        if (options.frameElement) {
-          let pending = false;
-          notifyFrameMedia.set(window, () => {
-            if (pending) return;
-            pending = true;
-            timers.setTimeout(() => {
-              pending = false;
-              notifyMediaQueries();
-            });
-          });
-        }
-      }
-      const reference = new WeakRef(list);
-      mediaQueries.add(reference);
-      mediaQueryFinalizer?.register(list, reference);
+      const syntax = parseMediaQuery(domString(query));
+      const list = new MediaQueryList(mediaQueryKey, syntax);
+      // A Window whose viewport nothing can change needs to watch only its color scheme.
+      if (
+        !closed &&
+        (syntax.observesColorScheme ||
+          (syntax.hasFeature && (options.embedding || !options.jsdomCompatibility)))
+      )
+        observeMediaQuery(list, syntax.observesColorScheme);
       return list;
     }
     getComputedStyle(node: Element, pseudoElement: unknown = undefined) {
@@ -21219,7 +21383,6 @@ function buildWindow(
   const hidesFetch = options.jsdomCompatibility && !options.exposeFetch;
   if (options.jsdomCompatibility) {
     Reflect.deleteProperty(HTMLElement.prototype, "inert");
-    Reflect.deleteProperty(WindowMembers.prototype, "matchMedia");
   }
   if (hidesFetch) {
     Reflect.deleteProperty(WindowMembers.prototype, "Request");
@@ -21465,6 +21628,10 @@ function buildWindow(
   const embeddingFrame = options.frameElement && nodeRecord(options.frameElement)?.node;
   if (embeddingFrame && tree.isElementNode(embeddingFrame))
     focusFrameOwners.set(source, embeddingFrame);
+  if (options.embedding) {
+    joinRendering();
+    renderingScheduler().requestStyleUpdate();
+  }
   if (!options.detachedDocument) documentViews.set(source, window);
   if (!context) installHostGlobals(window);
   function defineReplaceable(name: string, get: () => unknown): void {
@@ -21486,15 +21653,16 @@ function buildWindow(
   const nativeViewportReaders = new Map<string, () => number>();
   for (const [name, value] of Object.entries(viewportDefaults)) {
     const read = () => {
-      if (name === "innerWidth") return frameViewportDimension("width") ?? value;
-      if (name === "innerHeight") return frameViewportDimension("height") ?? value;
-      return value;
+      if (name === "innerWidth") return nativeViewport().width;
+      if (name === "innerHeight") return nativeViewport().height;
+      return closed && name.startsWith("outer") ? 0 : value;
     };
     if (name === "innerWidth" || name === "innerHeight" || name === "devicePixelRatio")
       nativeViewportReaders.set(name, read);
     defineReplaceable(name, read);
   }
   function hasNativeViewportReaders(): boolean {
+    if (options.jsdomCompatibility) return true;
     for (const [name, read] of nativeViewportReaders) {
       const descriptor = Object.getOwnPropertyDescriptor(window, name);
       if (descriptor?.get !== read && typeof descriptor?.value !== "number") return false;
@@ -21764,7 +21932,7 @@ function buildWindow(
     )
       return;
     const media = attribute(owner, "media");
-    if (media && !parseMediaQuery(media).matches(mediaViewport())) return;
+    if (media && !parseMediaQuery(media).matches(mediaEnvironment())) return;
     const blockers = (pendingBlockingStylesheets ??= new Set());
     blockers.add(pending);
     const release = () => blockers.delete(pending);
@@ -21925,6 +22093,7 @@ function buildWindow(
     const state = frameStates.get(node);
     if (!state) return false;
     frameStates.delete(node);
+    observesRendering = observesColorScheme || frameStates.size > 0;
     state.abort?.abort();
     closeFrameRealm(state.realm);
     state.complete();
@@ -21999,6 +22168,13 @@ function buildWindow(
       referrer: url.href,
       frameParent: window,
       frameElement: handle,
+      embedding: {
+        viewport: () => frameViewport(node),
+        preferredColorScheme: () => elementColorScheme(node).preferred,
+        path: () => [...renderingPath(), framePosition(node)],
+        scheduler: renderingScheduler,
+        initialViewport: frameViewport(node),
+      },
       frameTop: top,
       frameDepth: depth + 1,
       inheritedOrigin: documentOrigin(),
@@ -22043,6 +22219,8 @@ function buildWindow(
       complete: releaseFrame,
     };
     frameStates.set(node, state);
+    observesRendering = true;
+    renderingScheduler().requestStyleUpdate();
     const indexed = frameIndexTargets.get(node)?.deref();
     indexed?.set(node, state);
     if (!deferIndex && treeRoot(node) === source) refreshFrameIndices();
@@ -22139,7 +22317,8 @@ function buildWindow(
   // radios, sheet owners, frames and scripts make it worth visiting again; the last three act only
   // in a connected tree.
   const insertionScanner = createSubtreeScanner();
-  const insertionKinds = SubtreeKind.input | SubtreeKind.sheetOwner | SubtreeKind.frameOrScript;
+  const insertionKinds =
+    SubtreeKind.input | SubtreeKind.sheetOwner | SubtreeKind.frameOrScript | SubtreeKind.meta;
   const detachedInsertionKinds = SubtreeKind.input;
   const insertionVisits: Raw.Element[] = [];
 
@@ -22303,6 +22482,7 @@ function buildWindow(
         const inline = node.attrs.length ? attribute(node, "style") : null;
         if (inline && /(?:url|image-set|var)\(/i.test(inline)) styles().captureInlineBase(node);
         if (node.tagName === "style" || node.tagName === "link") hasStyles = true;
+        if (node.tagName === "meta") pageSchemesStale = true;
         if (isFrame(node) || (scriptsEnabled && elementLocalName(node) === "script"))
           active.push(node);
       }
@@ -22557,6 +22737,7 @@ function buildWindow(
     }
 
     function inserted(node: Raw.ChildNode): void {
+      if (tree.isElementNode(node) && node.tagName === "meta") pageSchemesStale = true;
       invalidateDocumentBaseIn(node);
       advanceRevision({ namesChanged: containsDocumentNames(node), changed: "structure" });
       if (hasFormLifecycleCallbacks) refreshCustomFormLifecycle([node]);

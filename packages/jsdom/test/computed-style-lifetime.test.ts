@@ -57,4 +57,43 @@ describe("Window.getComputedStyle lifetime", () => {
       { timeout: 30000 },
     );
   });
+
+  it("releases removed rules while the elements they matched stay alive", () => {
+    // Given: a live element read under a stylesheet that is removed, and under a rule that is deleted
+    // When: the script keeps neither, and nothing reads a style again
+    // Then: the sheet and both rules are collectable at once
+    execFileSync(
+      process.execPath,
+      [
+        "--expose-gc",
+        "-e",
+        `
+        const assert = require("node:assert/strict");
+        const { setImmediate: turn } = require("node:timers/promises");
+        const { JSDOM } = require(process.argv[1]);
+        const { window } = new JSDOM("<div></div>");
+        const target = window.document.querySelector("div");
+        function read(discard) {
+          const style = window.document.createElement("style");
+          style.textContent = "div { color: red }";
+          window.document.head.append(style);
+          const rule = new WeakRef(style.sheet.cssRules[0]);
+          assert.equal(window.getComputedStyle(target).color, "rgb(255, 0, 0)");
+          discard(style);
+          return rule;
+        }
+        const rules = [read((style) => style.remove()), read((style) => style.sheet.deleteRule(0))];
+        (async () => {
+          for (let i = 0; i < 5; i++) {
+            await turn();
+            global.gc();
+          }
+          assert.deepEqual(rules.map((rule) => rule.deref()), [undefined, undefined]);
+        })().finally(() => window.close());
+        `,
+        entry,
+      ],
+      { timeout: 30000 },
+    );
+  });
 });

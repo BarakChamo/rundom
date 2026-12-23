@@ -1,11 +1,19 @@
 // Pins cascade results that shared, per-text preparation of rules and media queries must not change.
 import { describe, expect, it } from "vitest";
+import { createWindow } from "@run-dom/dom";
 import { JSDOM } from "@run-dom/jsdom";
 
 type TestWindow = JSDOM["window"];
 
-function withWindow(markup: string, run: (window: TestWindow) => void): void {
-  const { window } = new JSDOM(markup);
+// jsdom's CSS ignores an assigned viewport size; an engine Window follows it.
+const resizable = (markup: string) => createWindow(markup).window;
+
+function withWindow(
+  markup: string,
+  run: (window: TestWindow) => void,
+  open = (text: string): TestWindow => new JSDOM(text).window,
+): void {
+  const window = open(markup);
   try {
     run(window);
   } finally {
@@ -45,6 +53,7 @@ describe("getComputedStyle with media rules", () => {
         expect(wide).toEqual(["rgb(0, 0, 255)", "rgb(255, 0, 0)"]);
         expect(window.getComputedStyle(element(window, "p")).color).toBe("rgb(0, 0, 0)");
       },
+      resizable,
     );
   });
 
@@ -81,6 +90,7 @@ describe("getComputedStyle with media rules", () => {
         first.media.mediaText = "(min-width: 1200px)";
         expect(window.getComputedStyle(element(window, "p")).color).toBe("rgb(0, 0, 255)");
       },
+      resizable,
     );
   });
 
@@ -227,8 +237,8 @@ describe("getComputedStyle declaration merging", () => {
     // Given: two Windows with identical stylesheets
     const css =
       "<style>p{color:red;margin:1px 2px}@media (min-width: 1200px){p{color:blue}}</style><p></p>";
-    const first = new JSDOM(css).window;
-    const second = new JSDOM(css).window;
+    const first = createWindow(css).window;
+    const second = createWindow(css).window;
     try {
       expect(first.getComputedStyle(element(first, "p")).color).toBe("rgb(255, 0, 0)");
       // When: one Window mutates its rule and widens its viewport

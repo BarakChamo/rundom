@@ -245,6 +245,7 @@ window [[Prototype]]=Window.prototype
   frames: accessor ec get=fn("",0,own) set=fn("set",1,own)
   length: accessor ec get=fn("",0,own) set=fn("set",1,own)
   parent: accessor ec get=fn("",0,own) set=fn("set",1,own)
+  matchMedia: data ecw fn("matchMedia",1,own)
   getComputedStyle: data ecw fn("getComputedStyle",1,own)
   getSelection: data ecw fn("getSelection",0,own)
   NodeIterator: accessor -c get=fn("get NodeIterator",0,own) set=fn("",1,own)

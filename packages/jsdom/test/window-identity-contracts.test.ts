@@ -80,8 +80,6 @@ const keysOnlyInJsdom = [
   "CSSFontPaletteValuesRule",
   "CSSPseudoElement",
   "captureEvents",
-  // jsdom 31.3.0 gap, not yet ported: matchMedia.
-  "matchMedia",
   "releaseEvents",
   "reportError",
 ];

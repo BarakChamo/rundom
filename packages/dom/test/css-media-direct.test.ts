@@ -1,6 +1,12 @@
-// Checks that media queries served without the reference engine equal the pinned grammar's serialization and default-device match.
+// Checks that media queries served without the reference engine equal the pinned grammar's serialization and matches.
 import { describe, expect, it } from "vitest";
-import { defaultMediaQuery, directMediaQuery, referenceMediaQuery } from "../src/css-reference.js";
+import {
+  directMediaQuery,
+  parseMediaQuery,
+  referenceMediaQuery,
+  type MediaEnvironment,
+  type MediaQueryListSyntax,
+} from "../src/media-query.js";
 
 const features = ["width", "height", "min-width", "max-width", "min-height", "max-height"];
 const values = [
@@ -67,13 +73,44 @@ admitted.push(
   "(prefers-reduced-motion: reduce) and (hover)",
 );
 
+admitted.push(
+  ...["screen", "print", "all", "only screen", "", "screen, print", "print,(min-width: 40em)"],
+  ...["<", "<=", ">", ">="].map((operator) => `(width ${operator} 1024px)`),
+  "(height>=48rem)",
+  "(min-width: 64em) and (hover)",
+  "print and (min-width:1px)",
+  "only all and (min-width:1px)",
+  "screen and (hover: none)",
+  "(hover: none) and (min-width: 1px)",
+  "(min-width:1em)",
+);
+
+const viewports = [
+  { width: 1024, height: 768 },
+  { width: 600, height: 100 },
+  { width: 0, height: 0 },
+];
+
+function observed(query: MediaQueryListSyntax | undefined) {
+  if (!query) return;
+  const { matches, ...syntax } = query;
+  const answers = viewports.map((viewport) => {
+    const environment: MediaEnvironment = {
+      ...viewport,
+      resolution: 1,
+      closed: false,
+      pageScheme: () => "light",
+    };
+    return matches(environment);
+  });
+  return { ...syntax, queries: [...syntax.queries], answers };
+}
+
 const deferred = [
   "(hover: banana)",
   "(HOVER: none)",
-  "screen and (hover: none)",
   "(hover: none) and (pointer: banana)",
   "(hover: none) and (orientation: landscape)",
-  "(hover: none) and (min-width: 1px)",
   "(hover: none) or (pointer: fine)",
   "(hover:)",
   "(prefers-color-scheme)",
@@ -81,10 +118,7 @@ const deferred = [
   "(min-width:.5px)",
   "(min-width:-1px)",
   "(min-width:1e3px)",
-  "(min-width:1em)",
   "(min-width:1px)/**/",
-  "print and (min-width:1px)",
-  "only all and (min-width:1px)",
   "(min-width:1px) or (max-width:2px)",
   "not screen and (min-width:1px)",
   "(prefers-color-scheme: dark)",
@@ -92,15 +126,15 @@ const deferred = [
   "(400px <= width <= 700px)",
 ];
 
-describe("defaultMediaQuery", () => {
-  it("serializes and matches px width/height ranges exactly as the pinned grammar does", () => {
-    // Given: every admitted shape of range query responsive CSS-in-JS emits
+describe("parseMediaQuery", () => {
+  it("serializes and matches directly read queries exactly as the pinned grammar does", () => {
+    // Given: every admitted shape of the queries responsive styles use
     for (const query of admitted) {
       // When: the query is read directly and through the reference grammar
       const direct = directMediaQuery(query);
       // Then: the direct path admitted it and produced the reference result
       expect(direct, query).toBeDefined();
-      expect(direct, query).toEqual(referenceMediaQuery(query));
+      expect(observed(direct), query).toEqual(observed(referenceMediaQuery(query)));
     }
   });
 
@@ -108,9 +142,9 @@ describe("defaultMediaQuery", () => {
     // Given: queries outside the direct shape (case, units, types, operators, other features)
     for (const query of deferred) {
       // When: the query is read
-      // Then: the direct path declines and the default parse is the reference parse
+      // Then: the direct path declines and the reference grammar answers
       expect(directMediaQuery(query), query).toBeUndefined();
-      expect(defaultMediaQuery(query), query).toEqual(referenceMediaQuery(query));
+      expect(observed(parseMediaQuery(query)), query).toEqual(observed(referenceMediaQuery(query)));
     }
   });
 });
