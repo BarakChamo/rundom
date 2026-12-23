@@ -1554,7 +1554,6 @@ function createDeclarationInterface(key: symbol) {
       {
         longhands?: readonly string[];
         initial?: string;
-        inherited?: string;
         legacyAliasOf?: string;
       }
     >;
@@ -6379,7 +6378,6 @@ function initializeDeclarationMetadata(
     string,
     {
       initial?: string;
-      inherited?: string;
       computedValue?: string;
       longhands?: readonly string[];
       legacyAliasOf?: string;

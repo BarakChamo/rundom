@@ -252,6 +252,59 @@ describe("directSpecifiedValue", () => {
     expect(accepted).toBeGreaterThan(800);
   });
 
+  it("serializes every accepted calc() sum exactly as the pinned reference grammar does", () => {
+    // Given: sums and differences of every number shape over ordered, reversed and equal units
+    let accepted = 0;
+    for (const name of dimensionProperties)
+      for (const value of numbers)
+        for (const [left, right] of [
+          ["%", "px"],
+          ["px", "%"],
+          ["em", "rem"],
+          ["vw", "vh"],
+          ["px", "px"],
+        ])
+          for (const text of [
+            `calc(${value}${left} + 2${right})`,
+            `calc(100${left} - ${value}${right})`,
+          ]) {
+            // When: the value is serialized directly
+            const direct = directSpecifiedValue(name, text);
+            if (direct === undefined) continue;
+            accepted++;
+            // Then: the reference grammar accepts it with the same serialization
+            expect(direct, `${name}: ${text}`).toBe(referenceSpecifiedDeclaration(name, text));
+          }
+    expect(accepted).toBeGreaterThan(800);
+  });
+
+  it("serializes every accepted background image address as the pinned reference grammar does", () => {
+    // Given: every ASCII character inside bare and quoted addresses, and shapes around them
+    const characters = Array.from({ length: 128 }, (_, code) => String.fromCharCode(code));
+    let accepted = 0;
+    for (const text of [
+      ...characters.flatMap((character) => [
+        `url(a${character}b)`,
+        `url(${character})`,
+        `url("a${character}b")`,
+        `url('a${character}b')`,
+      ]),
+      "url()",
+      'url("")',
+      "url(a), url(b)",
+      'url("a") url("b")',
+      "url(data:image/png;base64,AA==)",
+    ]) {
+      // When: the value is serialized directly
+      const direct = directSpecifiedValue("background-image", text);
+      if (direct === undefined) continue;
+      accepted++;
+      // Then: the reference grammar accepts it with the same serialization
+      expect(direct, text).toBe(referenceSpecifiedDeclaration("background-image", text));
+    }
+    expect(accepted).toBeGreaterThan(300);
+  });
+
   it("serializes every accepted font-family list exactly as the pinned reference grammar does", () => {
     // Given: family lists with quoted, unquoted, generic and reserved names
     let accepted = 0;

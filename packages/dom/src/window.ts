@@ -17383,6 +17383,8 @@ function buildWindow(
   class Selection {
     #range: Range | null = null;
     #backward = false;
+    /** Whether script holds the current range. */
+    #isShared = true;
 
     constructor(key: symbol) {
       if (key !== token) throw new TypeError("Illegal constructor");
@@ -17442,18 +17444,31 @@ function buildWindow(
       const backward = (comparePoints(anchor, focus) ?? 0) > 0;
       const start = backward ? focus : anchor;
       const end = backward ? anchor : focus;
-      this.#associate(new Range(token, start, end), backward);
+      const points = this.#range && !this.#isShared && rangePoints.get(this.#range);
+      if (!points) {
+        this.#associate(new Range(token, start, end), backward);
+        this.#isShared = false;
+        return;
+      }
+      // Script never saw this range, so moving it cannot be told from replacing it.
+      const turned = this.#backward !== backward;
+      this.#backward = backward;
+      setRangePoints(points, start, end);
+      if (turned) this.#notifyChange();
     }
     getRangeAt(index: number): Range {
       if (arguments.length === 0) throw new TypeError("A range index is required");
       if (Number(index) >>> 0 !== 0 || !this.#range)
         throw new DOMException("Invalid range index", "IndexSizeError");
+      this.#isShared = true;
       return this.#range;
     }
     addRange(range: Range): void {
       const points = rangePoints.get(range);
       if (!points) throw new TypeError("Expected a Range");
-      if (!this.#range && treeRoot(points.start.node) === source) this.#associate(range);
+      if (this.#range || treeRoot(points.start.node) !== source) return;
+      this.#isShared = true;
+      this.#associate(range);
     }
     removeRange(range: Range): void {
       if (!rangePoints.has(range)) throw new TypeError("Expected a Range");

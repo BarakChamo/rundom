@@ -1,5 +1,5 @@
 // Owns filtered DOM traversal and keeps live iterator cursors valid across removals.
-import type { DefaultTreeAdapterTypes as Raw } from "parse5";
+import { defaultTreeAdapter as tree, type DefaultTreeAdapterTypes as Raw } from "parse5";
 import { positionOf } from "./child-position.js";
 
 export type IteratorFilter<Node> =
@@ -46,10 +46,17 @@ function createFilter<Node extends { nodeType: number }>(
   }
   return {
     checkActive,
-    test(node: Node): number {
+    test(raw: Raw.Node, wrap: (node: Raw.Node) => Node): number {
       checkActive();
-      if ((mask & (1 << (node.nodeType - 1))) === 0) return FILTER_SKIP;
+      // Elements and text are most of a tree; a wrapper is only made for one that script will see.
+      const shown = tree.isElementNode(raw)
+        ? nodeFilterConstants.SHOW_ELEMENT
+        : tree.isTextNode(raw)
+          ? nodeFilterConstants.SHOW_TEXT
+          : 1 << (wrap(raw).nodeType - 1);
+      if ((mask & shown) === 0) return FILTER_SKIP;
       if (filter === null) return FILTER_ACCEPT;
+      const node = wrap(raw);
       active = true;
       try {
         if (typeof filter === "function") return Number(filter(node)) & 0xffff;
@@ -247,10 +254,9 @@ export function createTraversal<Node extends { nodeType: number }>(input: {
                 : following(pointer, state.root);
           state.candidate = adjacent;
           if (!adjacent) return null;
-          const node = this.#wrap(adjacent.node);
-          if (this.#accept.test(node) === FILTER_ACCEPT) {
+          if (this.#accept.test(adjacent.node, this.#wrap) === FILTER_ACCEPT) {
             state.reference = state.candidate ?? adjacent;
-            return node;
+            return this.#wrap(adjacent.node);
           }
         }
         return null;
@@ -323,7 +329,7 @@ export function createTraversal<Node extends { nodeType: number }>(input: {
       return this.#wrap(pointer.node);
     }
     #test(pointer: Pointer): number {
-      return this.#accept.test(this.#wrap(pointer.node));
+      return this.#accept.test(pointer.node, this.#wrap);
     }
     parentNode(): Node | null {
       const root = this.#options.root;

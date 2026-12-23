@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import Module, { createRequire } from "node:module";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { Script } from "node:vm";
 
 import { buildSync } from "esbuild";
@@ -24,8 +24,10 @@ function encodeCachedBundle(filename) {
     target: "esnext",
     platform: "node",
     charset: "ascii",
-    sourcemap: "linked",
-    sourcesContent: true,
+    // The package ships its TypeScript sources next to dist, so maps need no copy of them. Only the
+    // Window's map is published (package.json "files"); the others stay for local profiling.
+    sourcemap: basename(filename).startsWith("window-") ? "linked" : "external",
+    sourcesContent: false,
     minifyWhitespace: true,
     legalComments: "inline",
     banner: { js: `${ID_PREFIX}${placeholder}*/` },
