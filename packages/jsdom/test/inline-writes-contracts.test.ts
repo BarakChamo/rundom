@@ -51,6 +51,15 @@ const values: Record<string, readonly string[]> = {
     "rotate(0deg)",
     "translate(1px,2px)",
   ],
+  transition: [
+    "opacity 0.3s",
+    "opacity 200ms ease-in",
+    "color 0s",
+    "opacity 0.3s ease",
+    "all 1s",
+    "color 1s linear, width 0.5s",
+    "none",
+  ],
   "--gap": ["4px", "1.50PX", "Auto", "#FFF", "initial", "a b"],
   "--Gap": ["x"],
   width: [...lengths, "auto"],
@@ -66,41 +75,44 @@ function randomFrom(seed: number) {
 }
 
 describe("inline style writes", () => {
-  it.each([1, 2, 3, 4])("should store what jsdom stores for random writes, seed %i", (seed) => {
-    // Given
-    const documents = [JSDOM, reference.JSDOM].map((DOM) => new DOM("").window.document);
-    const random = randomFrom(seed);
-    const pick = <T>(list: readonly T[]) => list[random(list.length)] as T;
+  it.each([1, 2, 3, 4, 5, 6])(
+    "should store what jsdom stores for random writes, seed %i",
+    (seed) => {
+      // Given
+      const documents = [JSDOM, reference.JSDOM].map((DOM) => new DOM("").window.document);
+      const random = randomFrom(seed);
+      const pick = <T>(list: readonly T[]) => list[random(list.length)] as T;
 
-    for (let sample = 0; sample < 250; sample++) {
-      const elements = documents.map((document) => {
-        const element = document.createElement("div");
-        return { element, style: element.style };
-      });
-      const subset = Array.from({ length: 1 + random(6) }, () => pick(names));
-      const log: string[] = [];
-      for (let step = 0; step < 12; step++) {
-        // When
-        const name = pick(subset);
-        const value = pick(values[name] ?? []);
-        const action = pick(["set", "set", "set", "set", "remove", "text", "read", "list"]);
-        log.push(`${action} ${name}: ${value}`);
-        const seen = elements.map(({ element, style }) => {
-          let result: unknown;
-          if (action === "set") style.setProperty(name, value);
-          else if (action === "remove") result = style.removeProperty(name);
-          else if (action === "text") style.cssText = `${name}: ${value}; color: red`;
-          else if (action === "read")
-            result = [style.getPropertyValue(name), style.getPropertyPriority(name)];
-          else result = Array.from({ length: style.length }, (_, index) => style.item(index));
-          return { result, text: style.cssText, attribute: element.getAttribute("style") };
+      for (let sample = 0; sample < 250; sample++) {
+        const elements = documents.map((document) => {
+          const element = document.createElement("div");
+          return { element, style: element.style };
         });
+        const subset = Array.from({ length: 1 + random(6) }, () => pick(names));
+        const log: string[] = [];
+        for (let step = 0; step < 12; step++) {
+          // When
+          const name = pick(subset);
+          const value = pick(values[name] ?? []);
+          const action = pick(["set", "set", "set", "set", "remove", "text", "read", "list"]);
+          log.push(`${action} ${name}: ${value}`);
+          const seen = elements.map(({ element, style }) => {
+            let result: unknown;
+            if (action === "set") style.setProperty(name, value);
+            else if (action === "remove") result = style.removeProperty(name);
+            else if (action === "text") style.cssText = `${name}: ${value}; color: red`;
+            else if (action === "read")
+              result = [style.getPropertyValue(name), style.getPropertyPriority(name)];
+            else result = Array.from({ length: style.length }, (_, index) => style.item(index));
+            return { result, text: style.cssText, attribute: element.getAttribute("style") };
+          });
 
-        // Then
-        expect(seen[0], log.join("\n")).toEqual(seen[1]);
+          // Then
+          expect(seen[0], log.join("\n")).toEqual(seen[1]);
+        }
+        const all = elements.map(({ style }) => names.map((name) => style.getPropertyValue(name)));
+        expect(all[0], log.join("\n")).toEqual(all[1]);
       }
-      const all = elements.map(({ style }) => names.map((name) => style.getPropertyValue(name)));
-      expect(all[0], log.join("\n")).toEqual(all[1]);
-    }
-  });
+    },
+  );
 });

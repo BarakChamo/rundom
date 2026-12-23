@@ -1830,10 +1830,26 @@ function createDeclarationInterface(key: symbol) {
       orderedStyles.set(this, ordered);
       return ordered;
     }
+    /** cssstyle folds four margins or paddings into one entry, which loses any order but its own. */
+    #foldsSidesOutOfOrder(name: string): boolean {
+      const [, box] = /^(margin|padding)(?:-(?:top|right|bottom|left))?$/.exec(name) ?? [];
+      if (!box) return false;
+      const sides = ["top", "right", "bottom", "left"].map((side) => `${box}-${side}`);
+      const stored = this.#storedNames();
+      const first = stored.findIndex((other) => sides.includes(other));
+      if (first < 0) return false;
+      const added = (name === box ? sides : [name]).filter((side) => !stored.includes(side));
+      stored.push(...added);
+      return (
+        sides.every((side) => stored.includes(side)) &&
+        !sides.every((side, index) => stored[first + index] === side)
+      );
+    }
     /** The state a write of `name` leaves this block in. */
     #overlapAfter(name: string, value: string, important: boolean): OverlapState {
       if (this.#overlap === overlappingBlock) return overlappingBlock;
       if (this._values.has("all") || (name === "all" && this._values.size)) return overlappingBlock;
+      if (value && this.#foldsSidesOutOfOrder(name)) return overlappingBlock;
       if (!recombinedFamily.test(name)) return this.#overlap;
       const written = writes(name);
       let covered = false;
@@ -2674,18 +2690,12 @@ function createDeclarationInterface(key: symbol) {
       const current = this.#storedNames();
       const kept = previous.filter((name) => this._values.has(name));
       if (kept.every((name, index) => name === current[index])) return;
-      const members = new Set([
-        ...writes(written),
-        ...(referenceShorthands().get(written)?.flat() ?? []),
-      ]);
-      const isMember = (name: string) => name === written || members.has(name);
-      const start = previous.findIndex(isMember);
-      const end = previous.findLastIndex(isMember);
-      // cssstyle's own order within one shorthand is the one publicNames() reads.
-      const group = previous.slice(start, end + 1).every(isMember) ? current.filter(isMember) : [];
+      // cssstyle stores background under changing component names, which take its whole place.
+      const isPart = (name: string) => written === "background" && name.startsWith("background");
+      const parts = current.filter(isPart);
       const names = new Set<string>();
       for (const name of kept) {
-        if (isMember(name)) for (const member of group) names.add(member);
+        if (isPart(name)) for (const part of parts) names.add(part);
         names.add(name);
       }
       for (const name of current) names.add(name);

@@ -53,6 +53,7 @@ const boxSides = (side: string) =>
   exactly(
     `(${side})(?: (?!\\1$)(${side})|(?: (${side})) (?!\\1$)(${side})|(?: (${side})) (${side}) (?!\\5$)(${side}))?`,
   );
+const transition = `(?:opacity|transform|color|background-color|width|height) (?!0m?s)${number}m?s(?: (?:linear|ease-in|ease-out|ease-in-out))?`;
 const shorthands = new Map<string, RegExp>([
   ["margin", boxSides(`auto|${signed}`)],
   ["padding", boxSides(positive)],
@@ -63,6 +64,7 @@ const shorthands = new Map<string, RegExp>([
     exactly(`(?:bold )?${positive} (?:serif|sans-serif|monospace|Arial|Helvetica|Georgia|Verdana)`),
   ],
   ["text-align", /^(?:left|right|center|justify)$/],
+  ["transition", exactly(`${transition}(?:, ${transition}){0,3}`)],
 ]);
 const customName = /^--[A-Za-z0-9_-]+$/;
 const customValue = /^[A-Za-z0-9.%#-]+$/;
