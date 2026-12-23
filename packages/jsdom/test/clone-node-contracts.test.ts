@@ -312,12 +312,11 @@ describe("Node.cloneNode and Document.importNode", () => {
     });
   });
 
-  it("should keep two known clone differences from jsdom", () => {
+  it("should keep one known clone difference from jsdom", () => {
     // Given: an option selected through a property, and a prefixed XHTML checkbox checked through one
     // When: each is cloned
-    // Then: both reset option selectedness from the attribute; jsdom copies the prefixed
-    // checkbox's checkedness and RunDOM does not (isInput needs the unprefixed name);
-    // RunDOM copies a clonable shadow root and jsdom 31.3.0 does not support `clonable`
+    // Then: both reset option selectedness from the attribute and copy the prefixed checkbox's
+    // checkedness and indeterminateness; RunDOM copies a clonable shadow root and jsdom 31.3.0 does not support `clonable`
     const run = (Constructor: typeof JSDOM): unknown => {
       const { window } = new Constructor("<select><option>a</option><option>b</option></select>");
       const xml = new Constructor("<r/>", { contentType: "application/xml" }).window;
@@ -328,12 +327,15 @@ describe("Node.cloneNode and Document.importNode", () => {
         const box = xml.document.createElementNS(XHTML, "h:input") as HTMLInputElement;
         box.type = "checkbox";
         box.checked = true;
+        box.indeterminate = true;
+        const boxCopy = box.cloneNode(false) as HTMLInputElement;
         const host = window.document.createElement("div");
         host.attachShadow({ mode: "open", clonable: true }).innerHTML = "<p>shadow</p>";
         const hostCopy = host.cloneNode(false) as Element;
         return [
           copy.selectedIndex,
-          (box.cloneNode(false) as HTMLInputElement).checked,
+          boxCopy.checked,
+          boxCopy.indeterminate,
           hostCopy.shadowRoot?.innerHTML ?? null,
         ];
       } finally {
@@ -341,7 +343,7 @@ describe("Node.cloneNode and Document.importNode", () => {
         window.close();
       }
     };
-    expect(run(JSDOM)).toEqual([0, false, "<p>shadow</p>"]);
-    expect(run(reference.JSDOM)).toEqual([0, true, null]);
+    expect(run(JSDOM)).toEqual([0, true, true, "<p>shadow</p>"]);
+    expect(run(reference.JSDOM)).toEqual([0, true, true, null]);
   });
 });

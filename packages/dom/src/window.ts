@@ -2486,8 +2486,8 @@ function cloneRawNode(node: Raw.Node): Raw.Node {
     // skip the lookups; endsWith also admits prefixed names, which keep the same interface.
     const tag = node.tagName;
     if (tag.endsWith("script") && startedScripts.has(node)) startedScripts.add(copy);
-    if (isInput(node)) copyCheckState(node, copy);
     if (tag.endsWith("input") || tag.endsWith("textarea")) {
+      copyCheckState(node, copy);
       const value = controlValues.get(node);
       if (value !== undefined) controlValues.set(copy, value);
     }
