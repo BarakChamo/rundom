@@ -120,10 +120,10 @@ export function independentLonghand(name: string, value: string): string | undef
 }
 
 /**
- * Stores one declaration through the full CSSOM and returns the resulting block text; undefined
- * when the block keeps more than its text says.
+ * The attribute text that a write leaves on a block parsed from `source`; undefined when the block
+ * keeps more than that text says.
  */
-type Store = (name: string, value: string) => string | undefined;
+type Settle = (source: string, write: InlineWrite) => string | undefined;
 // What the CSS parser stored for other values: their text, "" when invalid, or null when a lone
 // declaration does not tell. The result depends on nothing but the name and value.
 const learnedValues = new Map<string, string | null>();
@@ -133,7 +133,7 @@ const unlearnable = /^-|^all$|(?:^|-)(?:block|inline)(?:-|$)/;
 const contextual =
   /(?:url|image-set|var|env|attr|if|calc|min|max|clamp|round|mod|rem|sin|cos|tan|asin|acos|atan2?|pow|sqrt|hypot|log|exp|abs|sign|random|progress|sibling-[a-z]+)\(|\.[0-9]{5}|[0-9]e[-+]?[0-9]/i;
 
-function isBalanced(value: string): boolean {
+export function isBalanced(value: string): boolean {
   let rest = value.replace(/"[^"]*"|'[^']*'/g, "");
   // Each pass removes the innermost groups, so nesting depth bounds the passes.
   for (let previous = ""; rest !== previous;) {
@@ -143,12 +143,12 @@ function isBalanced(value: string): boolean {
   return !/["'()]/.test(rest);
 }
 
-function learnedValue(name: string, value: string, store: Store): string | undefined {
+function learnedValue(name: string, value: string, settle: Settle): string | undefined {
   if (value.length > 128 || unlearnable.test(name) || contextual.test(value)) return;
   if (!/[^\t\n\f\r ]/.test(value)) return;
   const learned = remembered(learnedValues, `${name}\0${value}`, 1024, () => {
     if (!isBalanced(value)) return null;
-    const text = store(name, value);
+    const text = settle("", { name, value, priority: "" });
     if (!text) return text ?? null;
     const prefix = `${name}: `;
     const stored = text.slice(prefix.length, -1);
@@ -232,16 +232,16 @@ let recentBlock: InlineBlock | undefined = empty;
 
 /**
  * Parses a bounded list of independent declarations. Other inputs retain the full CSSOM parser.
- * Without `store`, only values this module spells itself are recognized.
+ * Without `settle`, only values this module spells itself are recognized.
  */
-export function parseInlineBlock(source: string, store?: Store): InlineBlock | undefined {
-  if (source === recentSource && (recentBlock || !store)) return recentBlock;
+export function parseInlineBlock(source: string, settle?: Settle): InlineBlock | undefined {
+  if (source === recentSource && (recentBlock || !settle)) return recentBlock;
   if (source.length > textLimit) return;
   recentSource = source;
-  return (recentBlock = readBlock(source, store));
+  return (recentBlock = readBlock(source, settle));
 }
 
-function readBlock(source: string, store: Store | undefined): InlineBlock | undefined {
+function readBlock(source: string, settle: Settle | undefined): InlineBlock | undefined {
   const entries: [string, string][] = [];
   let cursor = 0;
   while (cursor < source.length && entries.length < limit) {
@@ -250,7 +250,7 @@ function readBlock(source: string, store: Store | undefined): InlineBlock | unde
     if (!match) return;
     const [, name, value] = match;
     if (!name || !value) return;
-    const stored = spelledValue(name, value) ?? (store && learnedValue(name, value, store));
+    const stored = spelledValue(name, value) ?? (settle && learnedValue(name, value, settle));
     if (!stored) return;
     if (entries.some(([key]) => key === name) || !isIndependent(entries, name)) return;
     entries.push([name, stored]);
@@ -276,16 +276,16 @@ function updateInlineBlock(input: {
   block: InlineBlock;
   name: string;
   value: unknown;
-  store: Store;
+  settle: Settle;
 }): InlineBlock | undefined {
-  const { block, name, value, store } = input;
+  const { block, name, value, settle } = input;
   if (typeof value !== "string") return;
   const index = block.entries.findIndex(([key]) => key === name);
   if (!value) {
     if (index >= 0) return blockOf(block.entries.toSpliced(index, 1));
     return inlineValue(block, name) === undefined ? undefined : block;
   }
-  const stored = spelledValue(name, value) ?? learnedValue(name, value, store);
+  const stored = spelledValue(name, value) ?? learnedValue(name, value, settle);
   if (stored === undefined) return;
   // An invalid value leaves the block as it is.
   if (!stored || (index >= 0 && block.entries[index]?.[1] === stored)) return block;
@@ -294,15 +294,44 @@ function updateInlineBlock(input: {
   return blockOf([...block.entries, [name, stored]]);
 }
 
+export type InlineWrite = { name: string; value: string; priority: string };
+
 type InlineAccess<Node> = {
   /** The style attribute's text; undefined while the full declaration holds more than it. */
   source(node: Node): string | undefined;
+  /** The style attribute's text, whatever the full declaration holds. */
+  attribute(node: Node): string;
   update(node: Node, text: string): void;
-  store: Store;
-  materialize(node: Node): DeclarationImplementation;
+  settle: Settle;
+  /** jsdom's own declaration block, which answers everything this module does not. */
+  block(node: Node): ReferenceBlock;
+  /** Applies one write to that block. */
+  assign(node: Node, write: InlineWrite): void;
+  /** Replaces that block as assigning `cssText` does. */
+  replace(node: Node, text: string): void;
+};
+type ReferenceBlock = {
+  readonly cssText: string;
+  readonly length: number;
+  item(index: number): string;
+  getPropertyValue(name: string): string;
+  getPropertyPriority(name: string): string;
+  removeProperty(name: string): string;
 };
 
-/** A live inline declaration backed by its element's attribute until an operation needs full CSSOM. */
+// Components write the same declarations onto the same blocks for every instance they render, so
+// the outcome of a write is remembered by the text it starts from. A write is worked out on its
+// second appearance, which keeps values that never recur (animated lengths) on the full declaration.
+const seenOnce = 0;
+const keepsMore = 1;
+type Outcome = string | typeof seenOnce | typeof keepsMore;
+const outcomes = new Map<string, Outcome>();
+const outcomeLimit = 2048;
+// These resolve against the document's base URL at the time of the write, also through a variable.
+const baseDependent =
+  /(?:url|image-set|src)\(|(?:background|image|mask|cursor|content|filter|list-style|clip-path|shape|offset|marker|fill|stroke)[a-z-]*: [^;]*var\(/i;
+
+/** A live inline declaration backed by its element's attribute until an operation needs jsdom's block. */
 export class InlineDeclaration<Node> implements DeclarationImplementation {
   readonly [index: number]: string | undefined;
   constructor(
@@ -311,41 +340,38 @@ export class InlineDeclaration<Node> implements DeclarationImplementation {
   ) {}
   private block(): InlineBlock | undefined {
     const source = this.access.source(this.node);
-    return source === undefined ? undefined : parseInlineBlock(source, this.access.store);
+    return source === undefined ? undefined : parseInlineBlock(source, this.access.settle);
+  }
+  private full(): ReferenceBlock {
+    return this.access.block(this.node);
   }
   materialize(): DeclarationImplementation {
-    return this.access.materialize(this.node);
-  }
-  /** The full declaration's reader: jsdom's own block when the parsed one cannot answer. */
-  private reader(): Pick<DeclarationImplementation, "getPropertyValue" | "getPropertyPriority"> {
-    const style = this.materialize();
-    return style.reference?.() ?? style;
+    return this;
   }
   get _length(): number {
     const block = this.block();
-    if (block && !block.hasShorthand) return block.entries.length;
-    const style = this.materialize();
-    return style.publicNames?.()?.length ?? style._length;
+    return block && !block.hasShorthand ? block.entries.length : this.full().length;
   }
   item(index: number): string | undefined {
     const block = this.block();
     if (block && !block.hasShorthand) return block.entries[index]?.[0];
-    const style = this.materialize();
-    const names = style.publicNames?.();
-    return names ? names[index] : style[index];
+    return this.full().item(index) || undefined;
   }
   get cssText(): string {
-    return this.block()?.text ?? this.materialize().cssText;
+    return this.block()?.text ?? this.full().cssText;
   }
   set cssText(value: string) {
-    const block = parseInlineBlock(value, this.access.store);
+    const block = parseInlineBlock(value, this.access.settle);
     if (block) this.access.update(this.node, block.text);
-    else this.materialize().cssText = value;
+    else this.access.replace(this.node, value);
   }
   get parentRule(): null {
     return null;
   }
-  read(name: string): string | undefined {
+  read(name: string): string {
+    return this.known(name) ?? this.full().getPropertyValue(name);
+  }
+  private known(name: string): string | undefined {
     const source = this.access.source(this.node);
     if (source === undefined) return;
     if (
@@ -354,13 +380,19 @@ export class InlineDeclaration<Node> implements DeclarationImplementation {
         (!source.includes("\\") && !/all/i.test(source) && !source.toLowerCase().includes(name)))
     )
       return "";
-    const block = parseInlineBlock(source, this.access.store);
+    const block = parseInlineBlock(source, this.access.settle);
     return block && inlineValue(block, name);
   }
+  /** Assigns a property as `style.name = value` does; false when `value` is not converted yet. */
   write(name: string, value: unknown): boolean {
+    if (typeof value !== "string") return false;
+    this.setProperty(name, value);
+    return true;
+  }
+  private edit(name: string, value: string): boolean {
     const block = this.block();
     if (!block) return false;
-    const next = updateInlineBlock({ block, name, value, store: this.access.store });
+    const next = updateInlineBlock({ block, name, value, settle: this.access.settle });
     if (next === undefined) return false;
     if (next !== block) {
       this.access.update(this.node, next.text);
@@ -369,19 +401,43 @@ export class InlineDeclaration<Node> implements DeclarationImplementation {
     }
     return true;
   }
+  /** Repeats a write whose outcome is known from another element or an earlier render. */
+  private replay(write: InlineWrite): boolean {
+    const { name, value, priority } = write;
+    const { attribute, settle, source, update } = this.access;
+    const before = attribute(this.node);
+    if (before.length + value.length > textLimit) return false;
+    if (baseDependent.test(before) || baseDependent.test(`${name}: ${value}`)) return false;
+    const key = `${name}\0${priority}\0${value}\0${before}`;
+    let outcome = outcomes.get(key);
+    if (outcome === undefined) {
+      remembered<Outcome>(outcomes, key, outcomeLimit, () => seenOnce);
+      return false;
+    }
+    if (outcome === keepsMore || source(this.node) === undefined) return false;
+    if (outcome === seenOnce) {
+      outcome = settle(before, write) ?? keepsMore;
+      outcomes.set(key, outcome);
+      if (outcome === keepsMore) return false;
+    }
+    if (outcome !== before) update(this.node, outcome);
+    return true;
+  }
   getPropertyValue(name: string): string {
-    return this.read(name) ?? this.reader().getPropertyValue(name);
+    return this.read(name);
   }
   getPropertyPriority(name: string): string {
-    return this.block() ? "" : this.reader().getPropertyPriority(name);
+    return this.block() ? "" : this.full().getPropertyPriority(name);
   }
   setProperty(name: string, value: string, priority = ""): void {
-    if (priority || !this.write(name, value)) this.materialize().setProperty(name, value, priority);
+    if (!priority && this.edit(name, value)) return;
+    const write = { name, value, priority };
+    if (!this.replay(write)) this.access.assign(this.node, write);
   }
   removeProperty(name: string): string {
-    const previous = this.read(name);
-    return previous !== undefined && this.write(name, "")
+    const previous = this.known(name);
+    return previous !== undefined && this.edit(name, "")
       ? previous
-      : this.materialize().removeProperty(name);
+      : this.full().removeProperty(name);
   }
 }

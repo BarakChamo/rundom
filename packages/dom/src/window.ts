@@ -333,15 +333,17 @@ function markScriptsInert(root: Raw.ParentNode): void {
 }
 
 /**
- * Scripts from a markup setter never run. In a template's own content they do not run when they
- * are moved out, but their copies do.
+ * Scripts from a markup setter never run. In a template's own content, or in an HTML document that
+ * runs no scripts, they do not run when they are moved out, but their copies do.
  */
 function markFragmentScripts(
   root: Raw.ParentNode,
   context: Raw.ParentNode,
   owner: Raw.Document,
 ): void {
-  const inTemplate = templateContent(context) !== undefined;
+  const copiesRun =
+    templateContent(context) !== undefined ||
+    (!xmlDocuments.has(owner) && (!documentViews.has(owner) || scriptlessDocuments.has(owner)));
   for (const node of descendants(root)) {
     if (!tree.isElementNode(node)) continue;
     const content = templateContent(node);
@@ -352,7 +354,7 @@ function markFragmentScripts(
     )
       continue;
     scriptAsyncCleared.add(node);
-    if (inTemplate) parserScripts.set(node, owner);
+    if (copiesRun) parserScripts.set(node, owner);
     else startedScripts.add(node);
   }
 }
@@ -365,7 +367,7 @@ function* optionMembers(root: Raw.Element): Generator<Raw.Element> {
     if (!entry) break;
     const { node, inGroup } = entry;
     if (!tree.isElementNode(node)) continue;
-    const name = node.namespaceURI === html.NS.HTML ? node.tagName : "";
+    const name = node.namespaceURI === html.NS.HTML ? elementLocalName(node) : "";
     if (name === "option") {
       yield node;
       continue;
@@ -569,6 +571,7 @@ type WindowSettings = {
   mayHaveMarkupRadios?: boolean;
   canKeepInitialDocumentNamesEmpty?: boolean;
   hasMarkupDetails?: boolean;
+  hasMarkupScripts?: boolean;
   frameParent?: object;
   frameElement?: object;
   embedding?: FrameEmbedding;
@@ -855,6 +858,7 @@ function inspectMarkup(markup: string) {
     // Radio types can be entity-encoded; any ampersand retains the complete initialization scan.
     mayHaveMarkupRadios: /<input[\t\n\f\r />]/i.test(markup) && /radio|&/i.test(markup),
     hasMarkupDetails: /<details[\t\n\f\r />]/i.test(markup),
+    hasMarkupScripts: /[<:]script[\t\n\f\r />]/i.test(markup),
   };
 }
 
@@ -907,6 +911,7 @@ export function createWindow(
     canKeepInitialDocumentNamesEmpty,
     mayHaveMarkupRadios: features.mayHaveMarkupRadios,
     hasMarkupDetails: features.hasMarkupDetails,
+    hasMarkupScripts: features.hasMarkupScripts,
   });
   if (needsLiveParser) {
     try {
@@ -1334,7 +1339,8 @@ const windowControls = new WeakMap<
   {
     close: () => void;
     stop: () => void;
-    navigate: (url: URL, replace?: boolean) => void;
+    /** Follows a link: navigates in a task of its own, after the click's microtasks. */
+    navigate: (url: URL) => void;
     reportError: (cause: unknown, callerStack: string) => void;
   }
 >();
@@ -1359,6 +1365,8 @@ const realmTreeOperations = new WeakMap<
       fragment: Raw.DocumentFragment,
       settings: ShadowSettings,
     ) => object;
+    /** Tracks shadow trees that arrive from another Window, whose sheets now register here. */
+    receiveShadowTrees: (trees: readonly Raw.DocumentFragment[]) => void;
     enableForeignCapabilities: () => void;
     revision: () => number;
     /** Records that a node left this Window for another, which changes its child lists. */
@@ -1422,14 +1430,16 @@ const realmTreeOperations = new WeakMap<
 function rememberCreationRealm({
   root,
   realm,
-  isForeignTransfer = false,
+  destination,
 }: {
   root: Raw.Node;
   realm: symbol;
-  isForeignTransfer?: boolean;
+  /** The Window a foreign subtree moves to. */
+  destination?: symbol;
 }): void {
   const pending = [root];
-  const creators = isForeignTransfer ? new Set([realm]) : undefined;
+  const creators = destination ? new Set([realm]) : undefined;
+  const shadows: Raw.DocumentFragment[] = [];
   // Moving a subtree preserves original prototypes, including descendants never previously exposed.
   while (pending.length) {
     const node = pending.pop();
@@ -1445,10 +1455,15 @@ function rememberCreationRealm({
     const content = templateContent(node);
     if (content) pending.push(content);
     const shadow = tree.isElementNode(node) && shadowRoots.get(node);
-    if (shadow) pending.push(shadow);
+    if (shadow) {
+      pending.push(shadow);
+      shadows.push(shadow);
+    }
   }
   if (creators)
     for (const creator of creators) realmTreeOperations.get(creator)?.enableForeignCapabilities();
+  if (destination && shadows.length)
+    realmTreeOperations.get(destination)?.receiveShadowTrees(shadows);
 }
 
 const realmWrappers = new WeakMap<symbol, (node: Raw.Node) => { nodeType: number }>();
@@ -1941,6 +1956,8 @@ const htmlWithXMLData = {
       "data" in node ? node.data : node.value,
   },
 };
+// Documents parsed with scripting disabled: DOMParser's, and those of Windows that run no scripts.
+const scriptlessDocuments = new WeakSet<Raw.Document>();
 // Without scripting, `noscript` holds elements and escaped text rather than raw text.
 function htmlSerialization(scriptingEnabled: boolean) {
   const adapted = hasXMLData() ? htmlWithXMLData : customIsValues && customElementSerialization;
@@ -2477,8 +2494,8 @@ function cloneRawNode(node: Raw.Node): Raw.Node {
     // skip the lookups; endsWith also admits prefixed names, which keep the same interface.
     const tag = node.tagName;
     if (tag.endsWith("script") && startedScripts.has(node)) startedScripts.add(copy);
-    if (isInput(node)) copyCheckState(node, copy);
     if (tag.endsWith("input") || tag.endsWith("textarea")) {
+      copyCheckState(node, copy);
       const value = controlValues.get(node);
       if (value !== undefined) controlValues.set(copy, value);
     }
@@ -2936,6 +2953,8 @@ function buildWindow(
   // Weak, so a removed host and its shadow tree can still be collected.
   let shadowTrees: WeakRef<Raw.DocumentFragment>[] = [];
   if (!sourceIsXML && !options.detachedDocument) declarativeShadowDocuments.add(source);
+  // A shared fragment document stands for a template's, which holds raw `noscript` text.
+  if (!scriptingEnabled && !options.detachedDocument) scriptlessDocuments.add(source);
   let url = options.url === undefined ? blankURL : new URL(options.url);
   const windowOrigin = options.inheritedOrigin ?? url.origin;
   const initialDocumentURL = url.href;
@@ -3259,14 +3278,13 @@ function buildWindow(
       assignedSlot,
       shadowRoot: (node) => shadowRoots.get(node),
       shadowHost: (root) => shadowHosts.get(root),
-      shadowTrees: () => {
-        const live = shadowTrees.flatMap((reference) => reference.deref() ?? []);
-        if (live.length < shadowTrees.length)
-          shadowTrees = shadowTrees.filter((reference) => reference.deref());
-        return live;
-      },
+      shadowTrees: liveShadowTrees,
       hasShadowTrees: () => shadowTrees.length !== 0,
       isConnected: (node) => isDocumentRecord(treeRoot(node, true)),
+      hasBrowsingContext: (owner) =>
+        owner === source ||
+        (isDocumentRecord(owner) &&
+          realmDocuments.get(documentRealms.get(owner) ?? token) === owner),
       styleScope,
       viewport: mediaEnvironment,
       colorSchemes,
@@ -3525,12 +3543,12 @@ function buildWindow(
           const isXML = xmlDocuments.has(node);
           const markup = isXML
             ? serializeXML(node.childNodes)
-            : serialize(node, htmlSerialization(runsScripts(ownerRecord(node))));
+            : serialize(node, htmlSerialization(holdsRawNoscript(ownerRecord(node))));
           return { markup, isXML };
         },
         parseDocument({ markup, ...settings }) {
           try {
-            const record = parseInertDocument(markup, settings);
+            const record = parseInertDocument(markup, settings, { scriptingEnabled });
             return settings.isXML
               ? new XMLDocument(token, record, settings)
               : new Document(token, record, settings);
@@ -3705,6 +3723,13 @@ function buildWindow(
   realmDocuments.set(token, source);
   realmTreeOperations.set(token, {
     enableForeignCapabilities,
+    receiveShadowTrees(trees) {
+      const known = new Set(liveShadowTrees());
+      for (const root of trees) {
+        if (!known.has(root)) shadowTrees.push(new WeakRef(root));
+        shadowSheetsChanged(root);
+      }
+    },
     installShadowRoot: (host, fragment, settings) =>
       installShadowRoot(wrapElement(host), host, fragment, settings),
     documentFactory: intrinsicDocumentFactory,
@@ -5263,10 +5288,11 @@ function buildWindow(
     if (hasFormLifecycleCallbacks) refreshCustomFormLifecycle([target, ...removed]);
   }
 
-  /** Only the page's own document runs scripts, and so holds `noscript` content as text. */
-  const runsScripts = (owner: Raw.Document) => scriptingEnabled && owner === source;
-  const fragmentParsing = (owner: Raw.Document) =>
-    runsScripts(owner) ? liveParsing : inertParsing;
+  /** Whether the document's `noscript` holds text, as it also does in documents scripts create. */
+  const holdsRawNoscript = (owner: Raw.Document) => !scriptlessDocuments.has(owner);
+  /** A template's markup belongs to its content's document, which a script creates. */
+  const fragmentParsing = (owner: Raw.Document, context: Raw.ParentNode) =>
+    holdsRawNoscript(owner) || templateContent(context) ? liveParsing : inertParsing;
 
   function parseElementMarkup(context: Raw.Element, markup: string) {
     const owner = ownerRecord(context);
@@ -5278,7 +5304,7 @@ function buildWindow(
       : parseHTMLReplacement({
           context,
           markup,
-          options: detailsParserOptions(markup, fragmentParsing(owner)),
+          options: detailsParserOptions(markup, fragmentParsing(owner, context)),
         });
     setOwner(fragment, owner);
     const realm = documentRealms.get(owner) ?? token;
@@ -5311,7 +5337,7 @@ function buildWindow(
     const content = parseOwnedHTMLFragment({
       context,
       markup,
-      options: detailsParserOptions(markup, fragmentParsing(owner)),
+      options: detailsParserOptions(markup, fragmentParsing(owner, context)),
     });
     setOwner(content, owner);
     const realm = documentRealms.get(owner) ?? token;
@@ -5360,7 +5386,7 @@ function buildWindow(
       : parseOwnedHTMLFragment({
           context,
           markup,
-          options: detailsParserOptions(markup, fragmentParsing(ownerRecord(record))),
+          options: detailsParserOptions(markup, fragmentParsing(ownerRecord(record), context)),
         });
     markFragmentScripts(fragment, context, ownerRecord(record));
     startImagesIn(fragment);
@@ -5760,7 +5786,7 @@ function buildWindow(
         rememberCreationRealm({
           root: member,
           realm: creationRealm(member) === token ? priorRealm : creationRealm(member),
-          isForeignTransfer: true,
+          destination: token,
         });
         if (member.parentNode) realmTreeOperations.get(priorRealm)?.remove(member);
       } else if (member.parentNode) {
@@ -7041,7 +7067,7 @@ function buildWindow(
     }
     if (!namespace && (name === "src" || name === "async") && attribute(record, name) !== null) {
       if (name === "async" && oldValue === null) scriptAsyncCleared.add(record);
-      if (name === "src" && options.runScripts === "dangerously" && connected(record))
+      if (name === "src" && options.runScripts === "dangerously" && isScriptElement(record))
         activateInsertedScript(record);
     }
     if (
@@ -7105,7 +7131,7 @@ function buildWindow(
       // A removal reports the removed attribute, whose value is the old one.
       syncInlineStyle(record, attribute(record, name) === oldValue);
       if (attr.value !== oldValue && /(?:url|image-set|var)\(/i.test(attr.value))
-        styles().captureInlineBase(record);
+        styles().captureInlineBase(record, true);
     }
     if (!namespace && name === "media") styleBinding?.syncSheetMedia(record);
     if (
@@ -7170,21 +7196,24 @@ function buildWindow(
           enforceDetailsGroup(record, false);
         }
       }
-      if (record.tagName === "option" && name === "selected" && !optionStates.get(record)?.dirty) {
-        optionStates.delete(record);
-        optionSelectionRevision++;
-        updateOptionSelection(record, attribute(record, "selected") !== null);
-      }
-      if (record.tagName === "select" && (name === "multiple" || name === "size")) {
-        // Without `multiple` only the first selected option stays, even a disabled one.
-        if (name === "multiple" && attribute(record, "multiple") === null)
-          for (const option of [...optionMembers(record)].filter(optionSelected).slice(1))
-            setOptionSelected(option, false);
-        normalizeSelection(record, selectMembers(record));
-      }
-      if (name === "disabled" && (record.tagName === "option" || record.tagName === "optgroup")) {
-        const select = optionSelect(record);
-        if (select) normalizeSelection(select, selectMembers(select));
+      if (name === "selected" || name === "multiple" || name === "size" || name === "disabled") {
+        const tag = elementLocalName(record);
+        if (tag === "option" && name === "selected" && !optionStates.get(record)?.dirty) {
+          optionStates.delete(record);
+          optionSelectionRevision++;
+          updateOptionSelection(record, attribute(record, "selected") !== null);
+        }
+        if (tag === "select" && (name === "multiple" || name === "size")) {
+          // Without `multiple` only the first selected option stays, even a disabled one.
+          if (name === "multiple" && attribute(record, "multiple") === null)
+            for (const option of [...optionMembers(record)].filter(optionSelected).slice(1))
+              setOptionSelected(option, false);
+          normalizeSelection(record, selectMembers(record));
+        }
+        if (name === "disabled" && (tag === "option" || tag === "optgroup")) {
+          const select = optionSelect(record);
+          if (select) normalizeSelection(select, selectMembers(select));
+        }
       }
     }
     if (
@@ -8094,7 +8123,7 @@ function buildWindow(
             requireWellFormed: true,
             DOMException,
           })
-        : serialize(record, htmlSerialization(runsScripts(ownerRecord(record))));
+        : serialize(record, htmlSerialization(holdsRawNoscript(ownerRecord(record))));
     }
     set innerHTML(value: string | null) {
       const record = element(this);
@@ -8160,7 +8189,7 @@ function buildWindow(
         : parseOwnedHTMLFragment({
             context,
             markup,
-            options: detailsParserOptions(markup, fragmentParsing(ownerRecord(target))),
+            options: detailsParserOptions(markup, fragmentParsing(ownerRecord(target), context)),
           });
       markFragmentScripts(fragment, context, ownerRecord(target));
       startImagesIn(fragment);
@@ -8173,7 +8202,7 @@ function buildWindow(
       const record = element(this);
       return xmlDocumentFor(record)
         ? serializeXML([record], { requireWellFormed: true, DOMException })
-        : serializeOuter(record, htmlSerialization(runsScripts(ownerRecord(record))));
+        : serializeOuter(record, htmlSerialization(holdsRawNoscript(ownerRecord(record))));
     }
     set outerHTML(value: string | null) {
       replaceMarkup(element(this), value === null ? "" : domString(value));
@@ -10176,13 +10205,6 @@ function buildWindow(
         return;
       }
       return constructHTMLElement(HTMLElement, new.target);
-    }
-    get innerText(): string {
-      // A headless document uses the descendant-text fallback for unrendered elements.
-      return this.textContent ?? "";
-    }
-    set innerText(value: string | null) {
-      replaceChildren(element(this), renderedTextChildren(value));
     }
     get outerText(): string {
       return this.textContent ?? "";
@@ -16639,10 +16661,10 @@ function buildWindow(
       }
     }
     if (!includeSerializable && !roots.size)
-      return serialize(node, htmlSerialization(runsScripts(ownerRecord(node))));
+      return serialize(node, htmlSerialization(holdsRawNoscript(ownerRecord(node))));
 
     return serialize(node, {
-      scriptingEnabled: runsScripts(ownerRecord(node)),
+      scriptingEnabled: holdsRawNoscript(ownerRecord(node)),
       treeAdapter: {
         ...(hasXMLData() ? htmlWithXMLData : customElementSerialization).treeAdapter,
         getChildNodes(parent) {
@@ -16724,7 +16746,7 @@ function buildWindow(
       const record = raw(this) as Raw.DocumentFragment;
       return xmlDocumentFor(record)
         ? serializeXML(record.childNodes, { requireWellFormed: true, DOMException })
-        : serialize(record, htmlSerialization(runsScripts(ownerRecord(record))));
+        : serialize(record, htmlSerialization(holdsRawNoscript(ownerRecord(record))));
     }
     set innerHTML(value: string | null) {
       const record = raw(this) as Raw.DocumentFragment;
@@ -17337,20 +17359,31 @@ function buildWindow(
           ? candidate
           : tree.createElement("body", html.NS.HTML, []);
       const text = domString(markup);
+      const owner = ownerRecord(node);
       const fragment = xmlDocumentFor(node)
         ? parseXMLFragment({ context: candidate, markup: text, url: url.href, DOMException })
         : parseOwnedHTMLFragment({
             context,
             markup: text,
-            options: detailsParserOptions(text, fragmentParsing(ownerRecord(node))),
+            options: detailsParserOptions(text, fragmentParsing(owner, context)),
           });
-      return initializeCopiedTree(fragment, ownerRecord(node)) as DocumentFragment;
+      const canRun = scriptingEnabled && owner === source;
+      // Element names are literal source text, so other markup needs no walk.
+      for (const child of /script/i.test(text) ? descendants(fragment) : []) {
+        if (!tree.isElementNode(child) || !isScriptElement(child)) continue;
+        scriptAsyncCleared.add(child);
+        // Without scripting the parser keeps the script, so inserting it elsewhere never runs it.
+        if (!canRun) parserScripts.set(child, owner);
+      }
+      return initializeCopiedTree(fragment, owner) as DocumentFragment;
     }
   }
 
   class Selection {
     #range: Range | null = null;
     #backward = false;
+    /** Whether script holds the current range. */
+    #isShared = true;
 
     constructor(key: symbol) {
       if (key !== token) throw new TypeError("Illegal constructor");
@@ -17410,18 +17443,31 @@ function buildWindow(
       const backward = (comparePoints(anchor, focus) ?? 0) > 0;
       const start = backward ? focus : anchor;
       const end = backward ? anchor : focus;
-      this.#associate(new Range(token, start, end), backward);
+      const points = this.#range && !this.#isShared && rangePoints.get(this.#range);
+      if (!points) {
+        this.#associate(new Range(token, start, end), backward);
+        this.#isShared = false;
+        return;
+      }
+      // Script never saw this range, so moving it cannot be told from replacing it.
+      const turned = this.#backward !== backward;
+      this.#backward = backward;
+      setRangePoints(points, start, end);
+      if (turned) this.#notifyChange();
     }
     getRangeAt(index: number): Range {
       if (arguments.length === 0) throw new TypeError("A range index is required");
       if (Number(index) >>> 0 !== 0 || !this.#range)
         throw new DOMException("Invalid range index", "IndexSizeError");
+      this.#isShared = true;
       return this.#range;
     }
     addRange(range: Range): void {
       const points = rangePoints.get(range);
       if (!points) throw new TypeError("Expected a Range");
-      if (!this.#range && treeRoot(points.start.node) === source) this.#associate(range);
+      if (this.#range || treeRoot(points.start.node) !== source) return;
+      this.#isShared = true;
+      this.#associate(range);
     }
     removeRange(range: Range): void {
       if (!rangePoints.has(range)) throw new TypeError("Expected a Range");
@@ -17560,7 +17606,7 @@ function buildWindow(
     return (
       attribute(option, "disabled") !== null ||
       (parent?.namespaceURI === html.NS.HTML &&
-        parent.tagName === "optgroup" &&
+        elementLocalName(parent) === "optgroup" &&
         attribute(parent, "disabled") !== null)
     );
   }
@@ -17568,9 +17614,9 @@ function buildWindow(
   function optionSelect(option: Raw.Element): Raw.Element | null {
     for (let parent = parentElementRecord(option); parent; parent = parentElementRecord(parent)) {
       if (parent.namespaceURI !== html.NS.HTML) continue;
-      if (parent.tagName === "select") return parent;
-      if (parent.tagName === "option" || parent.tagName === "datalist" || parent.tagName === "hr")
-        break;
+      const name = elementLocalName(parent);
+      if (name === "select") return parent;
+      if (name === "option" || name === "datalist" || name === "hr") break;
     }
     return null;
   }
@@ -17951,7 +17997,7 @@ function buildWindow(
     const fragment = tree.createDocumentFragment();
     for (let index = 0; index < count; index++) {
       const option = tree.createElement("option", html.NS.HTML, []);
-      if (realm !== token) rememberCreationRealm({ root: option, realm, isForeignTransfer: true });
+      if (realm !== token) rememberCreationRealm({ root: option, realm, destination: realm });
       tree.appendChild(fragment, option);
     }
     const handle = owned(new DocumentFragment(token, fragment), owner);
@@ -18390,7 +18436,11 @@ function buildWindow(
 
   /** Parses written markup into a document that runs no scripts and loads nothing. */
   function inertDocumentWriter(owner: Raw.Document): MarkupWriter {
-    const settings = detailsParserOptions("", parserFormOptions("", inertParsing, true), true);
+    const settings = detailsParserOptions(
+      "",
+      parserFormOptions("", fragmentParsing(owner, owner), true),
+      true,
+    );
     const parser = new Parser<Raw.DefaultTreeAdapterMap>(
       { ...settings, treeAdapter: liveParserAdapter(settings.treeAdapter ?? tree, () => true) },
       owner,
@@ -18886,7 +18936,7 @@ function buildWindow(
         encoding: "UTF-8",
         url: "about:blank",
       };
-      const record = parseInertDocument(`${markup}`, settings, true);
+      const record = parseInertDocument(`${markup}`, settings, { declarativeShadows: true });
       return new Document(token, record, settings);
     }
 
@@ -19293,7 +19343,11 @@ function buildWindow(
       const destinationRealm = documentRealms.get(owner) ?? token;
       if (previousRealm !== destinationRealm) {
         realmTreeOperations.get(previousRealm)?.structureChanged();
-        rememberCreationRealm({ root: record.node, realm: record.realm, isForeignTransfer: true });
+        rememberCreationRealm({
+          root: record.node,
+          realm: record.realm,
+          destination: destinationRealm,
+        });
       }
       const attributeOwner = attrOwners?.get(node);
       if (attributeOwner) {
@@ -19593,27 +19647,27 @@ function buildWindow(
   function parseInertDocument(
     markup: string,
     settings: DetachedDocumentSettings,
-    allowDeclarativeShadows = false,
+    { declarativeShadows = false, scriptingEnabled = false } = {},
   ): Raw.Document {
+    const parsing = scriptingEnabled ? liveParsing : inertParsing;
     // Recurring markup may reuse a private recipe unless parser callbacks or shadows observe the tree.
     const recurring =
       !settings.isXML &&
-      detailsParserOptions(markup, inertParsing) === inertParsing &&
-      !(allowDeclarativeShadows && /shadowrootmode/i.test(markup));
+      detailsParserOptions(markup, parsing) === parsing &&
+      !(declarativeShadows && /shadowrootmode/i.test(markup));
     const record = settings.isXML
       ? tree.createDocument()
       : recurring
-        ? parseRecurringHTML(markup, inertParsing)
+        ? parseRecurringHTML(markup, parsing)
         : parse(
             markup,
-            withRawTreeAdapter(
-              detailsParserOptions(markup, parserFormOptions(markup, inertParsing)),
-            ),
+            withRawTreeAdapter(detailsParserOptions(markup, parserFormOptions(markup, parsing))),
           );
     if (settings.isXML) parseXML({ document: record, markup, url: settings.url });
+    if (!scriptingEnabled) scriptlessDocuments.add(record);
     // HTML element names are literal source text, so markup without "script" has no script element.
-    if (settings.isXML || /script/i.test(markup)) markScriptsInert(record);
-    if (allowDeclarativeShadows) {
+    if (settings.isXML || /script/i.test(markup)) prepareInertScripts(record);
+    if (declarativeShadows) {
       declarativeShadowDocuments.add(record);
       if (/shadowrootmode/i.test(markup)) {
         for (const shadow of materializeParsedShadows(record)) reconcileSlots(shadow);
@@ -19983,7 +20037,7 @@ function buildWindow(
       session.history.replaceState(null, "", next.href);
       session.cancelTraversal();
     } else session.history.pushState(null, "", next.href);
-    timers.setTimeout(() => dispatchHistoryEvents(null, previous, next));
+    queueTask(() => dispatchHistoryEvents(null, previous, next));
     updateTargetElement();
     revealTarget();
   }
@@ -22389,7 +22443,7 @@ function buildWindow(
       if (!options.frameElement) closeWindow();
     },
     stop: stopWindow,
-    navigate: navigateLocation,
+    navigate: (next) => queueTask(() => navigateLocation(next)),
     reportError: reportRuntimeError,
   });
   const embeddingFrame = options.frameElement && nodeRecord(options.frameElement)?.node;
@@ -22671,6 +22725,19 @@ function buildWindow(
     });
   }
 
+  /**
+   * Prepares the scripts of a parsed document that runs none. A script that is complete never runs;
+   * page code may still complete the others and insert them elsewhere.
+   */
+  function prepareInertScripts(root: Raw.Document): void {
+    for (const node of descendants(root)) {
+      if (!tree.isElementNode(node) || !isScriptElement(node)) continue;
+      scriptAsyncCleared.add(node);
+      parserScripts.set(node, root);
+      void startScript(node);
+    }
+  }
+
   function trackResource(
     pending: Promise<void> | undefined,
     phase: "parser" | "stylesheet" | "load" = "parser",
@@ -22921,12 +22988,36 @@ function buildWindow(
     request?.abort.abort();
   }
 
+  /** Whether removing the subtree can remove a sheet owner, in it or in a shadow tree it hosts. */
+  function mayHoldSheetOwner(root: Raw.Element): boolean {
+    if (!hasShadowRoots) return containsSheetOwner(root);
+    if (!root.childNodes.length && !shadowRoots.has(root)) return isSheetOwner(root);
+    // Only a recorded summary covers shadow trees.
+    const summary = subtreeSummary(root);
+    return summary === undefined || (summary & SubtreeKind.sheetOwner) !== 0;
+  }
+
+  /** Forgets the sheets collected from a shadow tree that the document's own changes do not name. */
+  function shadowSheetsChanged(root: Raw.Node): void {
+    stylesheetDiscoveryRevision++;
+    styleBinding?.invalidateSheetMembership(root);
+  }
+
+  function liveShadowTrees(): Raw.DocumentFragment[] {
+    const live = shadowTrees.flatMap((reference) => reference.deref() ?? []);
+    if (live.length < shadowTrees.length)
+      shadowTrees = shadowTrees.filter((reference) => reference.deref());
+    return live;
+  }
+
   function disconnectResourcesIn(root: Raw.ChildNode): void {
     // A style element that returns gets a new sheet, without the edits scripts made to the old one.
-    // shortcut: a style inside a shadow tree keeps its sheet when its host moves; walk shadow trees here if pages notice.
-    if (styleBinding && isRawElement(root) && containsSheetOwner(root)) {
-      invalidateStyleSource(root);
-      for (const node of descendants(root)) if (isRawElement(node)) invalidateStyleSource(node);
+    if (styleBinding && isRawElement(root) && mayHoldSheetOwner(root)) {
+      for (const node of shadowIncludingElements(root)) {
+        if (!invalidateStyleSource(node) || !hasShadowRoots) continue;
+        const holder = treeRoot(node);
+        if (shadowHosts.has(holder)) shadowSheetsChanged(holder);
+      }
     }
     if ((!frameStates.size && !linkRequests) || !isRawElement(root)) return;
     let frameRemoved = false;
@@ -23163,7 +23254,13 @@ function buildWindow(
   const insertionScanner = createSubtreeScanner();
   const insertionKinds =
     SubtreeKind.input | SubtreeKind.sheetOwner | SubtreeKind.frameOrScript | SubtreeKind.meta;
+  // An inert document prepares its scripts, which then never run.
+  const inertInsertionKinds = SubtreeKind.input | SubtreeKind.frameOrScript;
   const detachedInsertionKinds = SubtreeKind.input;
+  function insertionKindsIn(root: Raw.Node): number {
+    if (root === source) return insertionKinds;
+    return isDocumentRecord(root) ? inertInsertionKinds : detachedInsertionKinds;
+  }
   const insertionVisits: Raw.Element[] = [];
 
   function pushInsertedChildren(
@@ -23302,8 +23399,7 @@ function buildWindow(
     const pending: Raw.Element[] = [];
     // Only recorded subtrees can be skipped, so a detached parent is resolved on first need.
     let kinds = 0;
-    const resolveKinds = () =>
-      (kinds ||= treeRoot(parent, true) === source ? insertionKinds : detachedInsertionKinds);
+    const resolveKinds = () => (kinds ||= insertionKindsIn(treeRoot(parent, true)));
     const relevant = (summary: number) => (summary & resolveKinds()) !== 0;
     // No author code runs between this walk and recording, so the visited tree stays fixed.
     const visited = insertionVisits;
@@ -23324,7 +23420,8 @@ function buildWindow(
         if (shadow) pushInsertedChildren(pending, shadow.childNodes, relevant);
         if (insertedElementIsCheckedRadio(node)) checked.push(node);
         const inline = node.attrs.length ? attribute(node, "style") : null;
-        if (inline && /(?:url|image-set|var)\(/i.test(inline)) styles().captureInlineBase(node);
+        if (inline && /(?:url|image-set|var)\(/i.test(inline))
+          styles().captureInlineBase(node, false);
         if (node.tagName === "style" || node.tagName === "link") hasStyles = true;
         if (node.tagName === "meta") pageSchemesStale = true;
         if (isFrame(node) || (scriptsEnabled && elementLocalName(node) === "script"))
@@ -23335,7 +23432,7 @@ function buildWindow(
     // carry no entry, which keeps leaf appends free of the root walk.
     const recordable =
       visited.length > 1 || (visited[0] !== undefined && leafKinds(visited[0]) === undefined);
-    if (recordable && resolveKinds() === detachedInsertionKinds) recordInsertedSummaries(visited);
+    if (recordable && resolveKinds() !== insertionKinds) recordInsertedSummaries(visited);
     visited.length = 0;
     // Snapshot checked defaults across every root before normalization changes a later root.
     for (const node of checked) setChecked(node, true);
@@ -23344,7 +23441,6 @@ function buildWindow(
     // Only a script parent can be prepared, which requires scripting.
     if (scriptParent) activateInsertedScript(scriptParent);
     for (const node of active) {
-      if (!connected(node)) continue;
       if (isFrame(node)) startFrame(node);
       else activateInsertedScript(node);
     }
@@ -23433,9 +23529,11 @@ function buildWindow(
           tree.isElementNode(node) &&
           /(?:url|image-set|var)\(/i.test(attribute(node, "style") ?? "")
         )
-          styles().captureInlineBase(node, parsedBase?.(node));
+          styles().captureInlineBase(node, false, parsedBase?.(node));
       }
     }
+    if (!didFinishInitialInput && options.hasMarkupScripts && !scriptingEnabled)
+      prepareInertScripts(source);
     didFinishInitialInput = true;
     advanceRevision({ namesChanged: !keepsEmptyNames });
     if (url.hash) updateTargetElement();

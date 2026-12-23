@@ -116,3 +116,105 @@ describe("inline style writes", () => {
     },
   );
 });
+
+type Styled = InstanceType<InstanceType<typeof JSDOM>["window"]["HTMLElement"]>;
+
+/** Applies `steps` to one element per engine, and returns what script and the cascade see after each. */
+function replay(steps: readonly ((element: Styled) => void)[], reads: readonly string[]) {
+  return [JSDOM, reference.JSDOM].map((Constructor) => {
+    const { window } = new Constructor(
+      '<head><base href="https://a.test/"></head><style>:root{--n:3px;--u:url(r.png)}</style><body>',
+    );
+    const seen: unknown[] = [];
+    // Every outcome is worked out on its second appearance and remembered from the third.
+    for (let round = 0; round < 3; round++) {
+      const element = window.document.createElement("div") as Styled;
+      window.document.body!.append(element);
+      for (const step of steps) {
+        step(element);
+        const { style } = element;
+        const computed = window.getComputedStyle(element);
+        seen.push([
+          element.getAttribute("style"),
+          Array.from(style as Iterable<string>, (name) => [
+            name,
+            style.getPropertyValue(name),
+            style.getPropertyPriority(name),
+          ]),
+          reads.map((name) => computed.getPropertyValue(name)),
+        ]);
+      }
+    }
+    window.close();
+    return seen;
+  });
+}
+
+describe("inline writes that need jsdom's own block", () => {
+  it.each<[string, readonly [string, string, string?][], readonly string[]]>([
+    ["a calculation on a border side", [["border-top", "calc(1px + 2px)"]], ["border-top-width"]],
+    ["spacing inside env()", [["border-top", "env(x, 1px)"]], ["border-top-width"]],
+    ["a negative border calculation", [["border", "calc(-5px)"]], ["border-top-width"]],
+    ["an important background", [["background", "url(a.png)", "important"]], ["background-image"]],
+    ["a unitless background position", [["background", "0"]], ["background-position"]],
+    ["overflow axes", [["overflow-x", "hidden"], ["overflow-y", "auto"]], ["overflow"]], // prettier-ignore
+    ["a pending shorthand and a part", [["margin-top", "1px"], ["margin", "var(--n)"], ["margin-top", "2px"]], ["margin-top", "margin-left"]], // prettier-ignore
+    ["a shadow beside a pending shorthand", [["box-shadow", "0 1px 2px red"], ["size", "env(x, 1px)"]], ["box-shadow", "width"]], // prettier-ignore
+    ["a display type its text shortens", [["display", "block math"]], ["display"]],
+    ["a flow-relative reset", [["margin-left", "3px"], ["margin-inline-start", "inherit"]], ["margin-left"]], // prettier-ignore
+    ["spacing around var()", [["--a", "0  calc(1px * var(--n)) , red"]], ["--a"]],
+    ["a rejected write", [["font-size", "calc(1px + 2px)"], ["font-size", "2px 3px"]], ["font-size"]], // prettier-ignore
+  ])("should match jsdom for %s", (_label, writes, reads) => {
+    // Given: one element per engine
+    // When: the writes are applied to a new element three times
+    const [candidate, expected] = replay(
+      writes.map(
+        ([name, value, priority]) =>
+          (element: Styled) =>
+            element.style.setProperty(name, value, priority),
+      ),
+      reads,
+    );
+    // Then: text, longhands and computed values agree after each write
+    expect(candidate).toEqual(expected);
+  });
+
+  it("should resolve each URL against the base it was written under", () => {
+    // Given: writes and attribute texts holding URLs, directly and through a variable
+    const rebase = (host: string) => (element: Styled) =>
+      element.ownerDocument!.querySelector("base")!.setAttribute("href", `https://${host}.test/`);
+    // When: the document's base changes between them, before anything reads the style
+    const [candidate, expected] = replay(
+      [
+        rebase("b"),
+        (element) => {
+          element.setAttribute("style", "background-image: url(a.png); --x: var(--u)");
+          rebase("c")(element);
+        },
+        (element) => element.style.setProperty("list-style-image", "url(l.png)"),
+        (element) => {
+          element.style.cssText = "background-image: var(--u); border-image-source: url(b.png)";
+          rebase("d")(element);
+        },
+      ],
+      ["background-image", "list-style-image", "border-image-source"],
+    );
+    // Then: computed URLs agree
+    expect(candidate).toEqual(expected);
+  });
+
+  it("should read current computed styles after inline writes elsewhere and on the element", () => {
+    // Given: a sheet, two unrelated elements, and a computed style read from one
+    const { window } = new JSDOM("<style>p{color:rgb(1, 2, 3)}</style><p></p><i></i>");
+    const [paragraph, other] = [...window.document.body!.children] as Styled[];
+    const computed = window.getComputedStyle(paragraph!);
+    expect(computed.color).toBe("rgb(1, 2, 3)");
+    // When: the other element's style changes, then the paragraph's own
+    other!.style.setProperty("width", "var(--x)");
+    const unrelated = computed.color;
+    paragraph!.style.setProperty("color", "blue");
+    // Then: each read is current
+    expect([unrelated, computed.color]).toEqual(["rgb(1, 2, 3)", "rgb(0, 0, 255)"]);
+    window.close();
+  });
+});

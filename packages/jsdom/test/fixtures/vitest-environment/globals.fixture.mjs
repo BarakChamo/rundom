@@ -77,6 +77,18 @@ describe("Window globals in a test file", () => {
     expect(shape("innerWidth").kind).toBe("accessor");
   });
 
+  it("keeps Node's crypto and lets a test stub the document", async () => {
+    // Given: Node's Web Crypto, which the Window itself lacks
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("a"));
+    expect(digest.byteLength).toBe(32);
+    // When: a test replaces the document
+    vi.stubGlobal("document", undefined);
+    // Then: the stub holds until it is removed
+    expect(typeof document).toBe("undefined");
+    vi.unstubAllGlobals();
+    expect(document.body.localName).toBe("body");
+  });
+
   it("keeps Window globals out of Object.keys", () => {
     // Given: Window globals installed on the test global
     // When: enumerable own keys are listed

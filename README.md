@@ -34,6 +34,10 @@ These are median end-to-end times with one test worker on Node.js 24 and Apple M
 
 The [full benchmark report](docs/real-project-benchmarks-direct-css.md) gives the results across 11 projects, test counts and methodology. The [performance laboratory](docs/performance-lab.md) also provides a separate parallel-worker benchmark.
 
+### Large Vitest suites
+
+Reusing workers saves more than any DOM can. With RunDOM's Vitest environment and `pool: "vmThreads"`, Element Plus's 2,791 tests finish in 9.5 s against 24.8 s on jsdom in Vitest's default pool, with the same results. Most of that comes from the pool; the environment keeps tests from breaking in it. [Set it up](docs/vitest-preset.md#reuse-workers-with-a-vm-pool)
+
 ## Develop and test RunDOM
 
 | Command                             | Use                                                                                         |

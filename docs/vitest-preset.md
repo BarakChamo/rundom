@@ -23,8 +23,7 @@ export default defineConfig({
 });
 ```
 
-Use the `forks` or `threads` pool. The environment has no `setupVM`, so `vmForks` and `vmThreads` reject it;
-those pools never populate globals and keep using the built-in environment. On Windows, Vitest only treats a
+It works in all four pools; see below for the VM pools, which save the most time. On Windows, Vitest only treats a
 name as a path when it starts with `.` or `/`, so pass a relative path such as
 `./node_modules/@run-dom/jsdom/src/vitest-environment.mjs`.
 
@@ -56,7 +55,48 @@ first read, so a test that replaces `jsdom.window.someMethod` directly before fi
 replacement through the global.
 
 `test/vitest-environment.test.ts` pins these rules, running `test/fixtures/vitest-environment` under both
-environments in the `forks` and `threads` pools.
+environments in the `forks` and `threads` pools, and the VM pools' globals against those of `forks`.
+
+## Reuse workers with a VM pool
+
+In a large suite most of the time goes into starting over for each test file: a new process, the test runner, the
+framework. Vitest's `vmThreads` and `vmForks` pools keep the worker and give each file a new global scope.
+
+```ts
+export default defineConfig({
+  test: {
+    pool: "vmThreads",
+    environment: fileURLToPath(import.meta.resolve("@run-dom/jsdom/vitest-environment")),
+  },
+});
+```
+
+Whole suites, four workers, mean of two alternating runs (2026-12-23, Apple M4, Node 24.22.3). CPU is user plus
+system time.
+
+| Suite                     |    jsdom, `forks` |  RunDOM, `forks` | jsdom, `vmThreads`         | RunDOM environment, `vmThreads` |
+| ------------------------- | ----------------: | ---------------: | -------------------------- | ------------------------------: |
+| Radix, 1,338 tests        |   7.9 s, 32 CPU s |  5.8 s, 22 CPU s | 5.1 s, 13 CPU s, 1 broken  |                 4.9 s, 13 CPU s |
+| Element Plus, 2,791 tests | 24.8 s, 119 CPU s | 17.2 s, 84 CPU s | 10.0 s, 44 CPU s, 1 broken |                 9.5 s, 42 CPU s |
+
+"Broken" counts tests that pass in `forks` and fail in the VM pool. Most of the saving is the pool's: in `vmThreads`
+RunDOM is about 5% ahead of jsdom. What the environment adds is that the pool can be used at all. Vitest's built-in
+environment runs VM tests inside the Window, where Node's `crypto.subtle` is missing and `document` cannot be
+stubbed. On Excalidraw (3,246 tests) that breaks 80 tests that pass in `forks`. This environment gives each file a
+plain realm with Node's globals and installs the Window's on it, as in the other pools; on all three suites the same
+tests then pass and fail as in `forks`. Timers a file leaves behind are cancelled when it ends.
+
+Before switching a project, run its suite once in each pool and compare. Known limits:
+
+- Vitest 4.1 or later. Vitest 3 keeps the first file's connection when it loads a custom environment in a reused
+  worker, so the second file waits forever.
+- Values made by Node itself come from another realm, so `error instanceof Error` is false for an error thrown by
+  `node:fs`. This is true of every VM pool.
+- VM pools hold more memory, because a finished file's modules are freed late. Element Plus
+  peaked at 6.0 GB with four `vmThreads` workers, on jsdom at 6.3 GB. Vitest's `vmMemoryLimit` recycles workers.
+- Excalidraw used less CPU in the VM pool (154 against 202 s) but took longer to finish (92 against 46 s): its
+  Vitest 3.0.6 sat idle for about 50 s after the last test, with the built-in environment too. That run needed the
+  Vitest 3 fault above patched.
 
 ## Process settings
 
@@ -65,7 +105,7 @@ environments in the `forks` and `threads` pools.
 | Node compile cache                          | `NODE_COMPILE_CACHE=node_modules/.cache/node-compile vitest`      | Worker threads and forks inherit it; Vitest flushes each worker's cache on stop. Vitest drops it in forks when V8 coverage is on; do not set it for threads with V8 coverage. |
 | 16 MiB young-generation semi-space, forks   | `test: { pool: "forks", execArgv: ["--max-semi-space-size=16"] }` | Applies per child process.                                                                                                                                                    |
 | 16 MiB young-generation semi-space, threads | `NODE_OPTIONS=--max-semi-space-size=16 vitest`                    | V8 heap flags are per process; `execArgv` on the `threads` pool has no effect on RSS.                                                                                         |
-| Pool                                        | Keep the project's pool                                           | `forks` and `threads` measured within noise of each other here.                                                                                                               |
+| Pool                                        | `vmThreads` or `vmForks` if the suite passes there                | See above. `forks` and `threads` measured within noise of each other here.                                                                                                    |
 
 ## Measurements
 

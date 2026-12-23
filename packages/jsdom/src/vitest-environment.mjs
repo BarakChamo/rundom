@@ -7,6 +7,7 @@
 // and Request/URL compatibility classes below are copied.
 import { createRequire } from "node:module";
 import { URL as NodeURL } from "node:url";
+import { constants, createContext } from "node:vm";
 
 // Vitest 5.1.0 `LIVING_KEYS` followed by `OTHER_KEYS`.
 const KEYS = [
@@ -432,66 +433,146 @@ function createCompatURL(utils) {
   return URL;
 }
 
+/** Creates the Window for one test file and installs it on `global`; returns the teardown. */
+function installWindow(global, { jsdom = {} }) {
+  const NodeFormData = globalThis.FormData;
+  const NodeBlob = globalThis.Blob;
+  const NodeRequest = globalThis.Request;
+  const api = require("../dist/jsdom.cjs");
+  const { JSDOM, VirtualConsole } = api;
+  const {
+    html = "<!DOCTYPE html>",
+    userAgent,
+    url = "http://localhost:3000",
+    contentType = "text/html",
+    pretendToBeVisual = true,
+    includeNodeLocations = false,
+    runScripts = "dangerously",
+    resources,
+    console = false,
+    cookieJar = false,
+    ...restOptions
+  } = jsdom;
+  let virtualConsole;
+  if (console && globalThis.console) {
+    virtualConsole = new VirtualConsole();
+    virtualConsole.forwardTo(globalThis.console);
+  }
+  const dom = new JSDOM(html, {
+    pretendToBeVisual,
+    runScripts,
+    url,
+    virtualConsole,
+    // Read only when asked for, so a default environment never loads tough-cookie.
+    cookieJar: cookieJar ? new api.CookieJar() : undefined,
+    includeNodeLocations,
+    contentType,
+    resources: userAgent ? { userAgent } : resources,
+    ...restOptions,
+  });
+  const clearAddEventListenerPatch = patchAddEventListener(dom.window);
+  const restoreGlobals = populateLazyGlobal(global, dom.window);
+  const clearWindowErrors = catchWindowErrors(global);
+  const utils = createCompatUtils(dom.window, NodeFormData, NodeBlob);
+  global.jsdom = dom;
+  global.Request = createCompatRequest(utils, NodeRequest);
+  global.URL = createCompatURL(utils);
+  return () => {
+    clearAddEventListenerPatch();
+    clearWindowErrors();
+    dom.window.close();
+    delete global.jsdom;
+    restoreGlobals();
+  };
+}
+
+/**
+ * A new JavaScript realm whose global also has Node's globals, such as `crypto`, `fetch` and `Buffer`.
+ * Node's own accessors reject any receiver but the main global, so each is read through it on use.
+ */
+function createNodeRealm() {
+  const realm = createContext(constants.DONT_CONTEXTIFY);
+  for (const key of Reflect.ownKeys(globalThis)) {
+    if (key in realm || key === "global") continue;
+    const { get, set, value, enumerable } = Object.getOwnPropertyDescriptor(globalThis, key);
+    const replace = (next) =>
+      Object.defineProperty(realm, key, {
+        value: next,
+        configurable: true,
+        enumerable,
+        writable: true,
+      });
+    if (!get) replace(value);
+    else
+      Object.defineProperty(realm, key, {
+        get: () => globalThis[key],
+        set: set && replace,
+        configurable: true,
+        enumerable,
+      });
+  }
+  return realm;
+}
+
+/**
+ * Gives `realm` timers that its teardown can cancel. The worker outlives the test file here, so a timer the file
+ * left behind would otherwise run against a closed Window, during another file.
+ */
+function installOwnTimers(realm) {
+  const live = new Set();
+  for (const name of ["setTimeout", "setInterval"]) {
+    const start = globalThis[name];
+    const own = function (callback, ...rest) {
+      // Node reports the wrong argument.
+      if (typeof callback !== "function") return start(callback, ...rest);
+      const timer = start(
+        function (...args) {
+          if (name === "setTimeout") live.delete(timer);
+          return Reflect.apply(callback, this, args);
+        },
+        ...rest,
+      );
+      live.add(timer);
+      return timer;
+    };
+    // Keeps `util.promisify(setTimeout)` working.
+    Object.defineProperties(own, {
+      ...Object.getOwnPropertyDescriptors(start),
+      prototype: { value: own.prototype },
+    });
+    realm[name] = own;
+  }
+  return () => {
+    for (const timer of live) clearTimeout(timer);
+    live.clear();
+  };
+}
+
 /**
  * Vitest environment `rundom`: use it with `environment: fileURLToPath(import.meta.resolve("@run-dom/jsdom/vitest-environment"))`.
  * `environmentOptions.jsdom` accepts the same options and defaults as Vitest's built-in jsdom environment
  * (`html`, `url` = `http://localhost:3000`, `pretendToBeVisual` = true, `runScripts` = `dangerously`, `console`,
- * `cookieJar`, `userAgent`, `resources`, ...). Only the `forks` and `threads` pools are supported; the VM pools
- * do not populate globals and keep using the built-in environment.
+ * `cookieJar`, `userAgent`, `resources`, ...).
+ *
+ * In the `vmForks` and `vmThreads` pools, tests get the same globals as in `forks` and `threads`. Vitest's built-in
+ * environment runs them inside the Window instead, where `crypto.subtle` is missing and `document` cannot be stubbed.
  */
 export default {
   name: "rundom",
   viteEnvironment: "client",
-  async setup(global, { jsdom = {} }) {
-    const NodeFormData = globalThis.FormData;
-    const NodeBlob = globalThis.Blob;
-    const NodeRequest = globalThis.Request;
-    const api = require("../dist/jsdom.cjs");
-    const { JSDOM, VirtualConsole } = api;
-    const {
-      html = "<!DOCTYPE html>",
-      userAgent,
-      url = "http://localhost:3000",
-      contentType = "text/html",
-      pretendToBeVisual = true,
-      includeNodeLocations = false,
-      runScripts = "dangerously",
-      resources,
-      console = false,
-      cookieJar = false,
-      ...restOptions
-    } = jsdom;
-    let virtualConsole;
-    if (console && globalThis.console) {
-      virtualConsole = new VirtualConsole();
-      virtualConsole.forwardTo(globalThis.console);
-    }
-    const dom = new JSDOM(html, {
-      pretendToBeVisual,
-      runScripts,
-      url,
-      virtualConsole,
-      // Read only when asked for, so a default environment never loads tough-cookie.
-      cookieJar: cookieJar ? new api.CookieJar() : undefined,
-      includeNodeLocations,
-      contentType,
-      resources: userAgent ? { userAgent } : resources,
-      ...restOptions,
-    });
-    const clearAddEventListenerPatch = patchAddEventListener(dom.window);
-    const restoreGlobals = populateLazyGlobal(global, dom.window);
-    const clearWindowErrors = catchWindowErrors(global);
-    const utils = createCompatUtils(dom.window, NodeFormData, NodeBlob);
-    global.jsdom = dom;
-    global.Request = createCompatRequest(utils, NodeRequest);
-    global.URL = createCompatURL(utils);
+  async setup(global, options) {
+    return { teardown: installWindow(global, options) };
+  },
+  setupVM(options) {
+    const realm = createNodeRealm();
+    const cancelTimers = installOwnTimers(realm);
+    installWindow(realm, options);
     return {
-      teardown(global) {
-        clearAddEventListenerPatch();
-        clearWindowErrors();
-        dom.window.close();
-        delete global.jsdom;
-        restoreGlobals();
+      getVmContext: () => realm,
+      // The realm keeps its globals: promises the file left behind may still read `document`.
+      teardown() {
+        cancelTimers();
+        realm.jsdom.window.close();
       },
     };
   },

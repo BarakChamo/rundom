@@ -12,6 +12,14 @@ const definitions = require("rundom-css-reference/lib/generated/css-property-def
 const {
   aliases: legacyAliases,
 } = require("rundom-css-reference/lib/jsdom/living/css/properties/compatibility.js");
+// The fields cssstyle and src/styles.ts read. The rest of the table is specification prose and links.
+const definitionFields = [
+  "longhands",
+  "initial",
+  "computedValue",
+  "legacyAliasOf",
+  "logicalPropertyGroup",
+];
 /** Whether jsdom defines a property; cssstyle's table also carries names of abandoned drafts. */
 const defined = (name) => Object.hasOwn(definitions, name) || legacyAliases.has(name);
 
@@ -60,10 +68,15 @@ export function deferredCssProperties(build) {
     };
   });
   build.onLoad({ filter: /cssstyle\/lib\/generated\/propertyDefinitions\.js$/ }, ({ path }) => {
-    const abandoned = [...require(path).keys()].filter((name) => !defined(name));
+    const definitions = [...require(path)]
+      .filter(([name]) => defined(name))
+      .map(([name, definition]) => [
+        name,
+        Object.fromEntries(definitionFields.map((field) => [field, definition[field]])),
+      ]);
     return {
       loader: "js",
-      contents: `${readFileSync(path, "utf8")}\nfor (const name of ${JSON.stringify(abandoned)}) module.exports.delete(name);\n`,
+      contents: `module.exports = new Map(${JSON.stringify(definitions)});`,
     };
   });
   build.onLoad({ filter: /cssstyle\/lib\/CSSStyleDeclaration\.js$/ }, ({ path }) => {

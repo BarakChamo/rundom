@@ -103,26 +103,112 @@ export function referenceSpecifiedDeclaration(name: string, value: string): stri
   return serialized;
 }
 
-function detachedDeclaration(declarations: readonly unknown[]) {
+type ReferenceDeclaration = {
+  cssText: string;
+  _inlineParseContext: object;
+  _declarations: readonly Readonly<{
+    name: string;
+    important: boolean;
+    value: unknown;
+    /** The property whose `var()` text awaits substitution: this one, or a shorthand setting it. */
+    pending?: string;
+    source?: string;
+  }>[];
+  _baseURL: string;
+  _declarationBaseURLs: Map<string, string> | null;
+  _currentBaseURL(): string;
+  _getBaseURL(name: string): string;
+  _update(names?: readonly string[]): void;
+  setProperty(name: string, value: string, priority?: string): void;
+  removeProperty(name: string): string;
+  getPropertyValue(property: string): string;
+  getPropertyPriority(property: string): string;
+  readonly length: number;
+  item(index: number): string;
+};
+
+function detachedDeclaration(declarations: readonly unknown[], baseURL = "about:blank") {
   const {
     implementation: Declaration,
   }: {
-    implementation: new (
-      global: object,
-      args: never[],
-      options: object,
-    ) => {
-      cssText: string;
-      _inlineParseContext: object;
-      setProperty(name: string, value: string, priority: string): void;
-      removeProperty(name: string): string;
-      getPropertyValue(property: string): string;
-      getPropertyPriority(property: string): string;
-      readonly length: number;
-      item(index: number): string;
-    };
+    implementation: new (global: object, args: never[], options: object) => ReferenceDeclaration;
   } = require("rundom-css-reference/lib/jsdom/living/css/CSSStyleDeclaration-impl.js");
-  return new Declaration(globalThis, [], { baseURL: "about:blank", declarations });
+  return new Declaration(globalThis, [], { baseURL, declarations });
+}
+
+export type InlineBlockSource = {
+  text: string;
+  /** The base URL `text` was set under. */
+  base: string;
+  /** The base URL of a later write. */
+  currentBase(): string;
+  /** Receives the block's text after every write that changed a declaration. */
+  publish(text: string): void;
+};
+
+/** jsdom's declaration block for a style attribute, publishing the writes jsdom would reflect. */
+export function inlineBlock({ text, base, currentBase, publish }: InlineBlockSource) {
+  const { declarations, context } = parseBlock(text);
+  const block = detachedDeclaration(declarations, base);
+  block._inlineParseContext = context;
+  block._currentBaseURL = currentBase;
+  const update = block._update;
+  let replacement: string | undefined;
+  block._update = (names) => {
+    // Only a replacement names no properties.
+    if (names) replacement = undefined;
+    update.call(block, names);
+    publish(block.cssText);
+  };
+  return {
+    block,
+    /** The text that replaced the block, while nothing was written after it. */
+    replacement: () => replacement,
+    /** The text each longhand was last set to, which serialization may round or shorten. */
+    authored: new WeakMap<object, string>(),
+    /** Replaces the block as assigning `cssText` does, which jsdom parses through the owner node. */
+    replace(next: string): void {
+      replacement = next;
+      block._declarations = parseBlock(next).declarations;
+      block._baseURL = currentBase();
+      block._declarationBaseURLs = null;
+      block._update();
+    },
+  };
+}
+export type InlineBlock = ReturnType<typeof inlineBlock>;
+
+// Values whose serialization computes differently: it keeps six digits of a number, converts these
+// colors to 8-bit channels, and drops parts of these images, shapes, boxes and display types.
+const lossyValue =
+  /\d(?:\.?\d){5}|\d(?:e[-+]?\d)|(?:hsla?|hwb|(?:ok)?(?:lab|lch)|color(?:-mix)?|gradient|circle|ellipse)\(|-box|\bdisplay: [^; ]+ [^;]/i;
+
+/** The text `write` leaves on `text`, or undefined when that text would not parse back to the block. */
+export function settledText(
+  text: string,
+  write: { name: string; value: string; priority: string },
+): string | undefined {
+  let settled = text;
+  const { block } = inlineBlock({
+    text,
+    base: "about:blank",
+    currentBase: () => "about:blank",
+    publish: (next) => (settled = next),
+  });
+  block.setProperty(write.name, write.value, write.priority);
+  if (lossyValue.test(`${write.name}: ${write.value};${settled}`)) return;
+  const records = (declaration: ReferenceDeclaration) =>
+    JSON.stringify(
+      declaration._declarations.map(({ name, important, pending, source }) => [
+        name,
+        important,
+        declaration.getPropertyValue(name),
+        ...(pending ? [pending, source] : []),
+      ]),
+    );
+  return records(detachedDeclaration(parseBlock(settled).declarations)) === records(block)
+    ? settled
+    : undefined;
 }
 
 /** Preserves CSSOM ordering when physical and logical declarations overlap. */
@@ -137,7 +223,7 @@ function parseBlock(text: string) {
   const {
     parseDeclarations,
   }: {
-    parseDeclarations(text: string, context: object): { name: string; important: boolean }[];
+    parseDeclarations(text: string, context: object): ReferenceDeclaration["_declarations"];
   } = require("rundom-css-reference/lib/jsdom/living/css/parse/parser.js");
   const {
     createContext,
@@ -759,6 +845,10 @@ export type FunctionRuleData<List> = {
   deleteRule(index: number): void;
 };
 
+type ParentedRule = {
+  readonly parentRule: { readonly parentStyleSheet: object | null } | null;
+};
+
 // The rules inside an @function body are the reference's own; scripts see them as this Window's.
 const referenceChildInterfaces = [
   "CSSRuleList",
@@ -908,6 +998,14 @@ export function createDescriptorRuleParser(
           idl.install(globals, ["Window"]);
         }
         const child = (name: string): object => Reflect.get(globals, name).prototype;
+        // The reference parses these rules without a sheet; the @function rule knows the real one.
+        Object.defineProperty(child("CSSRule"), "parentStyleSheet", {
+          configurable: true,
+          enumerable: true,
+          get(this: ParentedRule) {
+            return this.parentRule?.parentStyleSheet ?? null;
+          },
+        });
         for (const name of referenceChildInterfaces) ownInheritedMembers(child(name));
         ownInheritedMembers(child("CSSFunctionDeclarations"));
         for (const name of referenceChildInterfaces) {

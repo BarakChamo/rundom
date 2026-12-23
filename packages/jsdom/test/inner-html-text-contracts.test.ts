@@ -164,10 +164,7 @@ function contextTrace(Constructor: typeof JSDOM): unknown[] {
             JSON.stringify(markup.slice(0, 20)),
             attempt(() => {
               target.innerHTML = markup;
-              // Known difference, not from this path: with scripting off jsdom escapes
-              // noscript text when serializing and RunDOM writes it raw.
-              const serialized = target.localName === "noscript" ? null : target.innerHTML;
-              return [dump(target), serialized, target.textContent];
+              return [dump(target), target.innerHTML, target.textContent];
             }),
           ]);
         }

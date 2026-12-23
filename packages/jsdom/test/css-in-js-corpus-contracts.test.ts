@@ -101,19 +101,14 @@ function computedReads(window: ScriptWindow): string[] {
 
 // RunDOM already differed from jsdom here before lean blocks covered these sheets (checked against
 // the branch without them): computed multi-value durations stay in ms, outline serializes color
-// first, color-adjust keeps its legacy name, padding-inline with calc(var()) computes 0px, an
-// @supports condition keeps a doubled space and border-style: var() is dropped. Each entry is the
-// first 80 characters of RunDOM's diverging read.
+// first, color-adjust keeps its legacy name and an @supports condition keeps a doubled space. Each
+// entry is the first 80 characters of RunDOM's diverging read.
 const knownDivergences: Record<string, readonly string[]> = {
   "mui computed": [
     "div.mui-Button transition-duration: 250ms, 250ms, 250ms, 250ms",
     "div.mui-Chip transition-duration: 300ms, 300ms",
   ],
   "mui-text-field computed": ["div.mui-InputLabel transition-duration: 200ms, 200ms, 200ms"],
-  "tailwind computed": ["div.px-4 padding-left: 0px"],
-  "tailwind rules": [
-    "@layer utilities {\n  .pointer-events-none { pointer-events: none; }\n  .invisible",
-  ],
 };
 
 /** RunDOM's reads that differ from jsdom's at the same position, cut to 80 characters. */

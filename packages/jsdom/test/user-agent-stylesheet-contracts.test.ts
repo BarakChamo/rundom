@@ -228,18 +228,8 @@ describe("getComputedStyle under jsdom's default stylesheet", () => {
     ["<div id=t>x</div>", "display", "block", ["css-property-names.cjs"]],
     ["<a id=t href=x>x</a>", "display", "inline", ["css-property-names.cjs"]],
     ["<a id=t href=x>x</a>", "color", "rgb(0, 0, 255)", ["css-property-names.cjs"]],
-    [
-      "<div id=t>x</div>",
-      "transform",
-      "none",
-      ["css-property-names.cjs", "css-reference-properties.cjs"],
-    ],
-    [
-      "<a id=t href=x>x</a>",
-      "transform",
-      "none",
-      ["css-property-names.cjs", "css-reference-properties.cjs"],
-    ],
+    ["<div id=t>x</div>", "transform", "none", ["css-property-names.cjs"]],
+    ["<a id=t href=x>x</a>", "transform", "none", ["css-property-names.cjs"]],
   ] as const) {
     it(`should read ${property} of ${markup} first without declarations, lexer forks or other bundles`, () => {
       // Given: a fresh process with no author stylesheet, counting declarations, lexer forks and loaded bundles

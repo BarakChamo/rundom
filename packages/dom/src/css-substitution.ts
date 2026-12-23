@@ -5,6 +5,7 @@ import type { DefaultTreeAdapterTypes as Raw } from "parse5";
 
 import { chooseColorScheme, type ColorSchemeChoice, type ColorSchemes } from "./color-scheme.js";
 import { directEasingList, directExpansion, serializeRGB } from "./css-direct-values.js";
+import { logicalCounterparts } from "./css-logical.js";
 import type { RegisteredProperty } from "./css-reference.js";
 
 const require = createRequire(import.meta.url);
@@ -269,7 +270,12 @@ function useColorSchemes(globals: object, schemes: ColorSchemes): void {
 }
 
 type CascadeBlock = {
-  entries: readonly { name: string; value: string; important: boolean }[];
+  entries: readonly {
+    name: string;
+    value: string;
+    important: boolean;
+    shorthand?: string | undefined;
+  }[];
   base?: string | undefined;
   weight: number;
   hostContext: boolean;
@@ -611,9 +617,17 @@ function buildSubstitutionFrame(
     const deferred = new Set<string>();
     for (const [name, text] of values)
       if (substitutionFunction.test(text) || /var\(/i.test(text)) deferred.add(name);
+    // A flow-relative longhand competes with its physical pair, so both leave the winners' block.
+    const substituted = [...deferred];
+    for (const name of substituted)
+      for (const counterpart of logicalCounterparts.get(name) ?? []) {
+        if (!values.has(counterpart)) continue;
+        deferred.add(counterpart);
+        declarations.delete(counterpart);
+      }
     for (const source of sources) {
       const block = new Map<string, unknown>();
-      for (const { name, value, important } of source.entries) {
+      for (const { name, value, important, shorthand } of source.entries) {
         if (shorthandNames?.has(name)) {
           for (const [child, component] of expandShorthand(name, value, important) ?? []) {
             if (!deferred.has(child)) continue;
@@ -623,8 +637,10 @@ function buildSubstitutionFrame(
           continue;
         }
         if (!deferred.has(name)) continue;
-        const declaration = parseWinner(name, value, important);
-        if (!isFailure(declaration)) {
+        const declaration = shorthand
+          ? expandShorthand(shorthand, value, important)?.get(name)
+          : parseWinner(name, value, important);
+        if (declaration !== undefined && !isFailure(declaration)) {
           block.set(name, declaration);
           declarations.delete(name);
         }

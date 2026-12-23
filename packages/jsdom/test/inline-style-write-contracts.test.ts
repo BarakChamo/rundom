@@ -491,3 +491,80 @@ describe.each([
     }
   });
 });
+
+type Write = readonly [name: string, value: string];
+/** Each case declares `parsed` in markup, then makes `writes`; an empty value removes the property. */
+const orderCases: Record<string, { parsed?: string; writes: readonly Write[] }> = {
+  "one shorthand completed around another property": {
+    writes: [
+      ["padding-right", "3px"],
+      ["color", "red"],
+      ["padding", "1px"],
+    ],
+  },
+  "two shorthands completed around each other": {
+    writes: [
+      ["row-gap", "2px"],
+      ["flex-grow", "2"],
+      ["gap", "1px"],
+      ["flex", "1"],
+    ],
+  },
+  "important longhands under two shorthands": {
+    writes: [
+      ["row-gap", "2px"],
+      ["flex-grow", "2 !important"],
+      ["gap", "1px"],
+      ["flex", "1"],
+    ],
+  },
+  "a shorthand removed and added again": {
+    writes: [
+      ["margin-left", "2px"],
+      ["color", "red"],
+      ["margin", "1px"],
+      ["margin-top", ""],
+      ["border", "1px solid red"],
+      ["margin", "3px"],
+    ],
+  },
+  "a longhand removed and added again": {
+    writes: [
+      ["overflow", "hidden"],
+      ["row-gap", "2px"],
+      ["overflow-x", ""],
+      ["gap", "1px"],
+      ["overflow", "scroll"],
+    ],
+  },
+  "a background declared twice in markup": {
+    parsed: "background: red; color: red; background: red",
+    writes: [["background-color", "blue"]],
+  },
+};
+
+describe("Inline style name order", () => {
+  it.each(Object.entries(orderCases))("matches jsdom for %s", (_, { parsed, writes }) => {
+    // Given: an element with the parsed style.
+    const [ours, theirs] = [JSDOM, reference.JSDOM].map((Constructor) => {
+      const { window } = new Constructor();
+      try {
+        const element = window.document.createElement("p");
+        if (parsed) element.setAttribute("style", parsed);
+        const { style } = element;
+        const trace: unknown[] = [[Array.from(style), style.cssText]];
+        // When: each write is made.
+        for (const [name, source] of writes) {
+          const [value = "", priority = ""] = source.split(" !");
+          style.setProperty(name, value, priority);
+          trace.push([Array.from(style), style.cssText]);
+        }
+        return trace;
+      } finally {
+        window.close();
+      }
+    });
+    // Then: the names and the text agree after every write.
+    expect(ours).toEqual(theirs);
+  });
+});
