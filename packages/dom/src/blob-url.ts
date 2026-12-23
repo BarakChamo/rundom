@@ -41,17 +41,16 @@ export function createBlobURLs(
     }
   }
   Object.defineProperty(URL, "name", { value: "URL", configurable: true });
-  Object.defineProperty(URL.prototype, "searchParams", {
-    configurable: true,
-    enumerable: true,
-    get(this: object): URLSearchParams {
+  const members = {
+    get searchParams(): URLSearchParams {
       const params: URLSearchParams = Reflect.get(HostURL.prototype, "searchParams", this);
       const prototype = realm.searchParamsPrototype();
       if (prototype && Object.getPrototypeOf(params) !== prototype)
         Object.setPrototypeOf(params, prototype);
       return params;
     },
-  });
+  };
+  Object.defineProperties(URL.prototype, Object.getOwnPropertyDescriptors(members));
   return {
     URL,
     resolve(url: string): Entry | null {

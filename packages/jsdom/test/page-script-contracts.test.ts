@@ -202,9 +202,95 @@ const eventHandlers: readonly Case[] = [
   ],
 ];
 
+const frameCases: readonly Case[] = [
+  [
+    "loads blank addresses during insertion, one frame at a time",
+    `const fragment = document.createDocumentFragment(); const names = [];
+     for (const src of [null, "", "about:blank?query#hash", "https://:80/"]) {
+       const frame = document.createElement("iframe"); if (src !== null) frame.src = src;
+       frame.onload = ({ isTrusted, bubbles, cancelable }) => log(frames.length, frame.contentDocument.readyState,
+         frame.contentWindow.location.href, isTrusted, bubbles, cancelable);
+       fragment.append(frame);
+     }
+     document.body.append(fragment); log("inserted");`,
+  ],
+  [
+    "severs a removed frame and its descendants but keeps the document",
+    `const frame = document.createElement("iframe"); document.body.append(frame);
+     const child = frame.contentWindow, page = child.document;
+     const inner = page.createElement("iframe"); page.body.append(inner); const grandchild = inner.contentWindow;
+     log(child.parent === window, child.top === window, child.frameElement === frame, grandchild.parent === child);
+     frame.remove();
+     for (const view of [child, grandchild]) log(view.parent, view.top, view.frameElement);
+     log(frame.contentWindow, frame.contentDocument, page.baseURI, page.body.childNodes.length);`,
+  ],
+  [
+    "leaves a frame running after close()",
+    `const frame = document.createElement("iframe"); document.body.append(frame); const child = frame.contentWindow;
+     await new Promise((resolve) => {
+       child.addEventListener("message", (event) => { log(event.data); resolve(); });
+       child.postMessage("ping", "*"); child.close();
+     });
+     log(child.closed, child.parent === window);`,
+  ],
+  [
+    "runs a javascript: address in the new document and shows its string result",
+    `const load = (src) => new Promise((resolve) => {
+       const frame = document.createElement("iframe"); frame.src = src;
+       frame.onload = () => resolve(frame.contentDocument.body.textContent + frame.contentWindow.location.href);
+       document.body.append(frame);
+     });
+     log(await load("javascript:frameElement.localName + '%20x'")); log(await load("javascript:1"));`,
+  ],
+  [
+    "loads nothing when a javascript: address removes its own frame",
+    `const frame = document.createElement("iframe"); frame.onload = () => log("load");
+     frame.src = "javascript:frameElement.remove()"; document.body.append(frame);
+     await new Promise((resolve) => setTimeout(resolve, 20)); log(frame.isConnected);`,
+  ],
+];
+
+const markupStreams: readonly Case[] = [
+  [
+    "streams markup into a document without a window",
+    `const page = document.implementation.createHTMLDocument("t"); const open = page.open();
+     log(open === page, page.childNodes.length); page.write("<!DOCTYPE html>"); log(page.childNodes.length);
+     page.write("<p id=a>on"); const paragraph = page.getElementById("a"); page.write("e<p>two");
+     page.close(); log(page.getElementById("a") === paragraph, page.documentElement.outerHTML);`,
+  ],
+  [
+    "streams markup into a removed frame's document",
+    `const frame = document.createElement("iframe"); document.body.append(frame); const page = frame.contentDocument;
+     frame.remove(); page.write("<p>a"); log(page.body.innerHTML); page.close(); page.write("<b>"); page.close();
+     log(page.documentElement.outerHTML);`,
+  ],
+  [
+    "refuses markup from a constructor the parser runs",
+    `customElements.define("x-a", class extends HTMLElement { constructor() { super();
+       for (const name of ["open", "write", "close"]) log(thrown(() => document[name]())); } });
+     const script = document.createElement("script");
+     document.open(); document.write("<x-a></x-a>"); document.close();`,
+  ],
+  [
+    "completes a stopped document without load and ignores later writes",
+    `log(events.join()); document.write("late"); log(document.body.textContent.includes("late"), events.join());`,
+    `<body><p>Text</p><script>var events = []; const note = (event) => events.push(event.type + document.readyState + event.isTrusted);
+     document.onreadystatechange = note; addEventListener("load", note); addEventListener("DOMContentLoaded", note);
+     window.stop(); document.open();</script>`,
+  ],
+  [
+    "dispatches trusted loading events",
+    `await new Promise((resolve) => addEventListener("load", resolve)); log(events.join());`,
+    `<script>var events = []; const note = (event) => events.push(event.type + event.isTrusted);
+     document.onreadystatechange = note; addEventListener("DOMContentLoaded", note);</script>`,
+  ],
+];
+
 const groups = {
   "Web IDL behaviour": webIDL,
   "Event handlers and error reports": eventHandlers,
+  Frames: frameCases,
+  "Document markup streams": markupStreams,
 };
 for (const [group, cases] of Object.entries(groups))
   describe(group, () => {

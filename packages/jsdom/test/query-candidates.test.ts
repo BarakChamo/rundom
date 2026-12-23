@@ -1,23 +1,31 @@
 // Preserves observable query semantics when a derived candidate index narrows tree traversal.
 import { describe, expect, it } from "vitest";
-import { JSDOM } from "@run-dom/jsdom";
+import { JSDOM, requestInterceptor } from "@run-dom/jsdom";
 
 describe("Query candidates", () => {
-  it("invalidates detached candidates before resource cleanup can reenter queries", () => {
-    // Given: cleanup may synchronously call a replaceable child Window operation.
-    const { window } = new JSDOM("<!doctype html><iframe></iframe>");
+  it("invalidates detached candidates before resource cleanup can reenter queries", async () => {
+    // Given: a warm index and a loading frame whose cancelled request re-enters the selector API.
+    let observed = -1;
+    const { window } = new JSDOM(
+      '<!doctype html><iframe src="https://example.test/frame"></iframe>',
+      {
+        resources: {
+          interceptors: [
+            requestInterceptor((request) => {
+              request.signal.addEventListener("abort", () => {
+                observed = window.document.querySelectorAll("iframe").length;
+              });
+              return new Promise<Response>(() => {});
+            }),
+          ],
+        },
+      },
+    );
+    await new Promise((resolve) => setImmediate(() => setImmediate(resolve)));
     try {
       const frame = window.document.querySelector("iframe");
-      if (!(frame instanceof window.HTMLIFrameElement) || !frame.contentWindow)
-        throw new Error("Expected child Window");
+      if (!frame) throw new Error("Expected a frame");
       expect(window.document.querySelectorAll("iframe").length).toBe(1);
-      const child = frame.contentWindow,
-        close = child.close;
-      let observed = -1;
-      child.close = () => {
-        observed = window.document.querySelectorAll("iframe").length;
-        close.call(child);
-      };
       // When/Then: the indexed view agrees with the already-detached raw tree.
       frame.remove();
       expect(observed).toBe(0);

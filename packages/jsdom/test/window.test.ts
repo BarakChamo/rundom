@@ -2325,6 +2325,21 @@ describe.each([
     }
   });
 
+  it("keeps an animation frame whose id is passed to clearTimeout", async () => {
+    // Given a Window that has set no timers, so ids of both kinds start at 1
+    const { window } = new Constructor("", { pretendToBeVisual: true, runScripts: "outside-only" });
+    try {
+      // When the first frame's id is passed to clearTimeout
+      const frame = new Promise((resolve) => {
+        window.clearTimeout(window.requestAnimationFrame?.(resolve) ?? 0);
+      });
+      // Then its callback still runs
+      expect(await frame).toBeTypeOf("number");
+    } finally {
+      window.close();
+    }
+  });
+
   it("queues trusted Window messages and checks the destination origin", async () => {
     const { window } = new Constructor("", {
       url: "https://example.test/",

@@ -540,7 +540,7 @@ type WindowSettings = {
   frameElement?: object;
   frameTop?: unknown;
   inheritedOrigin?: string;
-  inheritedBase?: string;
+  inheritedBase?: string | undefined;
   frameDepth?: number;
   storageAreas?: () => StorageAreas;
   frameLoaded?: () => void;
@@ -548,6 +548,9 @@ type WindowSettings = {
   frameFailed?: (error: unknown) => void;
   reportXMLParsingError?: (cause: unknown) => void;
   frameClosed?: () => void;
+  frameCreated?: (realm: ChildRealm) => void;
+  /** Whether the frame still holds this Window, so its embedding links remain. */
+  frameAttached?: () => boolean;
   loadTextResource?: (input: {
     kind: "script" | "stylesheet" | "frame";
     url: string;
@@ -818,7 +821,7 @@ function inspectMarkup(markup: string) {
  */
 export function createWindow(
   input: string | WindowInput,
-): Omit<ReturnType<typeof buildWindow>, "parseMarkup" | "finishLoading" | "closeWindow"> {
+): Omit<ReturnType<typeof buildWindow>, "parseMarkup" | "finishLoading"> {
   const options: WindowInput =
     typeof input === "string" ? { markup: input, includeNodeLocations: false } : input;
   // The public Window outlives parsing. Original HTML and parser callbacks may
@@ -854,7 +857,7 @@ export function createWindow(
     options.loadTextResource === undefined &&
     options.frameParent === undefined &&
     !features.hasNamedElements;
-  const { parseMarkup, finishLoading, closeWindow, ...realm } = buildWindow(source, {
+  const { parseMarkup, finishLoading, ...realm } = buildWindow(source, {
     ...settings,
     hasMarkupStyles: features.hasMarkupStyles,
     hasInlineURLStyles: features.hasInlineURLStyles,
@@ -865,10 +868,11 @@ export function createWindow(
   });
   if (needsLiveParser) {
     try {
+      options.frameCreated?.(realm);
       beforeParse?.(realm.window);
       parseMarkup(options.markup, parserOptions);
     } catch (error) {
-      closeWindow();
+      realm.closeWindow();
       throw error;
     }
   } else finishLoading();
@@ -886,7 +890,13 @@ export function createDocumentFragment(
   return fragmentDocument.createRange().createContextualFragment(markup);
 }
 
-type ChildRealm = { window: { document: object; close(): void } };
+type ChildRealm = {
+  window: { document: object; close(): void };
+  closeWindow(): void;
+  stopWindow(): void;
+  /** Runs a frame's `javascript:` address, whose string result becomes the document's text. */
+  runFrameScript(url: URL): void;
+};
 type FrameState = {
   realm: ChildRealm;
   svgOrigin?: string;
@@ -919,7 +929,8 @@ function frameIndexGetter(node: Raw.Element, state: FrameState): () => ChildReal
 }
 
 // Browsing context lifetime starts on insertion. Its initial document needs public
-// objects only when observed. Blank documents reserve their original load microtask.
+// objects only when observed. A blank document is complete at insertion; one that replaces an
+// earlier document, or runs a `javascript:` address, reserves its original load microtask.
 type FrameLoadSlot = { run?: () => void };
 class InitialFrameRealm implements ChildRealm {
   #realm: ChildRealm | undefined;
@@ -931,11 +942,14 @@ class InitialFrameRealm implements ChildRealm {
 
   constructor(
     private readonly input: WindowInput,
-    kind: "blank" | "navigation",
+    kind: "loaded" | "blank" | "navigation",
     areas: StorageAreas,
   ) {
     const origin = input.inheritedOrigin ?? "null";
-    if (kind === "blank") {
+    if (kind === "loaded") {
+      this.#loaded = true;
+      this.#load = {};
+    } else if (kind === "blank") {
       this.#load = { run: () => this.#finishBlankLoad() };
       queueFrameLoad(this.#load);
     }
@@ -990,7 +1004,7 @@ class InitialFrameRealm implements ChildRealm {
           advance?.();
         }
       }
-      if (this.#closed) realm.window.close();
+      if (this.#closed) realm.closeWindow();
     }
     return this.#realm;
   }
@@ -1003,17 +1017,20 @@ class InitialFrameRealm implements ChildRealm {
     return this.#realm?.window;
   }
 
-  close(): void {
+  closeWindow(): void {
     this.#closed = true;
     if (this.#load) delete this.#load.run;
-    if (this.#realm) this.#realm.window.close();
+    if (this.#realm) this.#realm.closeWindow();
     else this.#subscription.close();
   }
-}
 
-function closeFrameRealm(realm: ChildRealm): void {
-  if (realm instanceof InitialFrameRealm) realm.close();
-  else realm.window.close();
+  stopWindow(): void {
+    this.#realm?.stopWindow();
+  }
+
+  runFrameScript(url: URL): void {
+    this.#materialize().runFrameScript(url);
+  }
 }
 
 function createChildWindow(input: WindowInput): ChildRealm {
@@ -2846,6 +2863,10 @@ function buildWindow(
   let pageShowing = false;
   let loadGeneration = 0;
   let documentLoadStopped = false;
+  /** `stop()` interrupted the parser, so `open()` and `write()` do nothing until a new document. */
+  let parserAborted = false;
+  /** Custom element constructors the parser is running, in which markup cannot be inserted. */
+  let parserConstructions = 0;
   let frameLoadSlot: FrameLoadSlot | undefined;
   let loadImmediates: Set<ReturnType<typeof setImmediate>> | undefined;
 
@@ -17938,6 +17959,28 @@ function buildWindow(
   }
 
   type MarkupWriter = (markup: string, endOfInput: boolean) => void;
+
+  function requireMarkupInsertion(target: Document): void {
+    if (xmlDocumentFor(raw(target)) || (target === document && parserConstructions))
+      throw new DOMException("Cannot insert markup into this document", "InvalidStateError");
+  }
+
+  /** Parses written markup into a document that runs no scripts and loads nothing. */
+  function inertDocumentWriter(owner: Raw.Document): MarkupWriter {
+    const settings = detailsParserOptions("", parserFormOptions("", inertParsing, true), true);
+    const parser = new Parser<Raw.DefaultTreeAdapterMap>(
+      { ...settings, treeAdapter: liveParserAdapter(settings.treeAdapter ?? tree, () => true) },
+      owner,
+    );
+    return (markup, endOfInput) => {
+      parser.tokenizer.write(markup, endOfInput);
+      if (!endOfInput) parser.tokenizer.flushCharacters();
+      markScriptsInert(owner);
+      if (endOfInput && declarativeShadowDocuments.has(owner))
+        for (const shadow of materializeParsedShadows(owner)) reconcileSlots(shadow);
+      advanceRevision();
+    };
+  }
   let writtenDocument: { writer: MarkupWriter | undefined } | undefined;
 
   function createElementRecord(
@@ -18349,7 +18392,7 @@ function buildWindow(
       raw(this);
       return new (xpath().XPathEvaluator)().evaluate(...args);
     }
-    #detachedMarkup: string | undefined;
+    #inertWriter: MarkupWriter | undefined;
 
     static parseHTMLUnsafe(markup: string): Document {
       if (arguments.length === 0) throw new TypeError("HTML is required");
@@ -18461,9 +18504,8 @@ function buildWindow(
       return edgeElement(ownerRecord(raw(this)), true);
     }
     open(): this {
-      if (xmlDocumentFor(raw(this)))
-        throw new DOMException("Cannot open an XML document", "InvalidStateError");
-      if (this === document && (scriptInput?.hasInsertionPoint || documentLoadStopped)) return this;
+      requireMarkupInsertion(this);
+      if (this === document && (scriptInput?.hasInsertionPoint || parserAborted)) return this;
       const owner = ownerRecord(raw(this));
       const pending: Raw.Node[] = [owner];
       while (pending.length) {
@@ -18492,8 +18534,8 @@ function buildWindow(
         handlers.clear(window);
       }
       replaceChildren(owner, []);
-      if (this !== document) {
-        this.#detachedMarkup = "";
+      if (this !== document || closed) {
+        this.#inertWriter = inertDocumentWriter(owner);
         return this;
       }
       options.frameOpened?.();
@@ -18504,19 +18546,19 @@ function buildWindow(
       cancelScheduledLoads();
       loadGeneration++;
       documentLoadStopped = false;
+      parserAborted = false;
       readyState = "loading";
       return this;
     }
     write(...parts: string[]): void {
       const markup = parts.map((part) => `${part}`).join("");
-      if (xmlDocumentFor(raw(this)))
-        throw new DOMException("Cannot write an XML document", "InvalidStateError");
-      if (this !== document) {
-        if (this.#detachedMarkup === undefined) this.open();
-        this.#detachedMarkup = (this.#detachedMarkup ?? "") + markup;
+      requireMarkupInsertion(this);
+      if (this !== document || closed) {
+        if (!this.#inertWriter) Document.prototype.open.call(this);
+        this.#inertWriter?.(markup, false);
         return;
       }
-      if (documentLoadStopped) return;
+      if (parserAborted) return;
       if (scriptInput?.hasInsertionPoint) {
         scriptInput.insert(markup);
         return;
@@ -18553,18 +18595,11 @@ function buildWindow(
       Document.prototype.write.call(this, ...parts, "\n");
     }
     close(): void {
-      if (xmlDocumentFor(raw(this)))
-        throw new DOMException("Cannot close an XML document", "InvalidStateError");
-      if (this !== document) {
-        const markup = this.#detachedMarkup;
-        if (markup === undefined) return;
-        this.#detachedMarkup = undefined;
-        const owner = ownerRecord(raw(this));
-        const settings = detachedSettings?.get(owner);
-        if (!settings) return;
-        const parsed = parseInertDocument(markup, settings, declarativeShadowDocuments.has(owner));
-        owner.mode = parsed.mode;
-        replaceChildren(owner, parsed.childNodes);
+      requireMarkupInsertion(this);
+      if (this !== document || closed) {
+        const writer = this.#inertWriter;
+        this.#inertWriter = undefined;
+        writer?.("", true);
         return;
       }
       const session = writtenDocument;
@@ -19422,31 +19457,30 @@ function buildWindow(
     }
   }
 
+  function evaluateJavaScriptURL(target: URL): unknown {
+    if (closed || options.runScripts !== "dangerously" || !context) return;
+    const encoded = Buffer.from(target.href.slice("javascript:".length)).toString("latin1");
+    const bytes = encoded.replace(/%([a-f\d]{2})/gi, (_, hex: string) =>
+      String.fromCharCode(Number.parseInt(hex, 16)),
+    );
+    try {
+      return evaluateClassicScript({
+        context,
+        source: Buffer.from(bytes, "latin1").toString("utf8"),
+        url: target.href,
+        lineOffset: 0,
+      });
+    } catch (cause) {
+      return void reportRuntimeError(cause);
+    }
+  }
+
   function navigateLocation(next: URL, replace = false): void {
     if (closed || next.href === url.href) return;
     if (next.protocol === "javascript:") {
-      if (options.runScripts !== "dangerously" || !context) return;
-      const scriptContext = context;
       timers.setTimeout(() => {
-        if (closed) return;
-        const encoded = Buffer.from(next.href.slice("javascript:".length)).toString("latin1");
-        const bytes = encoded.replace(/%([a-f\d]{2})/gi, (_, hex: string) =>
-          String.fromCharCode(Number.parseInt(hex, 16)),
-        );
-        let result: unknown;
-        try {
-          result = evaluateClassicScript({
-            context: scriptContext,
-            source: Buffer.from(bytes, "latin1").toString("utf8"),
-            url: next.href,
-            lineOffset: 0,
-          });
-        } catch (cause) {
-          reportRuntimeError(cause);
-        }
-        if (typeof result === "string") {
+        if (typeof evaluateJavaScriptURL(next) === "string")
           options.reportUnsupported?.("string results from 'javascript:' URLs");
-        }
       });
       return;
     }
@@ -19869,6 +19903,7 @@ function buildWindow(
     resourceTimingOverflow = undefined;
     resourceObservers?.clear();
     frameCallbacks?.clear();
+    clearTimeout(frameTimer);
     cancelResourceRequests();
     socketAbort?.abort();
     for (const node of frameStates.keys()) closeFrame(node);
@@ -19961,7 +19996,8 @@ function buildWindow(
     error?: unknown,
   ) => unknown;
   let frameId = 0;
-  let frameTimer = 0;
+  // A host handle, because page code may pass frame ids to clearTimeout().
+  let frameTimer: ReturnType<typeof setTimeout> | undefined;
   let frameCallbacks: Map<number, (time: number) => void> | undefined;
   function requestAnimationFrame(callback: (time: number) => void): number {
     if (typeof callback !== "function") throw new TypeError("Expected an animation frame callback");
@@ -19969,8 +20005,8 @@ function buildWindow(
     const id = ++frameId;
     (frameCallbacks ??= new Map()).set(id, callback);
     if (!frameTimer)
-      frameTimer = timers.setTimeout(() => {
-        frameTimer = 0;
+      frameTimer = setTimeout(() => {
+        frameTimer = undefined;
         const callbacks = frameCallbacks;
         if (!callbacks) return;
         const timestamp = relativeHighResolutionTime(windowStarted);
@@ -20684,17 +20720,22 @@ function buildWindow(
     } catch {}
   }
 
+  function changeReadyState(state: "interactive" | "complete"): void {
+    readyState = state;
+    document.dispatchEvent(events.trusted(new Event("readystatechange")));
+  }
+
   function stopWindow(): void {
+    for (const { realm } of frameStates.values()) realm.stopWindow();
     const stoppingLoad = readyState !== "complete" && !documentLoadStopped;
     if (stoppingLoad) {
+      parserAborted = readyState === "loading" && stopActiveParser !== undefined;
       stopActiveParser?.();
       stopActiveParser = undefined;
       scriptInput = undefined;
       documentLoadStopped = true;
-      if (readyState !== "complete") {
-        readyState = "complete";
-        document.dispatchEvent(new Event("readystatechange"));
-      }
+      if (readyState === "loading") changeReadyState("interactive");
+      if (documentLoadStopped) changeReadyState("complete");
       cancelScheduledLoads();
     }
     cancelResourceRequests();
@@ -21223,8 +21264,8 @@ function buildWindow(
     get length(): number {
       return frameCount;
     }
-    get parent(): object {
-      return options.frameParent ?? this;
+    get parent(): object | null {
+      return isDiscarded() ? null : (options.frameParent ?? this);
     }
     readonly HTMLLinkElement = HTMLLinkElement;
     readonly HTMLStyleElement = HTMLStyleElement;
@@ -21715,7 +21756,9 @@ function buildWindow(
   const registryPromise: PromiseConstructor = context ? Reflect.get(context, "Promise") : Promise;
   windowObjects.add(window);
   windowControls.set(window, {
-    close: closeWindow,
+    close() {
+      if (!options.frameElement) closeWindow();
+    },
     stop: stopWindow,
     navigate: navigateLocation,
     reportError: reportRuntimeError,
@@ -21754,6 +21797,7 @@ function buildWindow(
     }
     return true;
   }
+  const isDiscarded = () => options.frameAttached?.() === false;
   let external: External | undefined;
   defineReplaceable("external", () => (external ??= new External(token)));
   for (const name of browserBarNames) {
@@ -21774,14 +21818,14 @@ function buildWindow(
   Object.defineProperties(window, {
     window: { get: () => window, enumerable: true, configurable: false },
     document: { get: () => document, enumerable: true, configurable: false },
-    top: { get: () => top, enumerable: true, configurable: false },
+    top: { get: () => (isDiscarded() ? null : top), enumerable: true, configurable: false },
   });
   defineReplaceable("origin", () => windowOrigin);
   defineReplaceable("event", events.currentEvent);
   Object.defineProperty(window, "frameElement", {
     configurable: true,
     enumerable: true,
-    get: () => options.frameElement ?? null,
+    get: () => (isDiscarded() ? null : (options.frameElement ?? null)),
   });
   if (options.runScripts === "dangerously" && !options.detachedDocument) {
     reflectedWindowAttributes.set(source, (type, value, initial) => {
@@ -22179,7 +22223,7 @@ function buildWindow(
     if (!state) return false;
     frameStates.delete(node);
     state.abort?.abort();
-    closeFrameRealm(state.realm);
+    state.realm.closeWindow();
     state.complete();
     return true;
   }
@@ -22220,7 +22264,7 @@ function buildWindow(
     const href = attribute(node, "src") ?? "about:blank";
     const signature = srcdoc === null ? "src:" + href : "srcdoc:" + srcdoc;
     if (!reload && frameStates.get(node)?.signature === signature) return;
-    closeFrame(node);
+    const inserted = !closeFrame(node);
 
     let complete = () => {};
     const pending = new Promise<void>((resolve) => {
@@ -22228,14 +22272,20 @@ function buildWindow(
     });
     const loader = options.loadTextResource;
     const base = baseURL();
-    const hasNavigation = srcdoc === null && href !== "about:blank" && href !== "";
-    const target = hasNavigation && loader ? parseElementURL(node, href) : null;
-    const abort = target ? new AbortController() : undefined;
+    const target =
+      srcdoc === null && href !== "about:blank" && href !== "" ? parseElementURL(node, href) : null;
+    const isScript = target?.protocol === "javascript:";
+    const isBlank =
+      srcdoc === null && (!target || (target.protocol === "about:" && target.pathname === "blank"));
+    const hasNavigation = srcdoc === null && !isBlank && !isScript;
+    const abort = hasNavigation && loader ? new AbortController() : undefined;
     storage();
     const handle = wrapElement(node);
     let replacement: ReturnType<typeof Promise.withResolvers<void>> | undefined;
     let dispatchingLoad = false;
     let muteNextLoad = false;
+    // Scripts of an inline document run before its state exists.
+    let state: FrameState | undefined;
     const releaseFrame = () => {
       complete();
       replacement?.resolve();
@@ -22248,16 +22298,24 @@ function buildWindow(
       includeNodeLocations: false,
       isXML: false,
       contentType: "text/html",
-      url: srcdoc === null ? "about:blank" : "about:srcdoc",
+      url:
+        srcdoc !== null
+          ? "about:srcdoc"
+          : isScript
+            ? url.href
+            : isBlank && target
+              ? target.href
+              : "about:blank",
       referrer: url.href,
       frameParent: window,
       frameElement: handle,
       frameTop: top,
       frameDepth: depth + 1,
       inheritedOrigin: documentOrigin(),
-      inheritedBase: base,
+      inheritedBase: isScript ? undefined : base,
       storageAreas: sharedAreas,
       frameClosed: releaseFrame,
+      frameAttached: () => !closed && frameStates.get(node) === state,
       frameOpened() {
         if (dispatchingLoad) muteNextLoad = true;
         if (!replacement) {
@@ -22273,14 +22331,14 @@ function buildWindow(
         if (!mute && (!hasNavigation || loader)) {
           dispatchingLoad = true;
           try {
-            handle.dispatchEvent(new Event("load"));
+            handle.dispatchEvent(events.trusted(new Event("load")));
           } finally {
             dispatchingLoad = false;
           }
         }
       },
     };
-    const state: FrameState = {
+    const started: FrameState = (state = {
       realm:
         srcdoc !== null
           ? createChildWindow(childOptions)
@@ -22288,18 +22346,23 @@ function buildWindow(
               hasNavigation
                 ? { ...childOptions, frameLoaded: () => {}, frameClosed: () => {} }
                 : childOptions,
-              hasNavigation && !/^javascript:/i.test(href.trimStart()) ? "navigation" : "blank",
+              hasNavigation ? "navigation" : isBlank && inserted ? "loaded" : "blank",
               sharedAreas(),
             ),
       signature,
       abort,
       complete: releaseFrame,
-    };
-    frameStates.set(node, state);
+    });
+    frameStates.set(node, started);
     const indexed = frameIndexTargets.get(node)?.deref();
-    indexed?.set(node, state);
+    indexed?.set(node, started);
     if (!deferIndex && treeRoot(node) === source) refreshFrameIndices();
+    if (isBlank && inserted) {
+      childOptions.frameLoaded?.();
+      return;
+    }
     trackFrameLoad((pendingLoadResources ??= new Set()), pending);
+    if (isScript) started.realm.runFrameScript(target);
     if (!abort || !target || !loader) {
       if (hasNavigation) complete();
       return;
@@ -22323,28 +22386,30 @@ function buildWindow(
       node.tagName,
     )
       .then(({ code, url: loadedURL, document: metadata }) => {
-        if (signal.aborted || closed || frameStates.get(node) !== state) {
+        if (signal.aborted || closed || frameStates.get(node) !== started) {
           complete();
           return;
         }
-        closeFrameRealm(state.realm);
+        started.realm.closeWindow();
         const { inheritedOrigin: _origin, inheritedBase: _base, ...loaded } = childOptions;
-        state.realm = createChildWindow({
+        started.realm = createChildWindow({
           ...loaded,
           ...metadata,
+          // The document's own scripts already reach this Window through the frame.
+          frameCreated: (realm) => (started.realm = realm),
           frameFailed,
           markup: code,
           url: loadedURL,
         });
         if (metadata?.contentType === "image/svg+xml") {
           const svgOrigin = URL.parse(loadedURL)?.origin;
-          if (svgOrigin) state.svgOrigin = svgOrigin;
+          if (svgOrigin) started.svgOrigin = svgOrigin;
         }
       })
       .catch(frameFailed);
     function frameFailed(cause: unknown): void {
       try {
-        if (!signal.aborted && !closed && frameStates.get(node) === state) {
+        if (!signal.aborted && !closed && frameStates.get(node) === started) {
           handle.dispatchEvent(new Event("error"));
           options.reportResourceError?.("frame", target!.href, cause);
         }
@@ -22704,8 +22769,7 @@ function buildWindow(
         ]).then(completeLoad);
         return;
       }
-      readyState = "complete";
-      document.dispatchEvent(new Event("readystatechange"));
+      changeReadyState("complete");
       if (!current()) return;
       // Dispatch at Window with the legacy Document target.
       window.dispatchEvent(events.trusted(new Event("load"), document));
@@ -22719,7 +22783,7 @@ function buildWindow(
 
     function contentLoaded(): void {
       if (!current()) return;
-      document.dispatchEvent(new Event("DOMContentLoaded", { bubbles: true }));
+      document.dispatchEvent(events.trusted(new Event("DOMContentLoaded", { bubbles: true })));
       if (current()) completeLoad();
     }
 
@@ -22734,8 +22798,7 @@ function buildWindow(
         void Promise.allSettled(pendingResources).then(enterInteractive);
         return;
       }
-      readyState = "interactive";
-      document.dispatchEvent(new Event("readystatechange"));
+      changeReadyState("interactive");
       if (!current()) return;
       if (!deferred) {
         contentLoaded();
@@ -22804,7 +22867,13 @@ function buildWindow(
       node.attrs = [];
       const is = attrs.find((attr) => attr.name === "is" && !attr.namespace)?.value;
       if (is !== undefined) (customIsValues ??= new WeakMap()).set(node, is);
-      const handle = constructDocumentCustomElement(node);
+      let handle: Element;
+      parserConstructions++;
+      try {
+        handle = constructDocumentCustomElement(node);
+      } finally {
+        parserConstructions--;
+      }
       const result = element(handle);
       for (const attr of attrs)
         setAttributeValue(handle, findAttributeNS(result, attr.namespace ?? null, attr.name), attr);
@@ -23257,6 +23326,13 @@ function buildWindow(
     window,
     context,
     closeWindow,
+    stopWindow,
+    runFrameScript(target: URL): void {
+      const result = evaluateJavaScriptURL(target);
+      const body = bodyRecord();
+      if (typeof result === "string" && body)
+        replaceChildren(body, result ? [createRawText(result, body)] : []);
+    },
     finishLoading,
     parseMarkup,
     serialize: () =>
