@@ -6493,6 +6493,8 @@ export function createStyles(input: {
   shadowTrees: () => Raw.DocumentFragment[];
   hasShadowTrees: () => boolean;
   isConnected: (node: Raw.ParentNode) => boolean;
+  /** Whether the document is a Window's own, not one a script or parser API made. */
+  hasBrowsingContext: (document: Raw.ParentNode) => boolean;
   styleScope: (node: Raw.Element) => Raw.ParentNode | undefined;
   viewport: () => MediaEnvironment;
   colorSchemes: () => ColorSchemes;
@@ -7607,7 +7609,9 @@ export function createStyles(input: {
     const root = styleSheetRoots.get(list);
     if (!root) throw new TypeError("Illegal invocation");
     const host = input.shadowHost(root);
-    return host && !input.isConnected(host) ? [] : collect(root);
+    if (host && !input.isConnected(host)) return [];
+    // A document without a Window has no style sheets.
+    return input.hasBrowsingContext(host ? input.ownerDocument(root) : root) ? collect(root) : [];
   }
 
   class StyleSheetList {

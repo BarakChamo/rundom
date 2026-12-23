@@ -428,7 +428,7 @@ First-use CSS cost (2026-12-17). A contextual longhand (easing lists, CSS-wide k
 - `skip-not-fully-active` (1): RunDOM runs `srcdoc` documents and jsdom ignores them, so the frame in this test removes itself first.
 - `class-string-interface` (1): a realm's `Blob` extends Node's, so its tag shows through when a script deletes `Blob.prototype[Symbol.toStringTag]`.
 
-The suites do not cover these, which also differ: `parentStyleSheet` is null on rules inside `@function`; `--x:hover {}` inside `@media` is dropped; an `@property` rule in a shadow tree moved into an iframe does not register there; a `noscript` in a `createHTMLDocument()` document serializes escaped; `script.async` is true for parser-created scripts when scripts are disabled; and a script first inserted into an inert document runs once it is moved into the page.
+The suites do not cover these, which also differ: a script first inserted in a Window with scripting off runs once it is moved into one with scripting on, and jsdom never runs it; a clone of a script that `innerHTML` made in an inert document never runs, and jsdom runs it; a stylesheet rule's `style` can list names in another order when its block mixes physical and flow-relative longhands, such as `margin-left` with `margin-inline-start`; a nested rule after a declaration-like block, as in `p { a:{b:c} b{color:red} }`, is dropped; and `selectedIndex` of an XML-prefixed `h:select` is -1 where jsdom has 0.
 
 **How CI gets the Web Platform Tests.** The `wpt-corpus` job fetches the pinned commit over git and caches it for the other jobs. GitHub answers archive downloads from its runners with HTTP 429, and a cache made on one branch is not visible to a sibling branch.
 

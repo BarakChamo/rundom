@@ -569,6 +569,7 @@ type WindowSettings = {
   mayHaveMarkupRadios?: boolean;
   canKeepInitialDocumentNamesEmpty?: boolean;
   hasMarkupDetails?: boolean;
+  hasMarkupScripts?: boolean;
   frameParent?: object;
   frameElement?: object;
   embedding?: FrameEmbedding;
@@ -855,6 +856,7 @@ function inspectMarkup(markup: string) {
     // Radio types can be entity-encoded; any ampersand retains the complete initialization scan.
     mayHaveMarkupRadios: /<input[\t\n\f\r />]/i.test(markup) && /radio|&/i.test(markup),
     hasMarkupDetails: /<details[\t\n\f\r />]/i.test(markup),
+    hasMarkupScripts: /[<:]script[\t\n\f\r />]/i.test(markup),
   };
 }
 
@@ -907,6 +909,7 @@ export function createWindow(
     canKeepInitialDocumentNamesEmpty,
     mayHaveMarkupRadios: features.mayHaveMarkupRadios,
     hasMarkupDetails: features.hasMarkupDetails,
+    hasMarkupScripts: features.hasMarkupScripts,
   });
   if (needsLiveParser) {
     try {
@@ -1950,6 +1953,8 @@ const htmlWithXMLData = {
       "data" in node ? node.data : node.value,
   },
 };
+// Documents parsed with scripting disabled: DOMParser's, and those of Windows that run no scripts.
+const scriptlessDocuments = new WeakSet<Raw.Document>();
 // Without scripting, `noscript` holds elements and escaped text rather than raw text.
 function htmlSerialization(scriptingEnabled: boolean) {
   const adapted = hasXMLData() ? htmlWithXMLData : customIsValues && customElementSerialization;
@@ -2945,6 +2950,8 @@ function buildWindow(
   // Weak, so a removed host and its shadow tree can still be collected.
   let shadowTrees: WeakRef<Raw.DocumentFragment>[] = [];
   if (!sourceIsXML && !options.detachedDocument) declarativeShadowDocuments.add(source);
+  // A shared fragment document stands for a template's, which holds raw `noscript` text.
+  if (!scriptingEnabled && !options.detachedDocument) scriptlessDocuments.add(source);
   let url = options.url === undefined ? blankURL : new URL(options.url);
   const windowOrigin = options.inheritedOrigin ?? url.origin;
   const initialDocumentURL = url.href;
@@ -3271,6 +3278,10 @@ function buildWindow(
       shadowTrees: liveShadowTrees,
       hasShadowTrees: () => shadowTrees.length !== 0,
       isConnected: (node) => isDocumentRecord(treeRoot(node, true)),
+      hasBrowsingContext: (owner) =>
+        owner === source ||
+        (isDocumentRecord(owner) &&
+          realmDocuments.get(documentRealms.get(owner) ?? token) === owner),
       styleScope,
       viewport: mediaEnvironment,
       colorSchemes,
@@ -3529,12 +3540,12 @@ function buildWindow(
           const isXML = xmlDocuments.has(node);
           const markup = isXML
             ? serializeXML(node.childNodes)
-            : serialize(node, htmlSerialization(runsScripts(ownerRecord(node))));
+            : serialize(node, htmlSerialization(holdsRawNoscript(ownerRecord(node))));
           return { markup, isXML };
         },
         parseDocument({ markup, ...settings }) {
           try {
-            const record = parseInertDocument(markup, settings);
+            const record = parseInertDocument(markup, settings, { scriptingEnabled });
             return settings.isXML
               ? new XMLDocument(token, record, settings)
               : new Document(token, record, settings);
@@ -5274,10 +5285,11 @@ function buildWindow(
     if (hasFormLifecycleCallbacks) refreshCustomFormLifecycle([target, ...removed]);
   }
 
-  /** Only the page's own document runs scripts, and so holds `noscript` content as text. */
-  const runsScripts = (owner: Raw.Document) => scriptingEnabled && owner === source;
-  const fragmentParsing = (owner: Raw.Document) =>
-    runsScripts(owner) ? liveParsing : inertParsing;
+  /** Whether the document's `noscript` holds text, as it also does in documents scripts create. */
+  const holdsRawNoscript = (owner: Raw.Document) => !scriptlessDocuments.has(owner);
+  /** A template's markup belongs to its content's document, which a script creates. */
+  const fragmentParsing = (owner: Raw.Document, context: Raw.ParentNode) =>
+    holdsRawNoscript(owner) || templateContent(context) ? liveParsing : inertParsing;
 
   function parseElementMarkup(context: Raw.Element, markup: string) {
     const owner = ownerRecord(context);
@@ -5289,7 +5301,7 @@ function buildWindow(
       : parseHTMLReplacement({
           context,
           markup,
-          options: detailsParserOptions(markup, fragmentParsing(owner)),
+          options: detailsParserOptions(markup, fragmentParsing(owner, context)),
         });
     setOwner(fragment, owner);
     const realm = documentRealms.get(owner) ?? token;
@@ -5322,7 +5334,7 @@ function buildWindow(
     const content = parseOwnedHTMLFragment({
       context,
       markup,
-      options: detailsParserOptions(markup, fragmentParsing(owner)),
+      options: detailsParserOptions(markup, fragmentParsing(owner, context)),
     });
     setOwner(content, owner);
     const realm = documentRealms.get(owner) ?? token;
@@ -5371,7 +5383,7 @@ function buildWindow(
       : parseOwnedHTMLFragment({
           context,
           markup,
-          options: detailsParserOptions(markup, fragmentParsing(ownerRecord(record))),
+          options: detailsParserOptions(markup, fragmentParsing(ownerRecord(record), context)),
         });
     markFragmentScripts(fragment, context, ownerRecord(record));
     startImagesIn(fragment);
@@ -7052,7 +7064,7 @@ function buildWindow(
     }
     if (!namespace && (name === "src" || name === "async") && attribute(record, name) !== null) {
       if (name === "async" && oldValue === null) scriptAsyncCleared.add(record);
-      if (name === "src" && options.runScripts === "dangerously" && connected(record))
+      if (name === "src" && options.runScripts === "dangerously" && isScriptElement(record))
         activateInsertedScript(record);
     }
     if (
@@ -8105,7 +8117,7 @@ function buildWindow(
             requireWellFormed: true,
             DOMException,
           })
-        : serialize(record, htmlSerialization(runsScripts(ownerRecord(record))));
+        : serialize(record, htmlSerialization(holdsRawNoscript(ownerRecord(record))));
     }
     set innerHTML(value: string | null) {
       const record = element(this);
@@ -8171,7 +8183,7 @@ function buildWindow(
         : parseOwnedHTMLFragment({
             context,
             markup,
-            options: detailsParserOptions(markup, fragmentParsing(ownerRecord(target))),
+            options: detailsParserOptions(markup, fragmentParsing(ownerRecord(target), context)),
           });
       markFragmentScripts(fragment, context, ownerRecord(target));
       startImagesIn(fragment);
@@ -8184,7 +8196,7 @@ function buildWindow(
       const record = element(this);
       return xmlDocumentFor(record)
         ? serializeXML([record], { requireWellFormed: true, DOMException })
-        : serializeOuter(record, htmlSerialization(runsScripts(ownerRecord(record))));
+        : serializeOuter(record, htmlSerialization(holdsRawNoscript(ownerRecord(record))));
     }
     set outerHTML(value: string | null) {
       replaceMarkup(element(this), value === null ? "" : domString(value));
@@ -16650,10 +16662,10 @@ function buildWindow(
       }
     }
     if (!includeSerializable && !roots.size)
-      return serialize(node, htmlSerialization(runsScripts(ownerRecord(node))));
+      return serialize(node, htmlSerialization(holdsRawNoscript(ownerRecord(node))));
 
     return serialize(node, {
-      scriptingEnabled: runsScripts(ownerRecord(node)),
+      scriptingEnabled: holdsRawNoscript(ownerRecord(node)),
       treeAdapter: {
         ...(hasXMLData() ? htmlWithXMLData : customElementSerialization).treeAdapter,
         getChildNodes(parent) {
@@ -16735,7 +16747,7 @@ function buildWindow(
       const record = raw(this) as Raw.DocumentFragment;
       return xmlDocumentFor(record)
         ? serializeXML(record.childNodes, { requireWellFormed: true, DOMException })
-        : serialize(record, htmlSerialization(runsScripts(ownerRecord(record))));
+        : serialize(record, htmlSerialization(holdsRawNoscript(ownerRecord(record))));
     }
     set innerHTML(value: string | null) {
       const record = raw(this) as Raw.DocumentFragment;
@@ -17348,14 +17360,23 @@ function buildWindow(
           ? candidate
           : tree.createElement("body", html.NS.HTML, []);
       const text = domString(markup);
+      const owner = ownerRecord(node);
       const fragment = xmlDocumentFor(node)
         ? parseXMLFragment({ context: candidate, markup: text, url: url.href, DOMException })
         : parseOwnedHTMLFragment({
             context,
             markup: text,
-            options: detailsParserOptions(text, fragmentParsing(ownerRecord(node))),
+            options: detailsParserOptions(text, fragmentParsing(owner, context)),
           });
-      return initializeCopiedTree(fragment, ownerRecord(node)) as DocumentFragment;
+      const canRun = scriptingEnabled && owner === source;
+      // Element names are literal source text, so other markup needs no walk.
+      for (const child of /script/i.test(text) ? descendants(fragment) : []) {
+        if (!tree.isElementNode(child) || !isScriptElement(child)) continue;
+        scriptAsyncCleared.add(child);
+        // Without scripting the parser keeps the script, so inserting it elsewhere never runs it.
+        if (!canRun) parserScripts.set(child, owner);
+      }
+      return initializeCopiedTree(fragment, owner) as DocumentFragment;
     }
   }
 
@@ -18401,7 +18422,11 @@ function buildWindow(
 
   /** Parses written markup into a document that runs no scripts and loads nothing. */
   function inertDocumentWriter(owner: Raw.Document): MarkupWriter {
-    const settings = detailsParserOptions("", parserFormOptions("", inertParsing, true), true);
+    const settings = detailsParserOptions(
+      "",
+      parserFormOptions("", fragmentParsing(owner, owner), true),
+      true,
+    );
     const parser = new Parser<Raw.DefaultTreeAdapterMap>(
       { ...settings, treeAdapter: liveParserAdapter(settings.treeAdapter ?? tree, () => true) },
       owner,
@@ -18897,7 +18922,7 @@ function buildWindow(
         encoding: "UTF-8",
         url: "about:blank",
       };
-      const record = parseInertDocument(`${markup}`, settings, true);
+      const record = parseInertDocument(`${markup}`, settings, { declarativeShadows: true });
       return new Document(token, record, settings);
     }
 
@@ -19608,27 +19633,27 @@ function buildWindow(
   function parseInertDocument(
     markup: string,
     settings: DetachedDocumentSettings,
-    allowDeclarativeShadows = false,
+    { declarativeShadows = false, scriptingEnabled = false } = {},
   ): Raw.Document {
+    const parsing = scriptingEnabled ? liveParsing : inertParsing;
     // Recurring markup may reuse a private recipe unless parser callbacks or shadows observe the tree.
     const recurring =
       !settings.isXML &&
-      detailsParserOptions(markup, inertParsing) === inertParsing &&
-      !(allowDeclarativeShadows && /shadowrootmode/i.test(markup));
+      detailsParserOptions(markup, parsing) === parsing &&
+      !(declarativeShadows && /shadowrootmode/i.test(markup));
     const record = settings.isXML
       ? tree.createDocument()
       : recurring
-        ? parseRecurringHTML(markup, inertParsing)
+        ? parseRecurringHTML(markup, parsing)
         : parse(
             markup,
-            withRawTreeAdapter(
-              detailsParserOptions(markup, parserFormOptions(markup, inertParsing)),
-            ),
+            withRawTreeAdapter(detailsParserOptions(markup, parserFormOptions(markup, parsing))),
           );
     if (settings.isXML) parseXML({ document: record, markup, url: settings.url });
+    if (!scriptingEnabled) scriptlessDocuments.add(record);
     // HTML element names are literal source text, so markup without "script" has no script element.
-    if (settings.isXML || /script/i.test(markup)) markScriptsInert(record);
-    if (allowDeclarativeShadows) {
+    if (settings.isXML || /script/i.test(markup)) prepareInertScripts(record);
+    if (declarativeShadows) {
       declarativeShadowDocuments.add(record);
       if (/shadowrootmode/i.test(markup)) {
         for (const shadow of materializeParsedShadows(record)) reconcileSlots(shadow);
@@ -22686,6 +22711,19 @@ function buildWindow(
     });
   }
 
+  /**
+   * Prepares the scripts of a parsed document that runs none. A script that is complete never runs;
+   * page code may still complete the others and insert them elsewhere.
+   */
+  function prepareInertScripts(root: Raw.Document): void {
+    for (const node of descendants(root)) {
+      if (!tree.isElementNode(node) || !isScriptElement(node)) continue;
+      scriptAsyncCleared.add(node);
+      parserScripts.set(node, root);
+      void startScript(node);
+    }
+  }
+
   function trackResource(
     pending: Promise<void> | undefined,
     phase: "parser" | "stylesheet" | "load" = "parser",
@@ -23202,7 +23240,13 @@ function buildWindow(
   const insertionScanner = createSubtreeScanner();
   const insertionKinds =
     SubtreeKind.input | SubtreeKind.sheetOwner | SubtreeKind.frameOrScript | SubtreeKind.meta;
+  // An inert document prepares its scripts, which then never run.
+  const inertInsertionKinds = SubtreeKind.input | SubtreeKind.frameOrScript;
   const detachedInsertionKinds = SubtreeKind.input;
+  function insertionKindsIn(root: Raw.Node): number {
+    if (root === source) return insertionKinds;
+    return isDocumentRecord(root) ? inertInsertionKinds : detachedInsertionKinds;
+  }
   const insertionVisits: Raw.Element[] = [];
 
   function pushInsertedChildren(
@@ -23341,8 +23385,7 @@ function buildWindow(
     const pending: Raw.Element[] = [];
     // Only recorded subtrees can be skipped, so a detached parent is resolved on first need.
     let kinds = 0;
-    const resolveKinds = () =>
-      (kinds ||= treeRoot(parent, true) === source ? insertionKinds : detachedInsertionKinds);
+    const resolveKinds = () => (kinds ||= insertionKindsIn(treeRoot(parent, true)));
     const relevant = (summary: number) => (summary & resolveKinds()) !== 0;
     // No author code runs between this walk and recording, so the visited tree stays fixed.
     const visited = insertionVisits;
@@ -23374,7 +23417,7 @@ function buildWindow(
     // carry no entry, which keeps leaf appends free of the root walk.
     const recordable =
       visited.length > 1 || (visited[0] !== undefined && leafKinds(visited[0]) === undefined);
-    if (recordable && resolveKinds() === detachedInsertionKinds) recordInsertedSummaries(visited);
+    if (recordable && resolveKinds() !== insertionKinds) recordInsertedSummaries(visited);
     visited.length = 0;
     // Snapshot checked defaults across every root before normalization changes a later root.
     for (const node of checked) setChecked(node, true);
@@ -23383,7 +23426,6 @@ function buildWindow(
     // Only a script parent can be prepared, which requires scripting.
     if (scriptParent) activateInsertedScript(scriptParent);
     for (const node of active) {
-      if (!connected(node)) continue;
       if (isFrame(node)) startFrame(node);
       else activateInsertedScript(node);
     }
@@ -23475,6 +23517,8 @@ function buildWindow(
           styles().captureInlineBase(node, parsedBase?.(node));
       }
     }
+    if (!didFinishInitialInput && options.hasMarkupScripts && !scriptingEnabled)
+      prepareInertScripts(source);
     didFinishInitialInput = true;
     advanceRevision({ namesChanged: !keepsEmptyNames });
     if (url.hash) updateTargetElement();
