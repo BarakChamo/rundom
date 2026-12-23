@@ -117,6 +117,9 @@ function detachedDeclaration(declarations: readonly unknown[]) {
       setProperty(name: string, value: string, priority: string): void;
       removeProperty(name: string): string;
       getPropertyValue(property: string): string;
+      getPropertyPriority(property: string): string;
+      readonly length: number;
+      item(index: number): string;
     };
   } = require("rundom-css-reference/lib/jsdom/living/css/CSSStyleDeclaration-impl.js");
   return new Declaration(globalThis, [], { baseURL: "about:blank", declarations });

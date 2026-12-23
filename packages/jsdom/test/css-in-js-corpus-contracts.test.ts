@@ -113,8 +113,6 @@ const knownDivergences: Record<string, readonly string[]> = {
   "tailwind computed": ["div.px-4 padding-left: 0px"],
   "tailwind rules": [
     "@layer utilities {\n  .pointer-events-none { pointer-events: none; }\n  .invisible",
-    ".border { border-width: 1px; }",
-    "border-width: 1px;",
   ],
 };
 

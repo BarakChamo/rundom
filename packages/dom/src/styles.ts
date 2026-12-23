@@ -1310,12 +1310,43 @@ function shorthandLonghands(
   return result;
 }
 
+// How far cssstyle's store can answer for a block: completely, except for the parts of a shorthand
+// awaiting substitution, or not once declarations overlap in a family it cannot recombine.
+const exactBlock = 0;
+const pendingBlock = 1;
+const overlappingBlock = 2;
+type OverlapState = typeof exactBlock | typeof pendingBlock | typeof overlappingBlock;
+const recombinedFamily =
+  /^(?:border(?!-(?:collapse|spacing)$|.*radius$)|background|font|line-height$|flex|all$)/;
+
+const borderLonghands = ["width", "style", "color"].flatMap((part) =>
+  borderSides.map((side) => `border-${side}-${part}`),
+);
+const borderAxis =
+  /^border(?:-(?<side>top|right|bottom|left)(?<part>-\w+)?|-(?<component>width|style|color)|-(?<image>image).*)?$/;
+/** Whether two border names differ in grouping or importance, so their order decides the text. */
+function mixesBorderAxes(name: string, other: string, samePriority: boolean): boolean {
+  const left = borderAxis.exec(name)?.groups;
+  const right = borderAxis.exec(other)?.groups;
+  return (
+    !!left &&
+    !!right &&
+    (!samePriority ||
+      !left["side"] !== !right["side"] ||
+      !left["part"] !== !right["part"] ||
+      (left["side"] !== right["side"] && left["part"] !== right["part"]) ||
+      !left["component"] !== !right["component"] ||
+      !left["image"] !== !right["image"])
+  );
+}
+
 type DeclarationBlock = {
   values: ReadonlyMap<string, string>;
   priorities: ReadonlyMap<string, string>;
   properties: readonly string[];
   borderOrder: ReadonlyMap<string, number> | undefined;
   lastBorderOrder: number;
+  overlap: OverlapState;
 };
 
 type DeclarationViews = ReturnType<typeof createDeclarationViews>;
@@ -1668,6 +1699,7 @@ function createDeclarationInterface(key: symbol) {
         properties: Array.from({ length: this._length }, (_, index) => this[index] ?? ""),
         borderOrder: borderColorSourceOrder.get(this) && new Map(borderColorSourceOrder.get(this)),
         lastBorderOrder: this.#borderColorOrder,
+        overlap: this.#overlap,
       };
     }
 
@@ -1682,6 +1714,7 @@ function createDeclarationInterface(key: symbol) {
         this._propertyIndices.set(name, index);
       }
       this.#borderColorOrder = block.lastBorderOrder;
+      this.#overlap = block.overlap;
       if (block.borderOrder) borderColorSourceOrder.set(this, new Map(block.borderOrder));
     }
     override get cssText(): string {
@@ -1692,7 +1725,8 @@ function createDeclarationInterface(key: symbol) {
       // declaration and carry no private fields of their own.
       if (this._computed) return "";
       if (this.#serialized !== undefined) return this.#serialized;
-      const ordered = orderedStyles.get(this);
+      const ordered =
+        this.#overlap === overlappingBlock ? this.reference() : orderedStyles.get(this);
       if (ordered) return ordered.cssText;
       const plain = this.#plainBlockText();
       let text = plain ?? super.cssText;
@@ -1774,6 +1808,50 @@ function createDeclarationInterface(key: symbol) {
       }
       return text;
     }
+    #overlap: OverlapState = exactBlock;
+    // The block's authored text, for blocks parsed whole.
+    #source: (() => string) | undefined;
+    // While parsed declarations are stored, overlaps are only recorded.
+    #parsing = false;
+    retainSource(read: () => string): void {
+      this.#source = read;
+    }
+    /** jsdom's declaration for a block cssstyle's store cannot answer for, built on first need. */
+    reference(): ReturnType<typeof orderedDeclaration> | undefined {
+      if (this._computed || this.#parsing) return undefined;
+      let ordered = orderedStyles.get(this);
+      if (ordered || this.#overlap === exactBlock) return ordered;
+      const source = this.#source;
+      if (!source) this.#overlap = exactBlock;
+      ordered = orderedDeclaration(source ? source() : this.cssText);
+      orderedStyles.set(this, ordered);
+      return ordered;
+    }
+    /** The state a write of `name` leaves this block in. */
+    #overlapAfter(name: string, value: string, important: boolean): OverlapState {
+      if (this.#overlap === overlappingBlock) return overlappingBlock;
+      if (this._values.has("all") || (name === "all" && this._values.size)) return overlappingBlock;
+      if (!recombinedFamily.test(name)) return this.#overlap;
+      const written = writes(name);
+      let covered = false;
+      for (const other of this._values.keys()) {
+        if (other === name || !recombinedFamily.test(other)) continue;
+        const members = writes(other);
+        let shared = false;
+        let contained = true;
+        for (const member of members)
+          if (written.has(member)) shared = true;
+          else contained = false;
+        if (
+          !contained &&
+          (shared || mixesBorderAxes(name, other, important === this._priorities.has(other)))
+        )
+          return overlappingBlock;
+        covered ||= shared;
+      }
+      if (covered && !this._values.has(name)) return overlappingBlock;
+      return written.size > 1 && variableSyntax.test(value) ? pendingBlock : this.#overlap;
+    }
     // Advances whenever the stored index list changes.
     #indexRevision = 0;
     #publicNames: { revision: number; names: readonly string[] | undefined } | undefined;
@@ -1792,6 +1870,9 @@ function createDeclarationInterface(key: symbol) {
      */
     publicNames(): readonly string[] | undefined {
       if (this._computed) return;
+      const reference = this.reference();
+      if (reference)
+        return Array.from({ length: reference.length }, (_, index) => reference.item(index));
       if (this.#publicNames?.revision === this.#indexRevision) return this.#publicNames.names;
       let names: string[] | undefined;
       for (let i = 0; i < this._length && !names; i++)
@@ -1870,6 +1951,20 @@ function createDeclarationInterface(key: symbol) {
         changed(after);
       return result;
     }
+    /** Hands the block to jsdom's declaration before a write cssstyle's store cannot represent. */
+    #trackWrite(name: string, value: string, important: boolean): void {
+      if (this.#parsing || orderedStyles.has(this)) return;
+      const overlap = this.#overlapAfter(name, value, important);
+      if (overlap === overlappingBlock || (this._onChange && logicalBoxName.test(name))) {
+        if (this.#overlap !== overlappingBlock) this.#source = undefined;
+        this.#serialized = undefined;
+        this.#overlap = overlappingBlock;
+        this.reference();
+      } else if (overlap !== this.#overlap || this.#source) {
+        this.#source = undefined;
+        this.#overlap = overlap;
+      }
+    }
     override removeProperty(property: string): string {
       const owner = styleMutationOwners.get(this);
       if (owner !== mutationOperations) {
@@ -1886,6 +1981,7 @@ function createDeclarationInterface(key: symbol) {
       // Native shorthand setters remove their serialized entry while rebuilding
       // longhands. Only a public removal expands to the complete declaration.
       if (requestedStyleWrites.has(this)) return super.removeProperty(name);
+      this.#trackWrite(name, "", false);
       return this.#updateStyle(() => {
         orderedStyles.get(this)?.removeProperty(name);
         return this.#removeProperty(name);
@@ -1913,8 +2009,11 @@ function createDeclarationInterface(key: symbol) {
         orderedStyles.delete(this);
         declarationBases?.delete(this);
         calculationSources?.delete(this);
+        this.#overlap = exactBlock;
+        this.#source = undefined;
         this.#setCSSText(value);
-        if (trackOrder) orderedStyles.set(this, orderedDeclaration(value));
+        if (trackOrder) this.#overlap = overlappingBlock;
+        if (this.#overlap !== exactBlock) this.#source = () => value;
         // Priorities must refer to entries in the finite parsed declaration block.
         for (const name of this._priorities.keys())
           if (!this._values.has(name)) this._priorities.delete(name);
@@ -1966,6 +2065,15 @@ function createDeclarationInterface(key: symbol) {
     // never replaces an earlier important one, including the longhands a later shorthand covers.
     [setParsedDeclaration](name: string, value: string, important: boolean): void {
       if (!name.startsWith("--")) name = canonicalProperty(name);
+      this.#overlap = this.#overlapAfter(name, value, important);
+      this.#parsing = true;
+      try {
+        this.#storeParsed(name, value, important);
+      } finally {
+        this.#parsing = false;
+      }
+    }
+    #storeParsed(name: string, value: string, important: boolean): void {
       if (unstoredLonghand.test(name)) this.#releaseStoredShorthands(name, true);
       if (!value || (!important && this._priorities.get(name) === "important")) return;
       const covered = grammarLonghands(name) ?? shorthandLonghands(name, propertyDefinitions);
@@ -2102,17 +2210,24 @@ function createDeclarationInterface(key: symbol) {
     }
     override getPropertyPriority(property: string): string {
       property = canonicalProperty(property);
-      const children =
-        property === "overflow" && !this._values.has(property)
-          ? ["overflow-x", "overflow-y"]
-          : isUserAgentLonghand(property)
-            ? undefined
-            : grammarLonghands(property);
-      if (children)
-        return children.every((child) => super.getPropertyPriority(child) === "important")
-          ? "important"
-          : "";
-      return super.getPropertyPriority(property);
+      const own = super.getPropertyPriority(property);
+      if (own || this._computed || !this._priorities.size) return own;
+      if (unstoredLonghand.test(property) && !this._values.has(property)) {
+        for (let i = 0; i < this._length; i++) {
+          const shorthand = this[i] ?? "";
+          if (this._priorities.get(shorthand) && writes(shorthand).has(property))
+            return "important";
+        }
+        return "";
+      }
+      if (this._values.has(property) || isUserAgentLonghand(property)) return "";
+      const children = mayBeReferenceShorthand(property)
+        ? (referenceShorthands().get(property)?.flat() ?? [])
+        : (grammarLonghands(property) ?? []);
+      return children.length &&
+        children.every((child) => this.getPropertyPriority(child) === "important")
+        ? "important"
+        : "";
     }
     #specifiedBackground(): string | undefined {
       const blend = super.getPropertyValue("background-blend-mode");
@@ -2198,6 +2313,15 @@ function createDeclarationInterface(key: symbol) {
       if (!referenceShorthands().has(property)) property = canonical;
       const members = referenceShorthands().get(property)?.flat();
       if (!members || property === "all") return "";
+      const pending = shorthandSources?.get(this);
+      if (pending?.size && members.some((member) => pending.get(member)?.pending)) {
+        // A shorthand awaiting substitution serializes only as its own authored text.
+        const source = pending.get(members[0] ?? "");
+        return source?.shorthand === property &&
+          members.every((member) => pending.get(member)?.text === source.text)
+          ? source.text
+          : "";
+      }
       let text = "";
       let important = false;
       for (const member of members) {
@@ -2265,22 +2389,6 @@ function createDeclarationInterface(key: symbol) {
       if (!value && !this._computed && unstoredLonghand.test(property)) {
         const expanded = this.#expandedLonghand(property);
         if (expanded) return expanded;
-      }
-      if (!value && !this._computed && /^(?:margin|inset)(?:-block|-inline)?$/.test(property)) {
-        const children = propertyDefinitions.get(property)?.longhands;
-        if (children?.length) {
-          const parts = children.map((name) => super.getPropertyValue(name));
-          const priority = super.getPropertyPriority(children[0]!);
-          if (
-            parts.every(Boolean) &&
-            children.every((name) => super.getPropertyPriority(name) === priority)
-          ) {
-            if (parts.length === 4 && parts[3] === parts[1]) parts.pop();
-            if (parts.length === 3 && parts[2] === parts[0]) parts.pop();
-            if (parts.length === 2 && parts[1] === parts[0]) parts.pop();
-            return parts.join(" ");
-          }
-        }
       }
       if (!this._computed && property === "background") {
         const background = this.#specifiedBackground();
@@ -2496,13 +2604,13 @@ function createDeclarationInterface(key: symbol) {
           "NoModificationAllowedError",
         );
       if (text && importance && importance !== "important") return;
-      let ordered = orderedStyles.get(this);
+      const tracked = orderedStyles.has(this);
       // Frameworks rewrite whole style objects: a plain longhand already holding this exact value and
       // priority would serialize to the same block, so nothing is written or published.
       if (
         text &&
         this._onChange &&
-        !ordered &&
+        !tracked &&
         this._values.get(name) === text &&
         (this._priorities.get(name) ?? "") === importance &&
         !(plainNameKind(name) & (plainShorthand | plainGeneral)) &&
@@ -2511,11 +2619,8 @@ function createDeclarationInterface(key: symbol) {
         !calculationSources?.get(this)?.size
       )
         return;
-      if (!ordered && this._onChange && logicalBoxName.test(name)) {
-        ordered = orderedDeclaration(this.cssText);
-        orderedStyles.set(this, ordered);
-        this.#serialized = undefined;
-      }
+      if (!tracked) this.#trackWrite(name, text, importance !== "");
+      const ordered = orderedStyles.get(this);
       this.#updateStyle(() => {
         const previous = requestedStyleWrites.get(this);
         requestedStyleWrites.set(this, { property: name.toLowerCase(), priority: importance });
@@ -2732,6 +2837,7 @@ function createDeclarationInterface(key: symbol) {
             for (const axis of backgroundPositionAxes)
               this._setProperty(axis, value.toLowerCase(), priority);
         }
+        this._setProperty("background-blend-mode", value.toLowerCase(), priority);
         this._setProperty(name, value.toLowerCase(), priority);
         return;
       }
@@ -2753,11 +2859,8 @@ function createDeclarationInterface(key: symbol) {
         /^(?:inherit|initial|unset|revert(?:-layer)?)$/i.test(value)
       ) {
         this.#invalidatePendingBorder(name);
-        const leaves = new Set(
-          shorthandLonghands(name, propertyDefinitions).filter(
-            (child) => !propertyDefinitions.get(child)?.longhands,
-          ),
-        );
+        const written = new Set(shorthandLonghands(name, propertyDefinitions));
+        const leaves = new Set(borderLonghands.filter((child) => written.has(child)));
         if (name === "border") {
           leaves.add("border-image");
           for (const child of grammarLonghands("border-image") ?? []) leaves.add(child);
@@ -2887,6 +2990,21 @@ function createDeclarationInterface(key: symbol) {
           return;
         }
       }
+      if (
+        value &&
+        !property.startsWith("--") &&
+        propertyDefinitions.has(name) &&
+        !propertyDefinitions.get(name)?.longhands &&
+        !borderComponent.test(name)
+      ) {
+        // Only a bare zero is ambiguous: a length prints it with its unit, a number without.
+        const text = value === "0" ? directSpecifiedValue(name, value) : value;
+        if (text !== undefined) {
+          this.#releaseStoredShorthands(name, true);
+          this._setProperty(name, text, priority);
+          return;
+        }
+      }
       this.#invalidatePendingBorder(name);
       const previousPriority = this._priorities.get(name);
       const revision = this.#writeRevision;
@@ -2907,6 +3025,9 @@ function createDeclarationInterface(key: symbol) {
         name === "font" && typeof value === "string" ? normalizeFontLineHeight(value) : value,
         priority,
       );
+      // cssstyle resets border-image along with border, but without its importance.
+      if (name === "border" && priority && this._values.has("border-image"))
+        this._priorities.set("border-image", priority);
       if (this.#writeRevision === revision) {
         if (replacedPriorities)
           for (const [child, importance] of replacedPriorities)
@@ -5359,6 +5480,7 @@ function parseRuleSelection({
 type StylesheetDeclaration = Declaration & {
   snapshotBlock: (limit?: number, characterLimit?: number) => DeclarationBlock | undefined;
   restoreBlock: (block: DeclarationBlock) => void;
+  retainSource: (read: () => string) => void;
 };
 
 function readStylesheetDeclaration(
@@ -5628,6 +5750,7 @@ function leanDeclarationBlock(
     properties: [...values.keys()],
     borderOrder: undefined,
     lastBorderOrder: 0,
+    overlap: exactBlock,
   };
   leanBlocks.add(lean);
   return lean;
@@ -5691,6 +5814,7 @@ function deferredDeclaration(
       if (known) return known;
       const style = declaration();
       style.restoreBlock(snapshot);
+      style.retainSource(() => generate(block).slice(1, -1));
       cache?.set(snapshot, new WeakRef(style));
       return style;
     }
@@ -5714,6 +5838,7 @@ function deferredDeclaration(
     const style = declaration();
     for (const child of block.children)
       if (child.type === "Declaration") readStylesheetDeclaration(style, child, generate);
+    style.retainSource(() => generate(block).slice(1, -1));
     const large = retainedSource && block.children.size > 64 && block.children.size <= 512;
     if (large || key !== undefined) {
       const snapshot = large ? style.snapshotBlock(512, 16_384) : style.snapshotBlock();
@@ -9185,6 +9310,7 @@ export function createStyles(input: {
           properties: [...values.keys()],
           borderOrder: undefined,
           lastBorderOrder: 0,
+          overlap: exactBlock,
         });
     }
     rememberSyntax(leanInlineViews, text, lean, 256);
