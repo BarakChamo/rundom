@@ -219,6 +219,18 @@ async function run(args) {
       launch();
     });
   await Promise.all(Array.from({ length: Math.min(Number(values.jobs), queue.length) }, lane));
+  // Files that load hundreds of frames at once make the local server refuse connections, to their neighbours too.
+  const starved = report.failures.filter(({ err }) =>
+    /ECONNRE|EPIPE|harness should not timeout/.test(err.message),
+  );
+  if (starved.length > 0) {
+    report.failures = report.failures.filter((test) => !starved.includes(test));
+    queue.push(...starved.map(({ fullTitle }) => fullTitle));
+    console.log(
+      `\nRetrying ${starved.length} files the server or the clock interrupted, one at a time`,
+    );
+    await lane();
+  }
   if (values.out) writeFileSync(values.out, JSON.stringify(report));
   console.log(`\n${report.passes.length} passed, ${report.failures.length} failed`);
 }

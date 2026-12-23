@@ -401,16 +401,31 @@ First-use CSS cost (2026-12-17). A contextual longhand (easing lists, CSS-wide k
 
 **CSS source follows the grammar, not css-tree.** css-tree tokenizes stylesheets, but its preludes and error recovery are looser than jsdom's. Container conditions, scope limits, namespace rules and keyframe blocks are checked by the reference grammar, and `css-nesting.ts` decides where a stray declaration ends. Custom property names are stored decoded and escaped only when serialized; their values keep the authored source.
 
-**Registered properties hold for the whole document.** An `@property` rule in a shadow tree registers while its host is connected. Its initial URL keeps the base it was registered with.
+**Registered properties hold for the whole document.** An `@property` rule in a shadow tree registers while its host is connected. Its initial URL keeps the base it was registered with. `declaringTrees` remembers which trees declare one, so code that changes a tree's sheets passes that tree to `advanceRevision`; without it every tree is scanned again.
 
 **Sheets can move between Windows.** `adoptedStyleSheets` is Web IDL's observable array, and a tree moved into a frame can hold sheets of that frame's Window. Code that reads a sheet's state must allow for one this Window does not own (`sheetStates.get(sheet)`, not `sheetState(sheet)`).
 
 **Frames load when inserted.** A blank iframe has a document, and has fired `load`, by the time `append` returns. A removed frame loses `parent` and `top`, and a pending frame loads into the Window object scripts already hold.
 
-**Script preparation.** Parser-inserted scripts, their copies and scripts moved between documents follow jsdom 31.3.0's prepare steps: an empty or untyped script can be completed later, a script moved to another document does not run, and `document.write()` from an async script is ignored. Copies of a template's scripts do run, because jsdom's parser allows it. A style element holds back the document's load event until its imports arrive.
+**Script preparation.** Parser-inserted scripts, their copies and scripts moved between documents follow jsdom 31.3.0's prepare steps: an empty or untyped script can be completed later, a script moved to another document does not run, and `document.write()` from an async script is ignored. Copies of a template's scripts do run, because jsdom's parser allows it: `parserScripts` marks scripts that wait for their parser, `startedScripts` marks ones that never run again, and a clone copies only the second. A style element holds back the document's load event until its imports arrive.
 
 **Focus is fixed up once per frame.** When a rule hides the focused element, focus moves to the body at the next rendering step, not at the write. That step uses a host timer, so animation frame ids never collide with timer ids.
 
-**A script realm has its own `File` and `FormData`.** Node's `FormData` copies any `File` outside its own prototype chain. The realm's version keeps the appended object for readers and a Node copy for request bodies (`realm-interfaces.ts`).
+**A script realm has its own `File` and `FormData`.** Node's `FormData` copies any `File` outside its own prototype chain. The realm's version keeps the appended object for readers and a Node copy for request bodies (`realm-interfaces.ts`). Engine code must create these through `window.File` and `window.Blob`, never the globals.
 
-**Running Web Platform Tests locally.** `qualification/wpt-local.mjs` runs named test titles against RunDOM or jsdom without CI. Start the servers with its `serve` command and `WPT_CHECKOUT` pointing at a checkout of the revision jsdom pins, then run titles by substring; `--reference` runs jsdom and `--known` lists the recorded gaps.
+**State that selectors read outside the tree.** The fragment target and user validity are not attributes, so code that changes them calls `elementStateChanged()`; otherwise computed styles go stale.
+
+**A returning style element gets a new sheet.** Removing a `<style>` and inserting it again parses its text afresh, as in jsdom, so rules added with `insertRule` are lost. A style inside a shadow tree keeps its sheet when its host moves.
+
+**Which stylesheet errors reach the virtual console.** jsdom reports broken tokens and unbalanced blocks and stays silent about invalid rules. `css-diagnostics.ts` scans for those and lets the bundled jsdom parser word the few it finds; css-tree's own errors are never shown.
+
+**Known differences from jsdom 31.3.0.** A full local run of the 7,572 Web Platform Tests files jsdom runs leaves six assertions in four files, all kept on purpose:
+
+- `currentcolor-function-inheritance` (2): a child inherits the resolved color of `color-mix(… currentcolor …)`, as browsers do; jsdom resolves it again for each generation.
+- `WebKitCSSMatrix` (2): interfaces built on first use are accessors on the Window, where jsdom has data properties. Building them eagerly would slow every Window's creation.
+- `skip-not-fully-active` (1): RunDOM runs `srcdoc` documents and jsdom ignores them, so the frame in this test removes itself first.
+- `class-string-interface` (1): a realm's `Blob` extends Node's, so its tag shows through when a script deletes `Blob.prototype[Symbol.toStringTag]`.
+
+The suites do not cover these, which also differ: `parentStyleSheet` is null on rules inside `@function`; `--x:hover {}` inside `@media` is dropped; an `@property` rule in a shadow tree moved into an iframe does not register there; a `noscript` in a `createHTMLDocument()` document serializes escaped; `script.async` is true for parser-created scripts when scripts are disabled; and a script first inserted into an inert document runs once it is moved into the page.
+
+**Running Web Platform Tests locally.** `qualification/wpt-local.mjs` runs named test titles against RunDOM or jsdom without CI. Start the servers with its `serve` command and `WPT_CHECKOUT` pointing at a checkout of the revision jsdom pins, then run titles by substring; `--reference` runs jsdom and `--known` runs the recorded gaps. Without titles it runs everything, in about two minutes. Run whole directories before finishing a change: several regressions only showed there. Files the local server interrupts are retried one at a time.

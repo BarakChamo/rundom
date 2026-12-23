@@ -51,6 +51,7 @@ import {
   type UserAgentSnapshot,
 } from "./css-user-agent.js";
 import type { ChangeDependency, ChangeEpochs } from "./change-epochs.js";
+import { stylesheetErrors } from "./css-diagnostics.js";
 import { logicalCounterparts, logicalGroups, logicalPairs } from "./css-logical.js";
 import { acceptsAnchors, anchorComponents } from "./css-anchor.js";
 import { hasContextlessPercentage, serializeCSSMath } from "./css-numeric.js";
@@ -567,11 +568,7 @@ type ScopeSource = {
 /** A matched scoping root and its distance above the styled element. */
 type ScopedRoot = { root: Raw.ParentNode; proximity: number };
 type GroupOwner = {
-  parse: (
-    text: string,
-    namespaces?: Map<string, string>,
-    nesting?: NestingMode,
-  ) => Omit<SheetRecord, "sheet">;
+  parse: (text: string, namespaces?: Map<string, string>, nesting?: NestingMode) => ParsedSheet;
   namespaces: (sheet: Sheet | null) => Map<string, string> | undefined;
   nesting: (rule: object) => NestingMode | undefined;
   list: (rules: readonly Rule[]) => RuleList;
@@ -653,11 +650,11 @@ export function clearAdoptedStylesheets(root: Raw.ParentNode): void {
   if (state) state.values.length = 0;
 }
 
+type ParsedSheet = { text: string; rules: Rule[]; errors: string[] };
 type SheetRecord = {
   text: string;
   sheet: Sheet;
   rules: Rule[];
-  errors: string[];
   /** Settles once every nested import has loaded or failed. */
   imports?: Promise<boolean> | undefined;
 };
@@ -3503,7 +3500,7 @@ function createRuleInterfaces(
     text: string,
     namespaces?: Map<string, string>,
     nesting?: NestingMode,
-  ) => Omit<SheetRecord, "sheet">,
+  ) => ParsedSheet,
   Exception: typeof DOMException,
   mediaList: (text: string) => SheetMedia,
   matchesMedia: (media: SheetMedia) => boolean,
@@ -5383,7 +5380,7 @@ function parseSheet(
   namespaces?: Map<string, string>,
   nesting?: NestingMode,
   syntax?: ReturnType<typeof parseStyleSheetSyntax>,
-): Omit<SheetRecord, "sheet"> {
+): ParsedSheet {
   const { parse, generate, ident } = (sheetSyntaxEngine ??= require("./css-runtime.cjs")
     .cssTree as typeof import("css-tree"));
   // The parser retains its latest recovery callback. That callback captures only the error list.
@@ -7120,14 +7117,14 @@ export function createStyles(input: {
     syntax?: ReturnType<typeof parseStyleSheetSyntax>,
   ) {
     const state = sheetState(sheet);
-    if (text === "") return { text, errors: [], rules: state.rules, sheet, sourceVersion };
-    const { errors, rules } = parseRules(text, undefined, undefined, syntax);
+    if (text === "") return { text, rules: state.rules, sheet, sourceVersion };
+    const { rules } = parseRules(text, undefined, undefined, syntax);
     for (const rule of rules) {
       if (rule.kind === "namespace") state.mayHaveNamespace = true;
       ruleInterfaces().attach(rule, sheet);
       state.rules.push(rule);
     }
-    return { text, errors, rules: state.rules, sheet, sourceVersion };
+    return { text, rules: state.rules, sheet, sourceVersion };
   }
 
   function deferAttachedRules(
@@ -7138,7 +7135,6 @@ export function createStyles(input: {
   ) {
     const state = sheetState(sheet);
     const storage = state.rules;
-    const errors = syntax.errors;
     let pending: typeof syntax | undefined = syntax;
     // The first CSSOM access publishes the original mutable array, also used by rule lists.
     Object.defineProperty(state, "rules", {
@@ -7158,7 +7154,6 @@ export function createStyles(input: {
       sheet,
       text,
       sourceVersion,
-      errors,
       get rules() {
         return state.rules;
       },
@@ -7166,7 +7161,7 @@ export function createStyles(input: {
   }
 
   function reportErrors(record: SheetRecord): void {
-    for (const message of record.errors) input.report(record.text, new SyntaxError(message));
+    for (const error of stylesheetErrors(record.text)) input.report(record.text, error);
   }
 
   function loadImports(

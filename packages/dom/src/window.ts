@@ -3286,7 +3286,7 @@ function buildWindow(
       directionality,
       report: (text, error) => options.reportStyleError?.(text, error),
       reportInvalidImport: (url, base) =>
-        options.reportInvalidImport?.(url, base, new TypeError("Invalid URL")),
+        options.reportInvalidImport?.(url, base, new TypeError(`Invalid URL: ${url}`)),
       baseURL,
       documentEncoding: (node) => documentEncoding(ownerRecord(node)),
       track: trackStylesheet,
