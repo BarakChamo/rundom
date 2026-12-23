@@ -505,7 +505,7 @@ export function parseReferenceSelectors(
   const parsed = parseSelectorGrammar(
     text,
     relative ? "<relative-selector-list>" : "<selector-list>",
-    "@style",
+    ["@style"],
     namespaces,
   );
   const selectors = Array.isArray(parsed) ? (parsed as readonly ComplexSelector[]) : undefined;
@@ -522,13 +522,18 @@ export type ScopeSelectors = {
   readonly end?: readonly ComplexSelector[];
 };
 
-/** Parses the prelude of an `@scope` rule, or returns undefined when it is invalid. */
+/**
+ * Parses the prelude of an `@scope` rule, or returns undefined when it is invalid. Inside a style
+ * or scope rule, `nesting`, its start is relative to that rule.
+ */
 export function parseScopeBoundaries(
   text: string,
   namespaces?: ReadonlyMap<string, string>,
+  nesting?: "style" | "scope",
 ): ScopeSelectors | undefined {
   type Block = { readonly value: readonly ComplexSelector[] };
-  const parsed = parseSelectorGrammar(text, "<scope-boundaries>?", "@scope", namespaces);
+  const rules = nesting ? [`@${nesting}`, "@scope"] : ["@scope"];
+  const parsed = parseSelectorGrammar(text, "<scope-boundaries>?", rules, namespaces);
   const {
     isFailure,
     isOmitted,
@@ -548,7 +553,7 @@ export function parseScopeBoundaries(
 function parseSelectorGrammar(
   text: string,
   grammar: string,
-  rule: string,
+  rules: readonly string[],
   namespaces: ReadonlyMap<string, string> | undefined,
 ): unknown {
   const {
@@ -559,9 +564,12 @@ function parseSelectorGrammar(
   const {
     createVirtualContext,
   }: {
-    createVirtualContext(global: object, name: string): { namespaces: Map<string, string> };
+    createVirtualContext(
+      global: object,
+      names: readonly string[],
+    ): { namespaces: Map<string, string> };
   } = require("rundom-css-reference/lib/jsdom/living/css/parse/context.js");
-  const context = createVirtualContext(globalThis, rule);
+  const context = createVirtualContext(globalThis, rules);
   if (namespaces) for (const [prefix, uri] of namespaces) context.namespaces.set(prefix, uri);
   return parseGrammar(text, grammar, context);
 }

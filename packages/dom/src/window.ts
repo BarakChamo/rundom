@@ -2938,6 +2938,29 @@ function buildWindow(
       if (select) selectMembers(select);
       return optionSelected(node);
     },
+    unchecked: (node: Raw.Element) =>
+      (isInput(node) && /^(?:checkbox|radio)$/.test(inputType(node)) && !checkedness(node)) ||
+      (node.namespaceURI === html.NS.HTML &&
+        elementLocalName(node) === "option" &&
+        !statePseudos.checked(node)),
+    muted: (node: Raw.Element) => isMedia(node) && (wrapElement(node) as HTMLMediaElement).muted,
+    blank: (node: Raw.Element) => {
+      if (isInput(node)) {
+        const type = inputType(node);
+        if (/^(?:button|image|reset|submit)$/.test(type)) return false;
+        return /^(?:checkbox|radio)$/.test(type) ? !checkedness(node) : inputValue(node) === "";
+      }
+      if (node.namespaceURI !== html.NS.HTML) return false;
+      if (node.tagName === "textarea") return textareaValue(node) === "";
+      return (
+        node.tagName === "select" && (wrapElement(node) as HTMLSelectElement).selectedIndex === -1
+      );
+    },
+    // Media never plays, so every media element stays paused.
+    paused: isMedia,
+    "has-slotted": (node: Raw.Element) => isSlot(node) && flattenedSlotMembers(node).length > 0,
+    "user-valid": (node: Raw.Element) => userValidated.has(node) && matchesValidity(node, true),
+    "user-invalid": (node: Raw.Element) => userValidated.has(node) && matchesValidity(node, false),
     "run-dom-direction-ltr": (node: Raw.Element) => directionality(node) === "ltr",
     "run-dom-direction-rtl": (node: Raw.Element) => directionality(node) === "rtl",
     "run-dom-heading": (node: Raw.Element) => headingLevel(node) !== 0,
@@ -10633,6 +10656,9 @@ function buildWindow(
     return ownedFormControls(form, validationElements, true);
   }
 
+  /** Controls whose user validity is on: a form submission turns it on and a reset off. */
+  const userValidated = new WeakSet<Raw.Element>();
+
   function matchesValidity(node: Raw.Element, valid: boolean): boolean {
     if (node.namespaceURI !== html.NS.HTML) return false;
     if (node.tagName === "form") {
@@ -11105,6 +11131,10 @@ function buildWindow(
         : undefined;
   }
 
+  function isMedia(node: Raw.Element): boolean {
+    return node.namespaceURI === html.NS.HTML && /^(?:audio|video)$/.test(elementLocalName(node));
+  }
+
   function containedTextDirection(node: Raw.Element, assigned = false): "ltr" | "rtl" | null {
     const pending: Raw.Node[] = [
       ...(assigned ? slotMembers(node, true) : node.childNodes),
@@ -11120,10 +11150,10 @@ function buildWindow(
       } else if (tree.isElementNode(child)) {
         const name = elementLocalName(child);
         const htmlChild = child.namespaceURI === html.NS.HTML;
-        const dir = asciiLower(attribute(child, "dir") ?? "");
         if (
-          (htmlChild && /^(?:bdi|script|style|textarea)$/.test(name)) ||
-          /^(?:ltr|rtl|auto)$/.test(dir)
+          htmlChild &&
+          (/^(?:bdi|script|style|textarea)$/.test(name) ||
+            /^(?:ltr|rtl|auto)$/i.test(attribute(child, "dir") ?? ""))
         )
           continue;
         if (isSlot(child) && shadowHosts.has(treeRoot(child))) {

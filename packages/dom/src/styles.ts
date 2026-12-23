@@ -339,7 +339,8 @@ const unitlessLineHeights = new WeakMap<object, string>();
 const publicLineHeights = new WeakMap<object, string>();
 type QualifiedRule = DeclarationRule &
   GroupingRuleView & { readonly type: 1; selectorText: string };
-type NestingMode = "style" | "scope";
+/** What a nested rule is relative to; `scope-in-style` keeps the at-rule limits of style rules. */
+type NestingMode = "style" | "scope" | "scope-in-style";
 type StyleRule = (
   | MarginData
   | StartingStyleRule
@@ -540,7 +541,12 @@ type ScopeBoundaries = {
 type ScopeSource = {
   readonly selectors: ScopeSelectors;
   readonly namespaces: ReadonlyMap<string, string> | undefined;
-  compiled?: { parent: RuleSelection | undefined; quirks: boolean; value: ScopeBoundaries };
+  compiled?: {
+    parent: RuleSelection | undefined;
+    scoped: boolean;
+    quirks: boolean;
+    value: ScopeBoundaries;
+  };
 };
 /** A matched scoping root and its distance above the styled element. */
 type ScopedRoot = { root: Raw.ParentNode; proximity: number };
@@ -724,6 +730,27 @@ function outranks(candidate: CascadePriority, incumbent: CascadePriority): boole
   if (candidateDistance !== incumbentDistance) return candidateDistance < incumbentDistance;
   if (candidate.block !== incumbent.block) return (candidate.block ?? 0) > (incumbent.block ?? 0);
   return (candidate.order ?? 0) > (incumbent.order ?? 0);
+}
+
+/** Whether the `revert`, `revert-layer` or `revert-rule` winner takes `candidate` out of the cascade. */
+function rollbackRemoves(
+  rollback: CascadePriority & { value: string },
+  candidate: CascadePriority,
+): boolean {
+  if (candidate === rollback) return true;
+  const keyword = rollback.value.toLowerCase();
+  if (keyword === "revert") return candidate.context >= 0;
+  if (keyword === "revert-rule")
+    return rollback.block !== undefined && candidate.block === rollback.block;
+  if (candidate.context < 0) return false;
+  const sameContext =
+    (candidate.context === 0 || candidate.context === 3) ===
+    (rollback.context === 0 || rollback.context === 3);
+  if (!sameContext) return false;
+  if (rollback.layerIndex === Infinity) return candidate.layerIndex === Infinity;
+  // Important rollback removes the current layer and every normal/important
+  // declaration between its two levels in the cascade, including inline normals.
+  return (candidate.layerIndex ?? Infinity) >= (rollback.layerIndex ?? Infinity);
 }
 
 function physicalBorderSides(writingMode: string, rtl: boolean): readonly string[] {
@@ -3791,18 +3818,23 @@ function createRuleInterfaces(
         if (
           ordinary.rules.length === 1 &&
           entry &&
-          !["media", "supports", "container", "scope", "layer-block"].includes(entry.kind)
+          (mode === "scope"
+            ? ["import", "namespace"].includes(entry.kind)
+            : ![
+                "media",
+                "supports",
+                "container",
+                "scope",
+                "starting-style",
+                "layer-block",
+              ].includes(entry.kind))
         )
           throw new Exception(
             "This at-rule is not allowed inside a style rule",
             "HierarchyRequestError",
           );
       }
-      const parsed = group.owner.parse(
-        text,
-        group.owner.namespaces(sheet),
-        group.owner.nesting(this),
-      );
+      const parsed = group.owner.parse(text, group.owner.namespaces(sheet), mode);
       const { rules } = parsed;
       const errors = parsed.errors.filter((message) => message !== "Colon is expected");
       const entry = rules[0];
@@ -3845,16 +3877,17 @@ function createRuleInterfaces(
   }
 
   function nestingMode(rule: object): NestingMode | undefined {
+    let isScoped = false;
     // Every parent step leaves a node in the finite, acyclic CSSOM rule tree.
     for (
       let current: object | null = rule;
       current;
       current = ruleRecord(current).parentRule ?? null
     ) {
-      if (current instanceof CSSStyleRule) return "style";
-      if (current instanceof CSSScopeRule) return "scope";
+      if (current instanceof CSSStyleRule) return isScoped ? "scope-in-style" : "style";
+      if (current instanceof CSSScopeRule) isScoped = true;
     }
-    return undefined;
+    return isScoped ? "scope" : undefined;
   }
   class CSSStyleRule extends CSSGroupingRule<1> implements DeclarationRule {
     constructor(
@@ -4900,7 +4933,7 @@ function parseRuleSelection({
     const parsed = parseReferenceSelectors(source, namespaces, nesting !== undefined);
     if (!parsed) return;
     const isNested = nesting === "style";
-    const selectors = nesting === "scope" ? absoluteSelectors(parsed, true) : parsed;
+    const selectors = nesting && !isNested ? absoluteSelectors(parsed, true) : parsed;
     selection = {
       text: isNested
         ? parsed
@@ -5499,18 +5532,20 @@ function parseSheet(
     }
     if (
       mode &&
+      mode !== "scope" &&
       node.type === "Atrule" &&
-      !(mode === "scope" && node.name === "property") &&
       !["media", "supports", "container", "layer", "scope", "import", "namespace"].includes(
         node.name,
       )
     )
       return;
-    if (mode === "style" && node.type === "Atrule" && node.name === "layer" && !node.block) return;
+    if (mode && mode !== "scope" && node.type === "Atrule" && node.name === "layer" && !node.block)
+      return;
     if (node.type === "Atrule" && node.name === "scope" && node.block) {
       const boundaries = parseScopeBoundaries(
         node.prelude ? generate(node.prelude).trim() : "",
         namespaces,
+        mode && (mode === "style" ? mode : "scope"),
       );
       if (!boundaries) return;
       const { start, end } = boundaries;
@@ -5519,7 +5554,7 @@ function parseSheet(
         end: end ? serializeReferenceSelectors(end, namespaces) : null,
       };
       const nested: Rule[] = [];
-      readContents(node.block, nested, "scope");
+      readContents(node.block, nested, mode && mode !== "scope" ? "scope-in-style" : "scope");
       target.push({
         kind: "scope",
         rules: nested,
@@ -5553,7 +5588,11 @@ function parseSheet(
         const build = (): Declaration => {
           const style = declaration();
           for (const entry of child.block.children) {
-            if (entry.type === "Declaration" && !entry.important)
+            if (
+              entry.type === "Declaration" &&
+              !entry.important &&
+              !/^animation(?!-(?:timing-function|composition)$)/i.test(entry.property)
+            )
               style.setProperty(entry.property, generate(entry.value));
           }
           return style;
@@ -7421,20 +7460,28 @@ export function createStyles(input: {
   function scopeBoundaries(
     source: ScopeSource,
     parent: RuleSelection | undefined,
+    scoped: boolean,
     quirks: boolean,
   ): ScopeBoundaries {
     const { compiled, namespaces, selectors } = source;
-    if (compiled?.parent === parent && compiled?.quirks === quirks) return compiled.value;
+    if (compiled?.parent === parent && compiled?.scoped === scoped && compiled?.quirks === quirks)
+      return compiled.value;
     const environment = selectorEnvironment(namespaces, quirks);
     const { start, end } = selectors;
     const value = {
-      start: start && compileReferenceSelectors(start, environment, parent?.entries),
+      start:
+        start &&
+        compileReferenceSelectors(
+          start[0]?.relative && (scoped || parent) ? absoluteSelectors(start, scoped) : start,
+          environment,
+          parent?.entries,
+        ),
       end: end && compileReferenceSelectors(absoluteSelectors(end, true), environment),
       treeDependent:
         parent?.treeDependent !== false &&
         selectorDependencies(referencePseudos([...(start ?? []), ...(end ?? [])])).treeDependent,
     };
-    source.compiled = { parent, quirks, value };
+    source.compiled = { parent, scoped, quirks, value };
     return value;
   }
 
@@ -7479,8 +7526,7 @@ export function createStyles(input: {
         if (isInTree(entry) && start.some(({ match }) => match(entry.node, enclosing?.root)))
           roots.push({ root: entry.node, proximity });
       }
-    } else if (enclosing) roots.push(enclosing);
-    else {
+    } else {
       const owner = sheetState(sheet).owner?.parentNode;
       const root =
         owner && tree.isElementNode(owner)
@@ -9691,8 +9737,15 @@ export function createStyles(input: {
         : [{ node, scope: root }];
     let inheritedFrame: ComputedFrame | undefined;
     let scope = root;
-    for (let parent = node.parentNode; parent;) {
+    for (let child = node, parent: Raw.ParentNode | null = node.parentNode; parent;) {
       if (tree.isElementNode(parent)) {
+        // A slotted element inherits from its slot.
+        const slot = input.shadowRoot(parent) && input.assignedSlot(child);
+        if (slot) {
+          parent = slot;
+          scope = input.styleScope(slot);
+        }
+        child = parent;
         if (proof && scope === root) {
           const known = computedFrames.get(parent)?.ancestor;
           if (completedFrame(known, parent, proof.tree)) {
@@ -9936,7 +9989,7 @@ export function createStyles(input: {
         scoped: ScopedRoot | undefined,
         targetScope: Raw.ParentNode | undefined,
       ): ScopedRoot[] {
-        const boundaries = scopeBoundaries(source, parentSelection, quirks);
+        const boundaries = scopeBoundaries(source, parentSelection, scoped !== undefined, quirks);
         if (!boundaries.treeDependent) reusableEligible = false;
         return scopingRoots(boundaries, element, sheet, targetScope, scoped);
       }
@@ -10304,7 +10357,9 @@ export function createStyles(input: {
         let tokenReaders: string[] | undefined;
 
         // `revert-layer` can bring back a declaration that lost to one in the layer it removes.
-        const collectLosers = inputs.some(({ layerIndex }) => layerIndex !== undefined);
+        let collectLosers = inputs.some(({ layerIndex }) => layerIndex !== undefined);
+        // `revert-rule` on one side of a flow-relative pair also removes its rule's other side.
+        let revertsPairedRule = false;
         // Cached frames return above without allocating winner-expansion closures.
         const consider = (name: string, candidate: Winner): void => {
           const previous = winners.get(name);
@@ -10365,7 +10420,11 @@ export function createStyles(input: {
                     ? 0.25
                     : 0
                   : 1 + offset;
-            if (value.length === 11 && value.toLowerCase() === "revert-rule") continue;
+            if (value.length === 11 && value.toLowerCase() === "revert-rule") {
+              // Without a pair, a rule holds one declaration per name, so skipping it suffices.
+              if (!logicalCounterparts.has(name)) continue;
+              hasRollback = revertsPairedRule = true;
+            }
             if (
               (value.length === 6 || value.length === 12) &&
               /^(?:revert|revert-layer)$/i.test(value)
@@ -10476,9 +10535,6 @@ export function createStyles(input: {
             consider(name, winner);
           }
         };
-        if (activePseudo === "::before" || activePseudo === "::after")
-          winners.set("content", { context: -1, weight: 0, value: "none" });
-        if (pseudoDisplay) winners.set("display", { context: -1, weight: 0, value: pseudoDisplay });
         const block = themeEntries && themeBlocks.get(themeEntries);
         // Only a single contribution may own each projected name. Its first name
         // marks the original insertion position while ordinary winners are resolved.
@@ -10492,47 +10548,91 @@ export function createStyles(input: {
             ? block
             : undefined;
         const marker = theme?.names[0];
-        for (const source of inputs) {
-          if (theme && marker && source.entries === themeEntries) {
-            winners.set(marker, { context: 0, weight: 0, value: "" });
-          } else expand(source);
+        const collectWinners = (): void => {
+          if (pseudoDisplay)
+            winners.set("display", { context: -1, weight: 0, value: pseudoDisplay });
+          for (const source of inputs) {
+            if (theme && marker && source.entries === themeEntries) {
+              winners.set(marker, { context: 0, weight: 0, value: "" });
+            } else expand(source);
+          }
+        };
+        collectWinners();
+        if (revertsPairedRule && !collectLosers) {
+          // The declarations the removed rule outranked were dropped; collect them as well.
+          collectLosers = true;
+          winners.clear();
+          collectWinners();
         }
+        /** The pairs of flow-relative and physical longhands in this element's own flow. */
+        const flowPairs = (): ReadonlyMap<string, string> => {
+          const flow = (name: string, initial: string): string => {
+            const value = winners.get(name)?.value.toLowerCase() ?? "inherit";
+            // shortcut: a var() direction or writing mode counts as inherited here; substitute it first if pages rely on that
+            return value === "initial"
+              ? initial
+              : /^(?:inherit|unset)$|\(/.test(value)
+                ? prior?.getPropertyValue(name) || initial
+                : value;
+          };
+          const writingMode = flow("writing-mode", "horizontal-tb");
+          const rtl =
+            flow("direction", "ltr") === "rtl" &&
+            !(
+              writingMode.startsWith("vertical-") && flow("text-orientation", "mixed") === "upright"
+            );
+          return logicalPairs(writingMode, rtl);
+        };
         // Flat styles avoid allocating rollback exclusions or scanning untouched UA winners.
         if (hasRollback) {
-          for (const [name, winner] of winners) {
-            let current: Winner | undefined = winner;
+          const isRollback = ({ value }: Winner) => /^revert(?:-layer|-rule)?$/i.test(value);
+          /** The declaration left after every rollback among `chains`, histories headed by winners. */
+          const rolledBack = (...chains: Winner[]): Winner | undefined => {
+            const candidates: Winner[] = [];
+            // Each history is a finite list of losing declarations.
+            for (const chain of chains)
+              for (let at: Winner | undefined = chain; at; at = at.previous) candidates.push(at);
             const excluded: Winner[] = [];
-            // Each rollback excludes at least its own declaration from this finite candidate chain.
-            while (current && /^(?:revert|revert-layer)$/i.test(current.value)) {
-              excluded.push(current);
+            // Each pass excludes at least the rollback that led to it.
+            for (;;) {
               let best: Winner | undefined;
-              for (
-                let candidate: Winner | undefined = winner;
-                candidate;
-                candidate = candidate.previous
-              ) {
-                const blocked = excluded.some((rollback) => {
-                  if (rollback.value.toLowerCase() === "revert") return candidate.context >= 0;
-                  if (candidate.context < 0) return false;
-                  const sameContext =
-                    (candidate.context === 0 || candidate.context === 3) ===
-                    (rollback.context === 0 || rollback.context === 3);
-                  if (!sameContext) return false;
-                  if (rollback.layerIndex === Infinity) return candidate.layerIndex === Infinity;
-                  // Important rollback removes the current layer and every normal/important
-                  // declaration between its two levels in the cascade, including inline normals.
-                  return (candidate.layerIndex ?? Infinity) >= (rollback.layerIndex ?? Infinity);
-                });
-                if (!blocked && (!best || outranks(candidate, best))) best = candidate;
-              }
-              current = best;
+              for (const candidate of candidates)
+                if (
+                  !excluded.some((rollback) => rollbackRemoves(rollback, candidate)) &&
+                  (!best || outranks(candidate, best))
+                )
+                  best = candidate;
+              if (!best || !isRollback(best)) return best;
+              excluded.push(best);
             }
+          };
+          const settle = (name: string, current: Winner | undefined): void => {
             if (!current) winners.delete(name);
-            else {
-              if (current.previous) current.previous = undefined;
-              if (current !== winner) winners.set(name, current);
+            else if (current !== winners.get(name)) winners.set(name, current);
+          };
+          const pairedRollbacks = new Set<string>();
+          for (const [name, winner] of winners) {
+            if (!isRollback(winner)) continue;
+            if (logicalCounterparts.has(name)) pairedRollbacks.add(name);
+            else settle(name, rolledBack(winner));
+          }
+          if (pairedRollbacks.size) {
+            // The two sides of a pair share one cascade, so a rollback removes both.
+            for (const [logical, physical] of flowPairs()) {
+              if (!pairedRollbacks.has(logical) && !pairedRollbacks.has(physical)) continue;
+              const logicalWinner = winners.get(logical);
+              const physicalWinner = winners.get(physical);
+              const current = rolledBack(
+                ...[logicalWinner, physicalWinner].filter((winner) => winner !== undefined),
+              );
+              let isLogical = false;
+              for (let at = logicalWinner; at && !isLogical; at = at.previous)
+                isLogical = at === current;
+              settle(logical, isLogical ? current : undefined);
+              settle(physical, isLogical ? undefined : current);
             }
           }
+          for (const winner of winners.values()) if (winner.previous) winner.previous = undefined;
         } else if (hasHistory) {
           for (const winner of winners.values()) if (winner.previous) winner.previous = undefined;
         }
@@ -10623,9 +10723,13 @@ export function createStyles(input: {
                 placements.push({ before: name, end: customEnd });
                 placedEnd = customEnd;
               }
+              // A flow-relative longhand inherits the parent's physical one in this element's flow.
+              const source =
+                (value === "inherit" && logicalCounterparts.has(name) && flowPairs().get(name)) ||
+                name;
               winners.set(name, {
                 ...(winner ?? { context: 0, weight: 0 }),
-                value: tokens ?? prior?.getPropertyValue(name) ?? "",
+                value: tokens ?? prior?.getPropertyValue(source) ?? "",
               });
             }
           }
@@ -10848,6 +10952,13 @@ export function createStyles(input: {
           return value && !/^(?:initial|unset|revert(?:-layer)?)$/.test(value) ? value : fallback;
         };
         const display = layoutValue("display", "inline");
+        if (
+          activePseudo === "::before" || activePseudo === "::after"
+            ? layoutValue("content", "normal") === "normal"
+            : activePseudo === "::marker" &&
+              !/\blist-item\b/.test(prior?.getPropertyValue("display") ?? "")
+        )
+          winners.set("content", { context: -1, weight: 0, value: "none" });
         const rootBox = documentChild && !activePseudo;
         let transformedDisplay: string | undefined;
         if (display === "contents") {

@@ -387,7 +387,7 @@ describe("DOM operation scaling", () => {
       if (!subject) throw new Error("Expected the :has() subject");
       const { document } = window;
       for (let index = 0; index < 8; index++) {
-        document.body.append(document.createElement("span"));
+        document.body?.append(document.createElement("span"));
         void window.getComputedStyle(subject).color;
       }
     },
