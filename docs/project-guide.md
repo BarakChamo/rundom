@@ -397,4 +397,20 @@ First-use CSS cost (2026-12-17). A contextual longhand (easing lists, CSS-wide k
 
 **A document without a `<base>` remembers that.** Resolving the document base searched the whole tree after every URL change. The cache now also records that there is no base element, and an inserted `<base>` clears it: `history.replaceState` on a 600-element page went from 26 µs to 0.2 (jsdom 27).
 
+**Specified values go through the reference grammar.** A longhand's text is stored as written only when the direct tier can prove it canonical; everything else is parsed and serialized by the bundled jsdom grammar. Blocks where a later longhand changes an earlier shorthand (`border`, `background`, `font`, `all`) record that overlap while parsing and build jsdom's ordered declaration on the first script read. The cascade keeps reading the stored values, so a page that never inspects such a block pays nothing.
+
+**CSS source follows the grammar, not css-tree.** css-tree tokenizes stylesheets, but its preludes and error recovery are looser than jsdom's. Container conditions, scope limits, namespace rules and keyframe blocks are checked by the reference grammar, and `css-nesting.ts` decides where a stray declaration ends. Custom property names are stored decoded and escaped only when serialized; their values keep the authored source.
+
+**Registered properties hold for the whole document.** An `@property` rule in a shadow tree registers while its host is connected. Its initial URL keeps the base it was registered with.
+
+**Sheets can move between Windows.** `adoptedStyleSheets` is Web IDL's observable array, and a tree moved into a frame can hold sheets of that frame's Window. Code that reads a sheet's state must allow for one this Window does not own (`sheetStates.get(sheet)`, not `sheetState(sheet)`).
+
+**Frames load when inserted.** A blank iframe has a document, and has fired `load`, by the time `append` returns. A removed frame loses `parent` and `top`, and a pending frame loads into the Window object scripts already hold.
+
+**Script preparation.** Parser-inserted scripts, their copies and scripts moved between documents follow jsdom 31.3.0's prepare steps: an empty or untyped script can be completed later, a script moved to another document does not run, and `document.write()` from an async script is ignored. Copies of a template's scripts do run, because jsdom's parser allows it. A style element holds back the document's load event until its imports arrive.
+
+**Focus is fixed up once per frame.** When a rule hides the focused element, focus moves to the body at the next rendering step, not at the write. That step uses a host timer, so animation frame ids never collide with timer ids.
+
+**A script realm has its own `File` and `FormData`.** Node's `FormData` copies any `File` outside its own prototype chain. The realm's version keeps the appended object for readers and a Node copy for request bodies (`realm-interfaces.ts`).
+
 **Running Web Platform Tests locally.** `qualification/wpt-local.mjs` runs named test titles against RunDOM or jsdom without CI. Start the servers with its `serve` command and `WPT_CHECKOUT` pointing at a checkout of the revision jsdom pins, then run titles by substring; `--reference` runs jsdom and `--known` lists the recorded gaps.
