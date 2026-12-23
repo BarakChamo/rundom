@@ -43,48 +43,6 @@ const orders: Record<string, (longhand: string, shorthand: string) => string> = 
 };
 const origins = ["rule", "attribute", "setProperty"] as const;
 
-// Known serialization differences that predate the priority fix. Computed values, values and
-// priorities match jsdom in every case; these differ only in cssText or item() order. Remove a
-// key when it is fixed.
-const knownSerialization = new Set([
-  // RunDOM's border serializer neither combines important sides into `border` nor keeps
-  // `border-image` with the sides, and lists an important longhand after the shorthand's others.
-  ..."rule|attribute"
-    .split("|")
-    .flatMap((origin) =>
-      ["L!S", "S!L", "L!S!", "S!L!", "LS!"].map((order) => `${origin} ${order} border-top-width`),
-    ),
-  ..."setProperty S!L|setProperty L!S!|setProperty S!L!|setProperty LS!"
-    .split("|")
-    .map((key) => `${key} border-top-width`),
-  "rule L!S border-top-color",
-  "attribute L!S border-top-color",
-  "rule L!S border-left-style",
-  "attribute L!S border-left-style",
-  "setProperty S!L border-left-style",
-  // RunDOM serializes `outline` as "solid 1px" and its initial colour as currentcolor, not auto.
-  ...["rule", "attribute", "setProperty"]
-    .flatMap((origin) =>
-      ["L!S", "S!L", "L!S!", "S!L!", "LS!"].map((order) => `${origin} ${order} outline-width`),
-    )
-    .filter((key) => key !== "attribute L!S outline-width"),
-  // A stored background shorthand keeps its longhands in cssstyle's order.
-  "rule S!L! background-color",
-  "attribute S!L! background-color",
-  // setProperty replaces a longhand in place in jsdom; RunDOM's cssstyle appends some.
-  "setProperty S!L margin-top",
-  "setProperty S!L! margin-top",
-  "setProperty L!S font-size",
-  "setProperty L!S! font-size",
-  "setProperty LS! font-size",
-  "setProperty L!S background-color",
-  "setProperty S!L background-color",
-  "setProperty L!S! background-color",
-  "setProperty LS! background-color",
-  "setProperty S!L flex-grow",
-  "setProperty S!L! flex-grow",
-]);
-
 type Reading = { computed: string; declared: string; text: string; items: string };
 
 function read(
@@ -142,9 +100,8 @@ describe("CSSStyleDeclaration priorities between a longhand and its shorthand", 
           // Then: computed values, values and priorities match jsdom
           if (ours.computed !== theirs.computed || ours.declared !== theirs.declared)
             values.push(`${key}: ${JSON.stringify(ours)} ${JSON.stringify(theirs)}`);
-          // And: cssText and item order match jsdom, except the known differences
-          const same = ours.text === theirs.text && ours.items === theirs.items;
-          if (same === knownSerialization.has(key)) serialization.push(key);
+          // And: cssText and item order match jsdom
+          if (ours.text !== theirs.text || ours.items !== theirs.items) serialization.push(key);
         }
     expect(values).toEqual([]);
     expect(serialization).toEqual([]);

@@ -7,7 +7,8 @@ import { directEasingList, directExpansion, serializeRGB } from "./css-direct-va
 import type { RegisteredProperty } from "./css-reference.js";
 
 const require = createRequire(import.meta.url);
-export const substitutionFunction = /(?:^|[^\w-])(?:attr|ident|if|random(?:-item)?)\(/i;
+export const substitutionFunction =
+  /(?:^|[^\w-])(?:attr|env|ident|if|inherit|random(?:-item)?)\(|(?:^|[^\w-])--[\w-]+\(/i;
 
 const winnerFunctions =
   /^(?:calc|cubic-bezier|steps|rgba?|hsla?|hwb|(?:ok)?la[bc]|(?:ok)?lch|color)$/i;
@@ -190,6 +191,10 @@ const ownComputedValues = new Map<string, ReadonlySet<string>>(
     "background-position-x": "0% 50% 100%",
     "background-position-y": "0% 50% 100%",
     "list-style-image": "none",
+    "text-shadow": "none",
+    "scrollbar-color": "auto",
+    "font-variation-settings": "normal",
+    "link-parameters": "none",
   }).map(([name, words]) => [name, new Set(words.split(" "))]),
 );
 
