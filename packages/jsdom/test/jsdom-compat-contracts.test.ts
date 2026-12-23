@@ -682,3 +682,27 @@ describe.each(providers)("$name HTMLElement.innerText", ({ Constructor }) => {
     }
   });
 });
+
+describe.each(providers)("$name calculations with viewport units", ({ Constructor }) => {
+  it.each([
+    ["width", "calc(1px - 1vw)", "0px"],
+    ["height", "calc(1em - 50vh)", "0px"],
+    ["min-width", "calc(-1 * 1vw)", "0px"],
+    ["min-height", "calc(1px - 1vmin)", "0px"],
+    ["max-width", "calc(1px - 1vw)", "0px"],
+    ["font-size", "calc(10% - 1vw)", "0px"],
+    ["margin-left", "calc(0px - 1vw)", "-10.24px"],
+    ["width", "calc(1px + 1vw)", "11.24px"],
+  ])("should clamp %s: %s to the property's range", (property, value, expected) => {
+    // Given: a length that depends on the 1024 by 768 viewport.
+    const { window } = new Constructor(`<p style="${property}: ${value}"></p>`);
+    try {
+      // When: its computed value is read.
+      const style = window.getComputedStyle(window.document.querySelector("p")!);
+      // Then: a result below the property's range becomes zero, not the initial value.
+      expect(style.getPropertyValue(property)).toBe(expected);
+    } finally {
+      window.close();
+    }
+  });
+});

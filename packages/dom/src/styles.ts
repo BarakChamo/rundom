@@ -6051,6 +6051,7 @@ function computeFontSize(
   if (absolute !== undefined) return absolute;
   if (keyword === "larger") return parentSize * 1.2;
   if (keyword === "smaller") return parentSize / 1.2;
+  const specified = value;
   value = computeNumericValue(
     resolveFontRelativeLengths(value, parentSize, rootSize, parentSize),
     readViewport,
@@ -6058,7 +6059,9 @@ function computeFontSize(
   const match = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|%)$/i.exec(value);
   if (!match) return undefined;
   const amount = Number(match[1]);
-  if (!Number.isFinite(amount) || amount < 0) return undefined;
+  if (!Number.isFinite(amount)) return undefined;
+  // A calculation clamps to the property's range; a negative literal is invalid.
+  if (amount < 0) return mathFunction.test(specified) ? 0 : undefined;
   switch (match[2]?.toLowerCase()) {
     case "%":
       return (parentSize * amount) / 100;
@@ -6427,14 +6430,19 @@ function computedFontWeight(value: string, parent: string): string {
   return Number.isFinite(number) ? String(Math.min(1000, Math.max(1, number))) : value;
 }
 
-function roundComputedInteger(property: string, source: string, value: string): string {
-  if (!/^(?:calc|min|max|clamp)\(/i.test(source) || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value))
-    return value;
+const mathFunction = /^(?:calc|min|max|clamp)\(/i;
+
+/** Fits a calculation's result to its property: negative lengths clamp, fractions round. */
+function fitCalculation(property: string, source: string, value: string): string {
+  if (!mathFunction.test(source)) return value;
+  const isNegativeLength = /^-[\d.]+(?:px|%)$/.test(value);
   const number = Number(value);
-  if (Number.isInteger(number)) return value;
+  const isFraction = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value) && !Number.isInteger(number);
+  if (!isNegativeLength && !isFraction) return value;
   const { parsePropertyValue }: { parsePropertyValue: (name: string, value: string) => unknown } =
     require("./css-runtime.cjs").cssStyle;
   if (parsePropertyValue(property, value) !== undefined) return value;
+  if (isNegativeLength) return "0px";
   const rounded = String(Math.round(number));
   return parsePropertyValue(property, rounded) !== undefined ? rounded : value;
 }
@@ -9363,7 +9371,7 @@ export function createStyles(input: {
       const value =
         substituted === undefined || isCustomProperty || name === "font"
           ? substituted
-          : roundComputedInteger(
+          : fitCalculation(
               name,
               substituted,
               computeNumericValue(
