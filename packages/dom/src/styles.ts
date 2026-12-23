@@ -1180,6 +1180,57 @@ function cssInput(value: unknown, replaceEscapedEOF = true): string {
     : normalized;
 }
 
+/** Trims CSS whitespace only: an identifier may end in any other space character. */
+function trimCSS(value: string): string {
+  return value.trim().length === value.length
+    ? value
+    : value.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "");
+}
+
+/** Whether a custom property's validity or stored text depends on its tokens. */
+function needsCustomGrammar(value: string): boolean {
+  if (!/[()[\]{}'"!;\\]|\/\*/.test(value)) return false;
+  if (/['"!;\\]|\/\*/.test(value) || substitutionFunction.test(value)) return true;
+  const open: string[] = [];
+  for (const [bracket] of value.matchAll(/[()[\]{}]/g)) {
+    if (bracket === "(") open.push(")");
+    else if (bracket === "[") open.push("]");
+    else if (bracket === "{") open.push("}");
+    else if (open.pop() !== bracket) return true;
+  }
+  return open.length !== 0;
+}
+
+/** The declared name behind its escapes, as CSSOM exposes it. */
+function declaredName(source: string): string {
+  if (!source.includes("\\")) return source;
+  const { ident }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
+  return ident.decode(source);
+}
+
+/** The identifier that parses back to a declared name. */
+function serializedName(name: string): string {
+  if (!name.startsWith("--") || /^[-\w\u0080-\uffff]+$/.test(name)) return name;
+  const { ident }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
+  return ident.encode(name);
+}
+
+/** Whether a declaration's source has a string or URL that a newline or stray quote ended. */
+function hasBadToken(source: string): boolean {
+  const {
+    tokenize,
+    tokenTypes,
+  }: typeof import("css-tree") & {
+    tokenTypes: { BadString: number; BadUrl: number };
+    tokenize(source: string, visit: (type: number) => void): void;
+  } = require("./css-runtime.cjs").cssTree;
+  let bad = false;
+  tokenize(source, (type) => {
+    bad ||= type === tokenTypes.BadString || type === tokenTypes.BadUrl;
+  });
+  return bad;
+}
+
 const cssNumericToken = /^[+-]?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?$/i;
 const alphaValueProperty = /^(?:(?:fill-|stroke-|flood-|stop-)?opacity|shape-image-threshold)$/;
 
@@ -1734,7 +1785,7 @@ function createDeclarationInterface(key: symbol) {
         this.#overlap === overlappingBlock ? this.reference() : orderedStyles.get(this);
       if (ordered) return ordered.cssText;
       const plain = this.#plainBlockText();
-      let text = plain ?? super.cssText;
+      let text = plain ?? this.#dependencyText();
       const pending = shorthandSources?.get(this)?.size;
       if (pending || this.#completesShorthand()) {
         // CSSOM deliberately hides the value of a longhand with a pending shorthand.
@@ -1755,7 +1806,10 @@ function createDeclarationInterface(key: symbol) {
             ? "initial"
             : super.getPropertyValue(name);
           declarations.push(
-            name + ": " + value + (super.getPropertyPriority(name) ? " !important;" : ";"),
+            serializedName(name) +
+              ": " +
+              (value === " " ? "" : value) +
+              (super.getPropertyPriority(name) ? " !important;" : ";"),
           );
         }
         text = serializeDeclarationBlock(declarations.join(" "), shorthandSources?.get(this));
@@ -1916,6 +1970,19 @@ function createDeclarationInterface(key: symbol) {
       }
       return false;
     }
+    /** cssstyle's block text, with the custom properties it writes unescaped respelled. */
+    #dependencyText(): string {
+      let text = super.cssText;
+      for (let i = 0; i < this._length; i++) {
+        const name = this[i] ?? "";
+        if (!name.startsWith("--")) continue;
+        const value = this._values.get(name) ?? "";
+        const declared = serializedName(name);
+        if (declared !== name || value === " ")
+          text = text.replace(`${name}: ${value}`, () => `${declared}: ${value.trimStart()}`);
+      }
+      return text;
+    }
     // cssstyle's block serializer only rewrites shorthands and border declarations; a block
     // without them is its declarations in order, which skips its per-call normalization.
     // It also records in #plainRescan whether the text needs jsdom's block serializer, which
@@ -1938,7 +2005,7 @@ function createDeclarationInterface(key: symbol) {
           this.getPropertyValue(name);
         rescan ||= !!(kind & plainRescan) || value.includes("; ");
         const priority = this._priorities.get(name);
-        text += `${text ? " " : ""}${name}: ${value}${priority ? ` !${priority}` : ""};`;
+        text += `${text ? " " : ""}${serializedName(name)}: ${value === " " ? "" : value}${priority ? ` !${priority}` : ""};`;
       }
       if (rescan) rescan = blockSerializedDeclaration.test(text);
       this.#plainRescan = rescan;
@@ -1984,7 +2051,7 @@ function createDeclarationInterface(key: symbol) {
         if (!owner) throw new TypeError("Illegal invocation");
         return owner.removeProperty.call(this, property);
       }
-      const name = canonicalProperty(cssInput(property));
+      const name = canonicalProperty(cssInput(property, false));
       if (this._readonly)
         throw new this._global.DOMException(
           `Cannot remove property "${property}" from a read-only style declaration.`,
@@ -2007,7 +2074,10 @@ function createDeclarationInterface(key: symbol) {
         owner.setText.call(this, text);
         return;
       }
-      const value = cssInput(text);
+      let value = String(text ?? "")
+        .toWellFormed()
+        .replace(/\0/g, "\uFFFD");
+      if (value.endsWith("\\")) value = value.slice(0, -1) + "\uFFFD";
       if (this._readonly) {
         throw new this._global.DOMException(
           "Cannot set cssText on a read-only style declaration.",
@@ -2042,8 +2112,13 @@ function createDeclarationInterface(key: symbol) {
       super.cssText = "";
       const { parse, generate }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
       let list: CssNode;
+      const mayBreakString = /["'(][^]*[\n\r\f]/.test(text);
       try {
-        list = parse(text, { context: "declarationList", parseValue: false });
+        list = parse(text, {
+          context: "declarationList",
+          parseValue: false,
+          positions: mayBreakString,
+        });
       } catch (error) {
         if (!(error instanceof SyntaxError)) throw error;
         return;
@@ -2062,11 +2137,17 @@ function createDeclarationInterface(key: symbol) {
           return;
         }
         if (node.type !== "Declaration") return;
-        const name = node.property.startsWith("--")
-          ? node.property
-          : canonicalProperty(node.property.toLowerCase());
-        const value = generate(node.value).trim();
-        if (!value && name.startsWith("--") && name !== "--") {
+        if (typeof node.important === "string" && node.important.toLowerCase() !== "important")
+          return;
+        if (node.loc && hasBadToken(text.slice(node.loc.start.offset, node.loc.end.offset + 1)))
+          return;
+        const property = declaredName(node.property);
+        const custom = property.startsWith("--");
+        const name = custom ? property : canonicalProperty(property.toLowerCase());
+        const source = trimCSS(generate(node.value));
+        const value = custom ? source : cssInput(source, false);
+        if (name === "--") return;
+        if (!value && custom) {
           if (node.important || this._priorities.get(name) !== "important")
             this._setProperty(name, " ", node.important ? "important" : "");
           return;
@@ -2098,7 +2179,7 @@ function createDeclarationInterface(key: symbol) {
           );
       // A redeclared name moves to the end. Longhands of a stored background stay, since its
       // serialization reads that entry.
-      const background = this._values.has("background");
+      const background = this._values.has("background") && !/var\(/i.test(value);
       const moved = [name, ...covered].flatMap((child) => {
         const previous = this._values.get(child);
         return previous === undefined ||
@@ -2634,11 +2715,16 @@ function createDeclarationInterface(key: symbol) {
         owner.setProperty.call(this, property, value, priority);
         return;
       }
-      const inputName = cssInput(property);
+      const inputName = cssInput(property, false);
       const name = inputName.startsWith("--")
         ? inputName
         : canonicalProperty(inputName.toLowerCase());
-      const text = cssInput(value, false);
+      if (inputName === "--") return;
+      // A custom property keeps its source text, line endings included.
+      const text =
+        inputName.startsWith("--") && typeof value === "string"
+          ? value.toWellFormed().replace(/\0/g, "\uFFFD")
+          : cssInput(value, false);
       const importance = cssInput(priority).toLowerCase();
       if (this._readonly)
         throw new this._global.DOMException(
@@ -2677,24 +2763,27 @@ function createDeclarationInterface(key: symbol) {
       });
     }
     #setPropertyValue(property: string, value: string, priority: string): void {
-      if (
-        value.endsWith("\\") ||
-        (property.startsWith("--") &&
-          (value.includes("/*") ||
-            /['"]/u.test(value) ||
-            (/[([{]/u.test(value) && !/[)\]}]$/u.test(value))))
-      ) {
+      const custom = property.startsWith("--");
+      if (value.endsWith("\\") || (custom && needsCustomGrammar(value))) {
         const serialized = specifiedDeclaration(property, value);
         if (serialized !== undefined) this._setProperty(property, serialized, priority);
         return;
       }
-      if (property.startsWith("--") && value && /^(?:\s|\/\*[\s\S]*?\*\/)*$/.test(value)) {
-        this._setProperty(property, " ", priority);
+      if (custom && value) {
+        this._setProperty(property, trimCSS(value) || value, priority);
         return;
       }
-      if (!property.startsWith("--")) value = canonicalWideKeyword(value);
+      value = canonicalWideKeyword(value);
       if (property.toLowerCase() === "page" && value.toLowerCase() === "auto") value = "auto";
       const name = property.toLowerCase();
+      // A pending shorthand leaves none of its longhands' earlier values, and moves to the end.
+      if (
+        (name === "background" || borderShorthands.has(name)) &&
+        this._values.has(name) &&
+        /var\(/i.test(value)
+      )
+        if (name === "background") this.#removeProperty(name);
+        else super.removeProperty(name);
       // jsdom stores overflow as its two axes, so a later axis write updates the shorthand.
       if (name === "overflow" && value && !variableSyntax.test(value)) {
         const parsed = expandedDeclaration(name, value);
@@ -2744,7 +2833,7 @@ function createDeclarationInterface(key: symbol) {
         value.includes("(") &&
         (substitutionFunction.test(value) ||
           usesTypedValueGrammar(name, value) ||
-          (!name.startsWith("--") && /var\(\s*(?:[{},)]|[^)]*\{)/i.test(value))) &&
+          (!name.startsWith("--") && /\{|var\(\s*[,)]/i.test(value))) &&
         !propertyDefinitions.get(name)?.longhands &&
         !grammarLonghands(name)
       ) {
@@ -5061,7 +5150,7 @@ function parseRuleSelection({
 }): RuleSelection | undefined {
   const { parse, generate, walk, ident }: typeof import("css-tree") =
     require("./css-runtime.cjs").cssTree;
-  const selectorText = normalizeNestingSelector(cssInput(text, false).trim(), nesting);
+  const selectorText = normalizeNestingSelector(trimCSS(cssInput(text, false)), nesting);
   if (!selectorText) return;
   if (
     !nesting &&
@@ -5563,10 +5652,13 @@ function readStylesheetDeclaration(
   generate: (typeof import("css-tree"))["generate"],
 ): void {
   const priority = entry.important ? "important" : "";
-  if (!priority && style.getPropertyPriority(entry.property) === "important") return;
-  const value = generate(entry.value);
+  const property = declaredName(entry.property);
+  if (property === "--") return;
+  if (!priority && style.getPropertyPriority(property) === "important") return;
+  // The generator separates a final backslash from the next token, but none follows at EOF.
+  const value = entry.value.type === "Raw" ? entry.value.value : generate(entry.value);
   style[setParsedDeclaration](
-    entry.property.startsWith("--") ? entry.property : entry.property.toLowerCase(),
+    property.startsWith("--") ? property : property.toLowerCase(),
     value,
     Boolean(entry.important),
   );
@@ -5688,7 +5780,10 @@ function leanEntries(
 ): readonly (readonly [string, string])[] | undefined {
   if (value.length > 256 || value !== value.trim() || /[\\\0\r\f]|\/\*|url\(|var\(/i.test(value))
     return undefined;
-  if (name.startsWith("--")) return value && !/["'([{]/.test(value) ? [[name, value]] : undefined;
+  if (name.startsWith("--"))
+    return value && name.length > 2 && !name.includes("\\") && !/["'([{]/.test(value)
+      ? [[name, value]]
+      : undefined;
   if (leanKeywords.get(name)?.has(value))
     return name === "overflow"
       ? [
@@ -6432,8 +6527,15 @@ function parseSheet(
       return;
     }
     if (node.type !== "Rule") return;
+    const prelude = preludeText(node.prelude, generate);
+    // Such a prelude may be a broken declaration: a custom one is never a rule, and any other is one
+    // only when its pseudo-class exists.
+    if (/^[-\w\\\u0080-\uffff]+\s*:(?!:)/.test(prelude)) {
+      if (declaredName(prelude).startsWith("--")) return;
+      if (mode && canonicalSelectorList(prelude, namespaces) === undefined) return;
+    }
     const parsed = parseRuleSelection({
-      text: preludeText(node.prelude, generate),
+      text: prelude,
       isXML,
       statePseudos,
       requireMatchable: false,
@@ -6654,6 +6756,12 @@ function resolveFontRelativeLengths(
 }
 
 const variableSyntax = /var\(|\\/i;
+// A var() whose name is itself substituted.
+const computedVariableName = /var\(\s*(?!--|\s)/;
+// Custom property text that only the token-preserving evaluator substitutes: tokens that would merge,
+// comments, and CSS-wide keywords that take effect after substitution.
+const exactCustomSubstitution =
+  /\)(?:var\(|[-\w%\\\u0080-\uffff])|\/\*|var\(\s*(?!--|\s)|(?:^|[\s,)])(?:initial|inherit|unset|revert(?:-layer|-rule)?)(?=[\s,)]|$)/i;
 // Only the resolver's serialized primitive output is shared across computations.
 const literalSubstitutions = new Map<string, string>();
 const directVariable = /^var\((--[-_a-zA-Z0-9]+)\)$/;
@@ -7862,7 +7970,7 @@ export function createStyles(input: {
   let cssomRevision = 0;
   let declarationEdits: { base: number; edited: Set<DeclarationImplementation> } | undefined;
   const ruleDeclarations = new WeakSet<DeclarationImplementation>();
-  // `disabled` is a plain field, so exposed sheets' flags are compared on each read instead.
+  // `disabled` writes advance no revision, so exposed sheets' flags are compared on each read instead.
   const seenDisabled = new WeakMap<Sheet, boolean>();
 
   function cssomEdited(declaration?: DeclarationImplementation): void {
@@ -9642,7 +9750,7 @@ export function createStyles(input: {
       if (isCustomProperty) {
         // The cascade already selected the case-sensitive name and discarded
         // importance. Custom tokens only need the declaration's value cleanup.
-        const tokens = cssInput(value).trim();
+        const tokens = trimCSS(value.replace(/\0/g, "\uFFFD"));
         result._setProperty(name, tokens || " ", "");
         continue;
       }
@@ -10967,7 +11075,10 @@ export function createStyles(input: {
               }
               environmentSubstitution ||=
                 (evaluated && !tokenReader && !dependsOnWinnersOnly(value)) ||
-                (name.startsWith("--") && /\)var\(/i.test(value)) ||
+                (value.includes("var(") &&
+                  (name.startsWith("--") ? exactCustomSubstitution : computedVariableName).test(
+                    value,
+                  )) ||
                 ((name === "container-type" || name === "container") &&
                   /(?:^|[ /])(?:inline-)?size(?:$| )/.test(value)) ||
                 (value.includes("(") && substitutionFunction.test(value)) ||

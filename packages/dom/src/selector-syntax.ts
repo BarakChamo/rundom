@@ -17,6 +17,8 @@ export function validSelectorCompounds(selector: Extract<CssNode, { type: "Selec
       continue;
     }
     if (part.type === "TypeSelector" && hasSimple) return false;
+    // Only a hash whose text would start an identifier is an ID selector.
+    if (part.type === "IdSelector" && /^(?:\d|-(?:\d|$))/.test(part.name)) return false;
     if (part.type === "AttributeSelector" && part.flags) {
       const { ident }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
       const flag = ident.decode(part.flags);
@@ -151,8 +153,8 @@ export function parseSelectorList(source: string): CssNode {
         branchStart = stop + 1;
         if (!branch) return;
         try {
-          css.parse(branch, { context: "selector" });
-          branches.push(branch);
+          const parsed = css.parse(branch, { context: "selector" });
+          if (parsed.type === "Selector" && validSelectorCompounds(parsed)) branches.push(branch);
         } catch (error) {
           if (!(error instanceof SyntaxError)) throw error;
         }
