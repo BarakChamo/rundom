@@ -333,15 +333,17 @@ function markScriptsInert(root: Raw.ParentNode): void {
 }
 
 /**
- * Scripts from a markup setter never run. In a template's own content they do not run when they
- * are moved out, but their copies do.
+ * Scripts from a markup setter never run. In a template's own content, or in an HTML document that
+ * runs no scripts, they do not run when they are moved out, but their copies do.
  */
 function markFragmentScripts(
   root: Raw.ParentNode,
   context: Raw.ParentNode,
   owner: Raw.Document,
 ): void {
-  const inTemplate = templateContent(context) !== undefined;
+  const copiesRun =
+    templateContent(context) !== undefined ||
+    (!xmlDocuments.has(owner) && (!documentViews.has(owner) || scriptlessDocuments.has(owner)));
   for (const node of descendants(root)) {
     if (!tree.isElementNode(node)) continue;
     const content = templateContent(node);
@@ -352,7 +354,7 @@ function markFragmentScripts(
     )
       continue;
     scriptAsyncCleared.add(node);
-    if (inTemplate) parserScripts.set(node, owner);
+    if (copiesRun) parserScripts.set(node, owner);
     else startedScripts.add(node);
   }
 }

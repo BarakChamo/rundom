@@ -762,3 +762,35 @@ describe.each(providers)("$name prefixed XML select elements", ({ Constructor })
     }
   });
 });
+
+describe.each(providers)("$name scripts from markup in an inert document", ({ Constructor }) => {
+  const markup = "<script>window.runs = (window.runs ?? 0) + 1</script>";
+  it.each([
+    ["an inert HTML document", 1],
+    ["the page", 0],
+    ["an inert XHTML document", 0],
+  ])("should run copies but never the original from %s", (kind, copyRuns) => {
+    // Given: a script made by innerHTML.
+    const { window } = new Constructor("", { runScripts: "dangerously" });
+    try {
+      const { document } = window;
+      const owner =
+        kind === "the page"
+          ? document
+          : kind === "an inert HTML document"
+            ? document.implementation.createHTMLDocument("")
+            : document.implementation.createDocument("http://www.w3.org/1999/xhtml", "html");
+      const holder = owner.createElementNS("http://www.w3.org/1999/xhtml", "div");
+      holder.innerHTML = markup.replace("<script", `<script xmlns="http://www.w3.org/1999/xhtml"`);
+      const copy = document.importNode(holder, true);
+      // When: the original and then its copy enter the page.
+      document.body?.append(holder);
+      expect(window.eval("window.runs ?? 0")).toBe(0);
+      document.body?.append(copy);
+      // Then: only a copy from a document that runs no scripts executes.
+      expect(window.eval("window.runs ?? 0")).toBe(copyRuns);
+    } finally {
+      window.close();
+    }
+  });
+});
