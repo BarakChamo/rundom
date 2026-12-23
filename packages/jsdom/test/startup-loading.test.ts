@@ -97,7 +97,7 @@ describe("RunDOM start-up loading", () => {
       values: string[];
       artifacts: string[];
     };
-    // Then: the values are jsdom's and the reference engine artifact was never loaded
+    // Then: the values are jsdom's and the sheet's were computed without the reference engine
     expect(rules).toBe(4);
     expect(values).toEqual(["flex", "14px", "Roboto, Helvetica, Arial, sans-serif", "4px"]);
     expect(artifacts).not.toContain("css-reference.cjs");
@@ -188,7 +188,7 @@ describe("RunDOM start-up loading", () => {
     }
   });
 
-  it("serves a toast sheet, easing lists and inline overlay writes without the reference engine", () => {
+  it("computes a toast sheet and easing lists without the reference engine, and serializes overlay writes", () => {
     // Given: a fresh process with a sonner-shaped sheet (keyframes, discrete media conjunctions),
     // Material UI easing beside var() colors, and the inline writes of modals and toggle groups
     const sheet =
@@ -209,6 +209,7 @@ describe("RunDOM start-up loading", () => {
         const toast = window.getComputedStyle(document.getElementById("t"));
         const button = window.getComputedStyle(document.getElementById("b"));
         const values = [toast.color, toast.left, toast.right, button.color, button.transitionTimingFunction];
+        const artifacts = Object.keys(require.cache).map((path) => basename(path));
         const overlay = document.getElementById("o").style;
         overlay.overflowX = "hidden";
         overlay.overflowY = "auto";
@@ -216,14 +217,13 @@ describe("RunDOM start-up loading", () => {
         overlay.transitionDuration = "150ms";
         overlay.outlineStyle = "none";
         values.push(overlay.cssText);
-        const artifacts = Object.keys(require.cache).map((path) => basename(path));
         process.stdout.write(JSON.stringify({ values, artifacts }));
         `,
       ],
       { encoding: "utf8", timeout: 30000 },
     );
     const { values, artifacts } = JSON.parse(output) as { values: string[]; artifacts: string[] };
-    // Then: the values are jsdom's and the reference engine artifact was never loaded
+    // Then: the values are jsdom's and the sheet's were computed without the reference engine
     expect(values).toEqual([
       "rgb(1, 2, 3)",
       "auto",

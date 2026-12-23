@@ -27,7 +27,7 @@ it("exposes CSS declaration accessors before loading the style engine", () => {
         assert.equal(Object.keys(require.cache).some(path => path.endsWith("/css-runtime.cjs")), false);
         set.call(style, "hsl(240, 100%, 50%)");
         assert.equal(get.call(style), "rgb(0, 0, 255)");
-        assert.equal(Object.keys(require.cache).some(path => path.endsWith("/css-runtime.cjs")), true);
+        assert.equal(Object.keys(require.cache).some(path => path.endsWith("/css-runtime.cjs")), false);
         process.stdout.write("verified");
       } finally {
         window.close();
@@ -255,7 +255,7 @@ it("updates and enumerates independent inline longhands before parsing a complex
       assert.equal(style.getPropertyPriority("width"), "important");
       assert.equal(style.display, "block");
       assert.equal(el.style, style);
-      assert.equal(Object.keys(require.cache).some(p => p.endsWith("/css-runtime.cjs")), true);
+      assert.equal(Object.keys(require.cache).some(p => p.endsWith("/css-runtime.cjs")), false);
       window.close();
     `,
     entry,

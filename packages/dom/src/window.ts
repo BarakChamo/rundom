@@ -7131,7 +7131,7 @@ function buildWindow(
       // A removal reports the removed attribute, whose value is the old one.
       syncInlineStyle(record, attribute(record, name) === oldValue);
       if (attr.value !== oldValue && /(?:url|image-set|var)\(/i.test(attr.value))
-        styles().captureInlineBase(record);
+        styles().captureInlineBase(record, true);
     }
     if (!namespace && name === "media") styleBinding?.syncSheetMedia(record);
     if (
@@ -23420,7 +23420,8 @@ function buildWindow(
         if (shadow) pushInsertedChildren(pending, shadow.childNodes, relevant);
         if (insertedElementIsCheckedRadio(node)) checked.push(node);
         const inline = node.attrs.length ? attribute(node, "style") : null;
-        if (inline && /(?:url|image-set|var)\(/i.test(inline)) styles().captureInlineBase(node);
+        if (inline && /(?:url|image-set|var)\(/i.test(inline))
+          styles().captureInlineBase(node, false);
         if (node.tagName === "style" || node.tagName === "link") hasStyles = true;
         if (node.tagName === "meta") pageSchemesStale = true;
         if (isFrame(node) || (scriptsEnabled && elementLocalName(node) === "script"))
@@ -23528,7 +23529,7 @@ function buildWindow(
           tree.isElementNode(node) &&
           /(?:url|image-set|var)\(/i.test(attribute(node, "style") ?? "")
         )
-          styles().captureInlineBase(node, parsedBase?.(node));
+          styles().captureInlineBase(node, false, parsedBase?.(node));
       }
     }
     if (!didFinishInitialInput && options.hasMarkupScripts && !scriptingEnabled)
