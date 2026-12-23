@@ -365,7 +365,7 @@ function* optionMembers(root: Raw.Element): Generator<Raw.Element> {
     if (!entry) break;
     const { node, inGroup } = entry;
     if (!tree.isElementNode(node)) continue;
-    const name = node.namespaceURI === html.NS.HTML ? node.tagName : "";
+    const name = node.namespaceURI === html.NS.HTML ? elementLocalName(node) : "";
     if (name === "option") {
       yield node;
       continue;
@@ -7194,21 +7194,24 @@ function buildWindow(
           enforceDetailsGroup(record, false);
         }
       }
-      if (record.tagName === "option" && name === "selected" && !optionStates.get(record)?.dirty) {
-        optionStates.delete(record);
-        optionSelectionRevision++;
-        updateOptionSelection(record, attribute(record, "selected") !== null);
-      }
-      if (record.tagName === "select" && (name === "multiple" || name === "size")) {
-        // Without `multiple` only the first selected option stays, even a disabled one.
-        if (name === "multiple" && attribute(record, "multiple") === null)
-          for (const option of [...optionMembers(record)].filter(optionSelected).slice(1))
-            setOptionSelected(option, false);
-        normalizeSelection(record, selectMembers(record));
-      }
-      if (name === "disabled" && (record.tagName === "option" || record.tagName === "optgroup")) {
-        const select = optionSelect(record);
-        if (select) normalizeSelection(select, selectMembers(select));
+      if (name === "selected" || name === "multiple" || name === "size" || name === "disabled") {
+        const tag = elementLocalName(record);
+        if (tag === "option" && name === "selected" && !optionStates.get(record)?.dirty) {
+          optionStates.delete(record);
+          optionSelectionRevision++;
+          updateOptionSelection(record, attribute(record, "selected") !== null);
+        }
+        if (tag === "select" && (name === "multiple" || name === "size")) {
+          // Without `multiple` only the first selected option stays, even a disabled one.
+          if (name === "multiple" && attribute(record, "multiple") === null)
+            for (const option of [...optionMembers(record)].filter(optionSelected).slice(1))
+              setOptionSelected(option, false);
+          normalizeSelection(record, selectMembers(record));
+        }
+        if (name === "disabled" && (tag === "option" || tag === "optgroup")) {
+          const select = optionSelect(record);
+          if (select) normalizeSelection(select, selectMembers(select));
+        }
       }
     }
     if (
@@ -17601,7 +17604,7 @@ function buildWindow(
     return (
       attribute(option, "disabled") !== null ||
       (parent?.namespaceURI === html.NS.HTML &&
-        parent.tagName === "optgroup" &&
+        elementLocalName(parent) === "optgroup" &&
         attribute(parent, "disabled") !== null)
     );
   }
@@ -17609,9 +17612,9 @@ function buildWindow(
   function optionSelect(option: Raw.Element): Raw.Element | null {
     for (let parent = parentElementRecord(option); parent; parent = parentElementRecord(parent)) {
       if (parent.namespaceURI !== html.NS.HTML) continue;
-      if (parent.tagName === "select") return parent;
-      if (parent.tagName === "option" || parent.tagName === "datalist" || parent.tagName === "hr")
-        break;
+      const name = elementLocalName(parent);
+      if (name === "select") return parent;
+      if (name === "option" || name === "datalist" || name === "hr") break;
     }
     return null;
   }

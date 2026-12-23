@@ -730,3 +730,35 @@ describe.each(providers)("$name declarations that hold a block", ({ Constructor 
     }
   });
 });
+
+describe.each(providers)("$name prefixed XML select elements", ({ Constructor }) => {
+  it("should track selection like unprefixed ones", () => {
+    // Given: an XML document whose HTML elements carry a prefix.
+    const { window } = new Constructor("");
+    try {
+      const xml = new window.DOMParser().parseFromString(
+        `<r xmlns:h="http://www.w3.org/1999/xhtml"><h:select><h:optgroup>` +
+          `<h:option>A</h:option></h:optgroup><h:option>B</h:option></h:select></r>`,
+        "application/xml",
+      );
+      const select = xml.getElementsByTagName("h:select")[0];
+      const group = xml.getElementsByTagName("h:optgroup")[0];
+      const last = xml.getElementsByTagName("h:option")[1];
+      if (!(select instanceof window.HTMLSelectElement) || !group || !last)
+        throw new Error("Expected a select with options");
+      // Then: the first option is selected by default.
+      expect([select.options.length, select.selectedIndex, select.value]).toEqual([2, 0, "A"]);
+      // When: another option gains the attribute, then loses it with the first group disabled.
+      last.setAttribute("selected", "");
+      expect(select.selectedIndex).toBe(1);
+      last.removeAttribute("selected");
+      expect(select.selectedIndex).toBe(0);
+      select.selectedIndex = -1;
+      group.setAttribute("disabled", "");
+      // Then: the reset skips the disabled group.
+      expect(select.selectedIndex).toBe(1);
+    } finally {
+      window.close();
+    }
+  });
+});
