@@ -1,5 +1,6 @@
 // Tracks live Range boundary points through tree changes using weak registrations.
 import type { DefaultTreeAdapterTypes as Raw } from "parse5";
+import { positionOf } from "./child-position.js";
 
 export type Point = { node: Raw.Node; offset: number };
 export type RangePoints = {
@@ -54,7 +55,7 @@ export function comparePoints(a: Point, b: Point): number | undefined {
   const common = aPath[index - 1];
   if (!common || !("childNodes" in common)) return undefined;
   const indexOf = (node: Raw.Node | undefined): number =>
-    common.childNodes.findIndex((child) => child === node);
+    positionOf(common.childNodes, node as Raw.ChildNode);
   if (index === aPath.length) return a.offset <= indexOf(bPath[index]) ? -1 : 1;
   if (index === bPath.length) return b.offset <= indexOf(aPath[index]) ? 1 : -1;
   return indexOf(aPath[index]) - indexOf(bPath[index]);
@@ -73,7 +74,8 @@ export function createRangeIndex() {
   const unfiled = new Set<Registration>();
   // A mutation visits only the ranges with a boundary in a node it changes.
   const byNode = new WeakMap<Raw.Node, Set<Registration>>();
-  const cleanup = new FinalizationRegistry<Registration>(forget);
+  // Collected ranges are dropped in passes that each follow a doubling of the live ones.
+  let sweepAt = 256;
 
   function forget(registration: Registration): void {
     registrations.delete(registration);
@@ -81,11 +83,20 @@ export function createRangeIndex() {
     for (const filed of registration.filed) filed.delete(registration);
   }
 
+  function sweep(): void {
+    for (const registration of registrations) if (!registration.state.deref()) forget(registration);
+    sweepAt = Math.max(256, registrations.size * 2);
+  }
+
   function fileAll(): void {
     for (const registration of unfiled) {
-      for (const filed of registration.filed) filed.delete(registration);
       const state = registration.state.deref();
-      const nodes = state ? new Set([state.start.node, state.end.node]) : [];
+      if (!state) {
+        forget(registration);
+        continue;
+      }
+      for (const filed of registration.filed) filed.delete(registration);
+      const nodes = new Set([state.start.node, state.end.node]);
       registration.filed = Array.from(nodes, (node) => {
         let filed = byNode.get(node);
         if (!filed) byNode.set(node, (filed = new Set()));
@@ -129,15 +140,14 @@ export function createRangeIndex() {
 
   return {
     register(state: RangePoints): () => void {
+      if (registrations.size >= sweepAt) sweep();
       const registration: Registration = { state: new WeakRef(state), unfiled, filed: [] };
       state.registration = registration;
       registrations.add(registration);
       unfiled.add(registration);
-      cleanup.register(state, registration, registration);
       return () => {
         forget(registration);
         delete state.registration;
-        cleanup.unregister(registration);
       };
     },
     inserted(parent: Raw.ParentNode, index: number, count: number): void {

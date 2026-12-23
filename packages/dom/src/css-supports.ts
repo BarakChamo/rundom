@@ -21,8 +21,15 @@ function isFailure(value: unknown): boolean {
 }
 
 let ruleContext: object | undefined;
+const declarations = new Map<string, boolean>();
 function supportedDeclaration(property: string, value: string): boolean {
   if (directSpecifiedValue(property, value) !== undefined) return true;
+  if (property.length + value.length > 1024) return parsesDeclaration(property, value);
+  return remembered(declarations, `${property.length}:${property}${value}`, 256, () =>
+    parsesDeclaration(property, value),
+  );
+}
+function parsesDeclaration(property: string, value: string): boolean {
   const {
     createVirtualContext,
   }: {

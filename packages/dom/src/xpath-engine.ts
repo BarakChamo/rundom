@@ -40,7 +40,8 @@ export type XPathTree<N> = {
   getRootNode: (node: N) => N;
   /** `compareDocumentPosition` bits of `b` relative to `a`, for non-attribute nodes. */
   compareTreePosition: (a: N, b: N) => number;
-  attributes: (element: N) => readonly N[];
+  /** All attributes, or only those whose local name is among `names`. */
+  attributes: (element: N, names?: readonly string[]) => readonly N[];
   ownerElement: (attr: N) => N | null;
   isHTMLDocument: (node: N) => boolean;
   /** `id()` lookup: the shadow root containing `node`, otherwise its node document. */
@@ -80,7 +81,13 @@ type Axis =
 type NodeTest =
   | { kind: "node" | "text" | "comment" }
   | { kind: "processing-instruction"; target: string | null }
-  | { kind: "name"; localName: string; namespace: string | undefined };
+  | {
+      kind: "name";
+      localName: string;
+      /** `localName` in ASCII lowercase, as names in HTML documents match. */
+      foldedName: string;
+      namespace: string | undefined;
+    };
 type Step = { axis: Axis; test: NodeTest; predicates: Expression[] };
 type Context<N> = { tree: XPathTree<N>; node: N; position: number; size: number };
 type XPathFunction = {
@@ -218,7 +225,7 @@ function* following<N>(tree: XPathTree<N>, start: N): Generator<N> {
 
 // https://www.w3.org/TR/xpath-10/#axes
 // Emit nodes in axis order, so e.g. `preceding-sibling::*[1]` selects the nearest sibling.
-function* axisNodes<N>(tree: XPathTree<N>, node: N, axis: Axis): Generator<N> {
+function* axisNodes<N>(tree: XPathTree<N>, node: N, axis: Axis, test: NodeTest): Generator<N> {
   switch (axis) {
     case "self":
       yield node;
@@ -233,7 +240,11 @@ function* axisNodes<N>(tree: XPathTree<N>, node: N, axis: Axis): Generator<N> {
     }
     case "attribute":
       if (tree.nodeType(node) === ELEMENT_NODE) {
-        for (const attr of tree.attributes(node))
+        const names =
+          test.kind === "name" && test.localName !== "*"
+            ? [test.localName, test.foldedName]
+            : undefined;
+        for (const attr of tree.attributes(node, names))
           if (tree.namespaceURI(attr) !== XMLNS_NS) yield attr;
       }
       break;
@@ -310,15 +321,15 @@ function matches<N>(tree: XPathTree<N>, node: N, axis: Axis, test: NodeTest): bo
   if (html && attribute && namespace === null) {
     const owner = tree.ownerElement(node);
     // `setAttributeNS()` can create an attribute whose local name contains uppercase letters.
-    if (owner !== null && tree.namespaceURI(owner) === HTML_NS)
-      return name === asciiLowercase(test.localName);
+    if (owner !== null && tree.namespaceURI(owner) === HTML_NS) return name === test.foldedName;
   }
   return (
     name === test.localName ||
     (html &&
       !attribute &&
       namespace === HTML_NS &&
-      asciiLowercase(name) === asciiLowercase(test.localName))
+      name.length === test.foldedName.length &&
+      asciiLowercase(name) === test.foldedName)
   );
 }
 
@@ -508,6 +519,46 @@ const functions: Record<string, XPathFunction> = {
   round: define(1, 1, ({ tree }, [value = NaN]) => Math.round(asNumber(tree, value))),
 };
 
+const positionalFunctions = new Set([functions["position"], functions["last"]]);
+const numericFunctions = new Set(
+  ["position", "last", "count", "string-length", "number", "sum", "floor", "ceiling", "round"].map(
+    (name) => functions[name],
+  ),
+);
+
+function readsPosition(expression: Expression): boolean {
+  if (typeof expression !== "object") return false;
+  switch (expression.kind) {
+    case "context":
+    case "root":
+      return false;
+    // Nested predicates have positions of their own.
+    case "path":
+    case "filter":
+      return readsPosition(expression.base);
+    case "call":
+      return positionalFunctions.has(expression.fn) || expression.args.some(readsPosition);
+    case "negate":
+      return readsPosition(expression.operand);
+    case "binary":
+      return readsPosition(expression.left) || readsPosition(expression.right);
+  }
+}
+
+function isNumeric(expression: Expression): boolean {
+  if (typeof expression !== "object") return typeof expression === "number";
+  return (
+    expression.kind === "negate" ||
+    (expression.kind === "binary" && /^(?:[+*-]|div|mod)$/.test(expression.operator)) ||
+    (expression.kind === "call" && numericFunctions.has(expression.fn))
+  );
+}
+
+/** Whether a predicate keeps a node wherever it stands; a number selects by position. */
+function ignoresPosition(predicate: Expression): boolean {
+  return !isNumeric(predicate) && !readsPosition(predicate);
+}
+
 // ---- Parser: https://www.w3.org/TR/xpath-10/#exprlex
 
 // Scan whole names before testing for operators like `div`. Keep every other
@@ -666,8 +717,9 @@ class Parser {
       const step = this.step();
       if (separator === "//") {
         // `//x[1]` filters children separately for each parent. Only fold
-        // `descendant-or-self::node()/child::x` when there are no predicates.
-        if (step.axis === "child" && step.predicates.length === 0) step.axis = "descendant";
+        // `descendant-or-self::node()/child::x` when no predicate depends on that position.
+        if (step.axis === "child" && step.predicates.every(ignoresPosition))
+          step.axis = "descendant";
         else steps.push({ axis: "descendant-or-self", test: { kind: "node" }, predicates: [] });
       }
       steps.push(step);
@@ -711,6 +763,7 @@ class Parser {
     // any predicates, before parsing the next step.
     const predicates = this.predicates();
     const colon = token.indexOf(":");
+    const localName = token.slice(colon + 1);
     let namespace: string | undefined;
     if (colon !== -1) {
       const prefix = token.slice(0, colon);
@@ -721,7 +774,7 @@ class Parser {
     }
     return {
       axis,
-      test: { kind: "name", localName: token.slice(colon + 1), namespace },
+      test: { kind: "name", localName, foldedName: asciiLowercase(localName), namespace },
       predicates,
     };
   }
@@ -825,7 +878,7 @@ function filter<N>(tree: XPathTree<N>, nodes: N[], predicates: Expression[]): N[
 
 function stepFrom<N>(tree: XPathTree<N>, node: N, { axis, test, predicates }: Step): N[] {
   const matched: N[] = [];
-  for (const candidate of axisNodes(tree, node, axis))
+  for (const candidate of axisNodes(tree, node, axis, test))
     if (matches(tree, candidate, axis, test)) matched.push(candidate);
   return filter(tree, matched, predicates);
 }

@@ -16444,11 +16444,12 @@ function buildWindow(
     if (!parent) throw new DOMException("Selected node has no parent", "InvalidNodeTypeError");
     return {
       node: parent,
-      offset: parent.childNodes.findIndex((child) => child === node) + Number(after),
+      offset: positionOf(parent.childNodes, node as Raw.ChildNode) + Number(after),
     };
   }
 
   function commonAncestor(start: Raw.Node, end: Raw.Node): Raw.Node {
+    if (start === end) return start;
     const ancestors = new Set<Raw.Node>();
     for (let node: Raw.Node | null = start; node; node = treeParent(node, false))
       ancestors.add(node);
@@ -16466,8 +16467,7 @@ function buildWindow(
     for (let node = point.node; node !== root;) {
       const owner = treeParent(node, false);
       if (!owner) return null;
-      const index = owner.childNodes.findIndex((child) => child === node);
-      const next = owner.childNodes[index + 1];
+      const next = siblingAt(owner.childNodes, node as Raw.ChildNode, 1);
       if (next) return next;
       node = owner;
     }
@@ -16536,13 +16536,13 @@ function buildWindow(
         owner === start.node
           ? start.offset
           : first
-            ? owner.childNodes.findIndex((node) => node === first)
+            ? positionOf(owner.childNodes, first as Raw.ChildNode)
             : 0;
       const to =
         owner === end.node
           ? end.offset
           : last
-            ? owner.childNodes.findIndex((node) => node === last) + 1
+            ? positionOf(owner.childNodes, last as Raw.ChildNode) + 1
             : owner.childNodes.length;
       if (owner === ancestor && first) collapse = { node: owner, offset: from + 1 };
       for (let index = from; index < to; index++) {
@@ -16805,9 +16805,9 @@ function buildWindow(
     #realm = token;
     #unregister: () => void;
 
-    constructor(key?: symbol, root = source) {
+    constructor(key?: symbol, start: Point = { node: source, offset: 0 }, end = start) {
       if (key !== undefined && key !== token) throw new TypeError("Illegal constructor");
-      const points = { start: { node: root, offset: 0 }, end: { node: root, offset: 0 } };
+      const points: RangePoints = { start, end };
       super(token, points);
       this.#points = points;
       this.#unregister = registerRange(token, this.#points);
@@ -17080,10 +17080,7 @@ function buildWindow(
       const backward = (comparePoints(anchor, focus) ?? 0) > 0;
       const start = backward ? focus : anchor;
       const end = backward ? anchor : focus;
-      const range = new Range(token);
-      range.setStart(wrap(start.node), start.offset);
-      range.setEnd(wrap(end.node), end.offset);
-      this.#associate(range, backward);
+      this.#associate(new Range(token, start, end), backward);
     }
     getRangeAt(index: number): Range {
       if (arguments.length === 0) throw new TypeError("A range index is required");
@@ -17909,7 +17906,7 @@ function buildWindow(
 
   // Valid until a base element enters or leaves a tree, a base href changes, or parsing finishes;
   // other tree edits cannot change which base comes first. The fallback key covers URL changes.
-  let cachedDocumentBase: { fallback: string; url: string } | undefined;
+  let cachedDocumentBase: { fallback: string; url: string | null } | undefined;
 
   function invalidateDocumentBaseIn(node: Raw.ChildNode): void {
     if (cachedDocumentBase && containsBaseElement(node)) cachedDocumentBase = undefined;
@@ -17927,7 +17924,8 @@ function buildWindow(
     );
   }
 
-  function resolveDocumentBase(owner: Raw.Document, fallback: string): string {
+  /** The URL the first `<base href>` sets, or null when the document has none. */
+  function resolveDocumentBase(owner: Raw.Document, fallback: string): string | null {
     for (const candidate of descendants(owner)) {
       if (!htmlChildNamed(candidate, "base")) continue;
       const href = attribute(candidate, "href");
@@ -17941,7 +17939,7 @@ function buildWindow(
         ? base.href
         : fallback;
     }
-    return fallback;
+    return null;
   }
 
   function documentEncoding(owner: Raw.Document = source): string {
@@ -17979,11 +17977,12 @@ function buildWindow(
     const fallback =
       (owner === source ? options.inheritedBase : detachedSettings?.get(owner)?.url) ?? url.href;
     if (kind === "fallback") return fallback;
-    if (owner !== source) return resolveDocumentBase(owner, fallback);
+    if (owner !== source) return resolveDocumentBase(owner, fallback) ?? fallback;
+    if (cachedDocumentBase?.url === null) return fallback;
     if (cachedDocumentBase?.fallback === fallback) return cachedDocumentBase.url;
     const base = resolveDocumentBase(owner, fallback);
     cachedDocumentBase = { fallback, url: base };
-    return base;
+    return base ?? fallback;
   }
   function bodyRecord(owner: Raw.Document = source): Raw.Element | undefined {
     const root = owner.childNodes.find(tree.isElementNode);
@@ -18277,10 +18276,12 @@ function buildWindow(
     reverseInclusiveDescendants,
     getRootNode: (node) => treeRoot(node),
     compareTreePosition: compareRecordPosition,
-    attributes(node) {
+    attributes(node, names) {
       if (!tree.isElementNode(node)) return [];
+      const attrs = names ? node.attrs.filter(({ name }) => names.includes(name)) : node.attrs;
+      if (!attrs.length) return [];
       const owner = wrapElement(node);
-      return node.attrs.map((attr) => raw(wrapAttribute(attr, owner)));
+      return attrs.map((attr) => raw(wrapAttribute(attr, owner)));
     },
     ownerElement(node) {
       const handle = wrappers.get(node);
@@ -19020,7 +19021,7 @@ function buildWindow(
     createRange(): Range {
       const foreign = foreignDocumentFactory(this, "createRange", arguments);
       if (foreign) return foreign as Range;
-      return new Range(token, ownerRecord(raw(this)));
+      return new Range(token, { node: ownerRecord(raw(this)), offset: 0 });
     }
     createElement(name: string, settings?: { is?: string } | string): Element {
       // The Window's own document has this realm, owns itself and carries no detached settings.
