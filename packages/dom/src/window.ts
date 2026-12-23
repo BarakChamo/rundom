@@ -138,7 +138,7 @@ import { hostGlobal } from "./host-globals.js";
 import { exposeInterfaceMembers, exposeInterfaces, iterateAsArray } from "./interface-members.js";
 import { createMessageChannels } from "./message-channel.js";
 import { createGeometry, createRectList } from "./geometry.js";
-import { createRealmInterfaces } from "./realm-interfaces.js";
+import { createRealmInterfaces, ownHostMembers } from "./realm-interfaces.js";
 import { createEventHandlers } from "./event-handlers.js";
 import {
   checkedness,
@@ -7098,7 +7098,8 @@ function buildWindow(
         updateImage(record);
     }
     if (!namespace && name === "style") {
-      syncInlineStyle(record);
+      // A removal reports the removed attribute, whose value is the old one.
+      syncInlineStyle(record, attribute(record, name) === oldValue);
       if (attr.value !== oldValue && /(?:url|image-set|var)\(/i.test(attr.value))
         styles().captureInlineBase(record);
     }
@@ -11634,6 +11635,8 @@ function buildWindow(
         for (const [name, value] of entryList) this.append(name, value);
       }
     };
+    const { prototype } = formDataClass;
+    ownHostMembers(prototype, Object.getPrototypeOf(prototype));
     Object.defineProperty(formDataClass, "name", { value: "FormData", configurable: true });
     return formDataClass;
   }
@@ -22922,6 +22925,12 @@ function buildWindow(
   }
 
   function disconnectResourcesIn(root: Raw.ChildNode): void {
+    // A style element that returns gets a new sheet, without the edits scripts made to the old one.
+    // shortcut: a style inside a shadow tree keeps its sheet when its host moves; walk shadow trees here if pages notice.
+    if (styleBinding && isRawElement(root) && containsSheetOwner(root)) {
+      invalidateStyleSource(root);
+      for (const node of descendants(root)) if (isRawElement(node)) invalidateStyleSource(node);
+    }
     if ((!frameStates.size && !linkRequests) || !isRawElement(root)) return;
     let frameRemoved = false;
     for (const node of shadowIncludingElements(root)) {

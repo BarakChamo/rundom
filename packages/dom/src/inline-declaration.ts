@@ -2,6 +2,7 @@
 import { createRequire } from "node:module";
 import { remembered } from "./bounded-cache.js";
 import type { DeclarationImplementation } from "./css-declaration-view.js";
+import { logicalGroups } from "./css-logical.js";
 
 const require = createRequire(import.meta.url);
 
@@ -157,7 +158,7 @@ function learnedValue(name: string, value: string, store: Store): string | undef
 }
 
 let containing: ReadonlyMap<string, ReadonlySet<string>> | undefined;
-/** For each property, the shorthands it is, belongs to, or shares a longhand with. */
+/** For each property, the shorthands and flow-relative groups it is, belongs to, or shares a longhand with. */
 function overlappingShorthands(name: string): ReadonlySet<string> | undefined {
   if (!containing) {
     const table: ReadonlyMap<
@@ -175,6 +176,9 @@ function overlappingShorthands(name: string): ReadonlySet<string> | undefined {
       add(shorthand, shorthand);
       for (const member of groups.flat()) add(member, shorthand);
     }
+    // A flow-relative longhand and its physical counterpart compete by position.
+    for (const [group, members] of logicalGroups)
+      for (const member of members.flat()) add(member, `flow-relative ${group}`);
     for (const [shorthand, groups] of table)
       if (shorthand !== "all")
         for (const member of groups.flat())

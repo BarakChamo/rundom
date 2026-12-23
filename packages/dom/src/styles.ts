@@ -339,7 +339,7 @@ function leavesPlace(name: string, value: string): boolean {
 }
 const orderedStyles = new WeakMap<object, ReturnType<typeof orderedDeclaration>>();
 const logicalBoxName =
-  /^(?:(?:margin|padding|inset|border)-(?:block|inline)(?:-|$)|border-(?:start|end)-(?:start|end)-radius$|(?:min-|max-)?(?:block|inline)-size$)/;
+  /^(?:(?:margin|padding|inset|border|scroll-margin|scroll-padding|overflow|overflow-clip-margin|overscroll-behavior)-(?:block|inline)(?:-|$)|border-(?:start|end)-(?:start|end)-radius$|(?:min-|max-)?(?:block|inline)-size$)/;
 const computedGapRules = new WeakMap<object, SubstitutionFrame>();
 let shorthandSources: WeakMap<object, Map<string, ShorthandSource>> | undefined;
 function setShorthandSource(owner: object, child: string, value: ShorthandSource): void {
@@ -2207,7 +2207,7 @@ function createDeclarationInterface(key: symbol) {
       this.#serialized = undefined;
       const trackOrder =
         this._onChange &&
-        /(?:margin|inset|border|padding)-(?:block|inline|start|end)-?|(?:block|inline)-size/i.test(
+        /(?:margin|inset|border|padding|overflow|overscroll-behavior)-(?:block|inline|start|end)-?|(?:block|inline)-size/i.test(
           value,
         );
       this.#updateStyle(() => {
@@ -4658,11 +4658,13 @@ let publicInlineViews:
   | undefined;
 
 /** Marks an existing inline declaration for parsing after its content attribute changes. */
-export function syncInlineStyle(node: Raw.Element): void {
+/** `unchanged` when the attribute was set to the text it had, which keeps the declarations and their URL bases. */
+export function syncInlineStyle(node: Raw.Element, unchanged: boolean): void {
   const entry = inlineStyles?.get(node);
   if (!entry) return;
   // Reactions to this write may set the attribute again, so its text is claimed once.
-  entry.state = entry.publishing === styleAttribute(node) ? "written" : "stale";
+  if (entry.publishing === styleAttribute(node)) entry.state = "written";
+  else if (!unchanged) entry.state = "stale";
   entry.publishing = undefined;
 }
 

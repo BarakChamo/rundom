@@ -32,6 +32,13 @@ type Case = readonly [name: string, script: string, markup?: string];
 
 const webIDL: readonly Case[] = [
   [
+    "defines the members of Blob, File, FormData and Headers on their own prototypes",
+    `for (const type of [Blob, File, FormData, Headers]) {
+       const names = Object.keys(type.prototype).filter((name) => name !== "stream");
+       log(type.name, names.sort().join(), Object.hasOwn(type.prototype, Symbol.toStringTag));
+     }`,
+  ],
+  [
     "converts character data with null as empty and rejects symbols",
     `const text = document.createTextNode("a");
      text.data = null; log(JSON.stringify(text.data));
@@ -551,6 +558,45 @@ const variableCases: readonly Case[] = [
   ],
 ];
 
+const styles: readonly Case[] = [
+  [
+    "gives a reinserted style element a new sheet without scripted rules",
+    `const style = document.querySelector("style"), first = style.sheet;
+     first.insertRule("p { color: lime }", 1);
+     for (const node of [style, style.parentNode]) {
+       const before = style.sheet;
+       node.remove(); log(style.sheet, before.ownerNode);
+       document.documentElement.append(node);
+       log(style.sheet === before, style.sheet.cssRules.length);
+       log(getComputedStyle(document.querySelector("p")).color);
+     }`,
+    "<head><style>p { color: red }</style></head><p></p>",
+  ],
+  [
+    "keeps the URL base of a style attribute set to the text it had",
+    `const target = document.querySelector("p"), base = document.querySelector("base");
+     const text = "background-image: url(a.png)";
+     target.setAttribute("style", text); void target.style.length;
+     base.href = "https://example.test/two/"; target.setAttribute("style", text);
+     log(getComputedStyle(target).backgroundImage);
+     target.setAttribute("style", text + ";"); log(getComputedStyle(target).backgroundImage);
+     target.removeAttribute("style"); log(target.style.length, getComputedStyle(target).backgroundImage);`,
+    '<base href="https://example.test/one/"><p></p>',
+  ],
+  [
+    "moves a rewritten property behind its flow-relative counterpart",
+    `for (const [block, name, value] of [
+       ["border-radius: 1px; border-start-start-radius: 7px", "border-radius", "1px"],
+       ["border-top-left-radius: 1px; border-start-start-radius: 7px", "border-top-left-radius", "2px"],
+       ["overflow-x: hidden; overflow-inline: auto", "overflow-x", "hidden"],
+       ["width: 1px; inline-size: 7px", "width", "1px"],
+     ]) {
+       const { style } = document.createElement("p");
+       style.cssText = block; style.setProperty(name, value); log(style.cssText);
+     }`,
+  ],
+];
+
 const groups = {
   "Web IDL behaviour": webIDL,
   "Event handlers and error reports": eventHandlers,
@@ -561,6 +607,7 @@ const groups = {
   Focus: focusCases,
   "Targets, history and user validity": navigationCases,
   "CSS variable expansion": variableCases,
+  "Style elements and inline styles": styles,
 };
 for (const [group, cases] of Object.entries(groups))
   describe(group, () => {

@@ -16,11 +16,25 @@ const { isPrototypeOf } = Object.prototype;
 type FormEntry = string | HostFile;
 const HostSearchParams = URLSearchParams;
 
+/** Gives a realm prototype every member scripts find on `host`'s own, as enumerable as they are there. */
+export function ownHostMembers(prototype: object, host: object): void {
+  // Node's other symbols and its `textStream` are not part of the interface.
+  const names = Object.keys(host).filter((name) => name !== "textStream");
+  for (const key of [...names, Symbol.iterator, Symbol.toStringTag]) {
+    const descriptor = Reflect.getOwnPropertyDescriptor(host, key);
+    if (!descriptor) continue;
+    const { enumerable = false } = descriptor;
+    const own = Reflect.getOwnPropertyDescriptor(prototype, key);
+    Object.defineProperty(prototype, key, { ...descriptor, ...own, enumerable });
+  }
+}
+
 /** Names a realm class and makes `instanceof` accept the host instances the engine and Node create. */
 function acceptHostInstances(
   constructor: Function,
   host: abstract new (...args: never) => object,
 ): void {
+  ownHostMembers(constructor.prototype, host.prototype);
   // The bundler renames classes that share a name with an import.
   Object.defineProperty(constructor, "name", { value: host.name, configurable: true });
   Object.defineProperty(constructor, Symbol.hasInstance, {
@@ -212,6 +226,7 @@ export function createRealmInterfaces(realm: Realm) {
       enumerable: true,
       writable: true,
     });
+    ownHostMembers(FormData.prototype, HostFormData.prototype);
     const { entries, keys } = HostFormData.prototype;
     function* shownEntries(this: globalThis.FormData): Generator<[string, FormEntry]> {
       for (const [name, value] of entries.call(this)) yield [name, shown(value)];
