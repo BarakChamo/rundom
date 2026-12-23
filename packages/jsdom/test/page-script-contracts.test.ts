@@ -146,6 +146,17 @@ const webIDL: readonly Case[] = [
      setTimeout({ toString() { setTimeout("note('first')"); return "note('second')"; } });
      await finished; log(order.join());`,
   ],
+  [
+    "keeps the page's own File objects in FormData",
+    `const file = new File([1], "a", { lastModified: 123 }); const data = new FormData(document.forms[0]);
+     log(file instanceof File, File.name, data.get("f").constructor === File, data.get("f").type);
+     data.set("f", file); data.append("f", file, "renamed"); data.append("b", new Blob(["1"]));
+     log(data.get("f") === file, data.getAll("f")[1].name, data.getAll("f")[1].lastModified, data.get("b").name);
+     data.forEach((value, name) => log(name, value.constructor === File));
+     for (const [name, value] of data) log(name, value === file);
+     for (const act of [() => data.append("a"), () => data.set("a", "b", "c")]) try { act(); } catch (error) { log(error instanceof TypeError); }`,
+    `<form><input type="file" name="f"></form>`,
+  ],
 ];
 
 const eventHandlers: readonly Case[] = [
@@ -518,6 +529,12 @@ const navigationCases: readonly Case[] = [
      page.append(Object.assign(document.createElement("noscript"), { textContent: "a<b" }));
      const inert = new DOMParser().parseFromString("<noscript><p>&amp;</p></noscript>", "text/html");
      log(page.innerHTML, page.firstChild.firstChild.nodeType, inert.head.innerHTML, inert.body.innerHTML);`,
+  ],
+  [
+    "does not target an element that another document adopted",
+    `location.hash = "#a"; const target = document.querySelector(":target"); const other = document.implementation.createHTMLDocument();
+     other.body.append(target); log(target.matches(":target")); document.body.append(target); log(target.matches(":target"));`,
+    `<body><i id="a"></i></body>`,
   ],
 ];
 

@@ -3108,7 +3108,7 @@ function buildWindow(
       );
     },
     visited: () => false,
-    target: (node: Raw.Element) => node === targetElement,
+    target: (node: Raw.Element) => node === targetElement && ownerRecord(node) === source,
     "placeholder-shown": (node: Raw.Element) => {
       if (node.namespaceURI !== html.NS.HTML || attribute(node, "placeholder") === null)
         return false;
@@ -3525,7 +3525,7 @@ function buildWindow(
           const isXML = xmlDocuments.has(node);
           const markup = isXML
             ? serializeXML(node.childNodes)
-            : serialize(node, htmlSerialization(scriptingEnabled && ownerRecord(node) === source));
+            : serialize(node, htmlSerialization(runsScripts(ownerRecord(node))));
           return { markup, isXML };
         },
         parseDocument({ markup, ...settings }) {
@@ -5263,9 +5263,10 @@ function buildWindow(
     if (hasFormLifecycleCallbacks) refreshCustomFormLifecycle([target, ...removed]);
   }
 
-  /** Only the page's own document runs scripts, and so parses `noscript` content as text. */
+  /** Only the page's own document runs scripts, and so holds `noscript` content as text. */
+  const runsScripts = (owner: Raw.Document) => scriptingEnabled && owner === source;
   const fragmentParsing = (owner: Raw.Document) =>
-    scriptingEnabled && owner === source ? liveParsing : inertParsing;
+    runsScripts(owner) ? liveParsing : inertParsing;
 
   function parseElementMarkup(context: Raw.Element, markup: string) {
     const owner = ownerRecord(context);
@@ -8087,7 +8088,7 @@ function buildWindow(
             requireWellFormed: true,
             DOMException,
           })
-        : serialize(record, htmlSerialization(scriptingEnabled && ownerRecord(record) === source));
+        : serialize(record, htmlSerialization(runsScripts(ownerRecord(record))));
     }
     set innerHTML(value: string | null) {
       const record = element(this);
@@ -8166,10 +8167,7 @@ function buildWindow(
       const record = element(this);
       return xmlDocumentFor(record)
         ? serializeXML([record], { requireWellFormed: true, DOMException })
-        : serializeOuter(
-            record,
-            htmlSerialization(scriptingEnabled && ownerRecord(record) === source),
-          );
+        : serializeOuter(record, htmlSerialization(runsScripts(ownerRecord(record))));
     }
     set outerHTML(value: string | null) {
       replaceMarkup(element(this), value === null ? "" : domString(value));
@@ -9973,7 +9971,7 @@ function buildWindow(
           target,
           Array.from(NativeFormData.prototype.entries.call(value)),
         );
-      } else if (value instanceof File) {
+      } else if (value instanceof window.File) {
         customSubmissionValues.set(target, value);
       } else {
         if (typeof value === "symbol") throw new TypeError("Cannot convert a Symbol to a string");
@@ -11456,7 +11454,7 @@ function buildWindow(
       if (hasCustomElements && customStates.get(control)?.formAssociated) {
         const value = customSubmissionValues.get(control);
         if (value === undefined) continue;
-        if (typeof value === "string" || value instanceof File) {
+        if (typeof value === "string" || value instanceof window.File) {
           const name = attribute(control, "name");
           if (name) data.append(name, value);
         } else {
@@ -11485,7 +11483,7 @@ function buildWindow(
         const files = inputFiles.get(control);
         if (files?.length) {
           for (const file of files) data.append(name, file);
-        } else data.append(name, new File([], "", { type: "application/octet-stream" }));
+        } else data.append(name, new window.File([], "", { type: "application/octet-stream" }));
       } else if (tag === "button") {
         data.append(name, attribute(control, "value") ?? "");
       } else if (type === "hidden" && asciiLower(name) === "_charset_") {
@@ -11616,8 +11614,8 @@ function buildWindow(
 
   function formDataConstructor() {
     if (formDataClass) return formDataClass;
-    formDataClass = class FormData extends hostFormData() {
-      constructor(form?: HTMLFormElement, submitter: Element | null = null) {
+    formDataClass = class FormData extends (realmInterfaces()?.FormData ?? hostFormData()) {
+      constructor(form: HTMLFormElement | undefined = undefined, submitter: Element | null = null) {
         super();
         if (form === undefined) return;
         const node = nodeRecord(form)?.node;
@@ -16635,10 +16633,10 @@ function buildWindow(
       }
     }
     if (!includeSerializable && !roots.size)
-      return serialize(node, htmlSerialization(scriptingEnabled && ownerRecord(node) === source));
+      return serialize(node, htmlSerialization(runsScripts(ownerRecord(node))));
 
     return serialize(node, {
-      scriptingEnabled: scriptingEnabled && ownerRecord(node) === source,
+      scriptingEnabled: runsScripts(ownerRecord(node)),
       treeAdapter: {
         ...(hasXMLData() ? htmlWithXMLData : customElementSerialization).treeAdapter,
         getChildNodes(parent) {
@@ -16720,7 +16718,7 @@ function buildWindow(
       const record = raw(this) as Raw.DocumentFragment;
       return xmlDocumentFor(record)
         ? serializeXML(record.childNodes, { requireWellFormed: true, DOMException })
-        : serialize(record, htmlSerialization(scriptingEnabled && ownerRecord(record) === source));
+        : serialize(record, htmlSerialization(runsScripts(ownerRecord(record))));
     }
     set innerHTML(value: string | null) {
       const record = raw(this) as Raw.DocumentFragment;
