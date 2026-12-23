@@ -114,7 +114,7 @@ describe("single computed property reads", () => {
       const style = window.getComputedStyle(child);
       expect(style.getPropertyValue("visibility")).toBe("visible");
       // When: an ancestor's style changes and the name is an object
-      window.document.querySelector("p")!.style.visibility = "hidden";
+      window.document.querySelector("p")!.setAttribute("style", "visibility: hidden");
       let conversions = 0;
       const name = { toString: () => (conversions++, "VISIBILITY") };
       // Then: the read is current, and detaching the element empties it
