@@ -4094,6 +4094,10 @@ function buildWindow(
     encoding: string;
     url: string;
     lastModifiedMs?: number | undefined;
+    /** What relative URLs in an `about:` document resolve against. */
+    inheritedBase?: string | undefined;
+    /** A clone's base until it has a base element of its own. */
+    copiedBase?: string;
   };
   let detachedSettings: WeakMap<Raw.Document, DetachedDocumentSettings> | undefined;
   const defaultDetachedSettings: DetachedDocumentSettings = {
@@ -5074,17 +5078,15 @@ function buildWindow(
     });
     if ((children.length || removed.length) && (xpathVersions || mutationObserversActive()))
       queueMutation({ type: "childList", target, added: children.slice(), removed });
+    const connecting = queueConnectedCustomElements(children);
     if (children.length || removed.length) updateSlotsAfterChildren(target);
     if (!effects || effects.hasDetails) reconcileInsertedDetails(children, target);
     if (!effects || effects.hasConnectionEffects || effects.hasDetails)
       finishInsertedContent(children, target);
     else if (isRawElement(target)) activateInsertedScript(target);
     reactions?.forEach((react) => react());
+    for (const node of connecting) invokeCustomReactions(node);
     if (hasFormLifecycleCallbacks) refreshCustomFormLifecycle([target, ...removed]);
-    if (hasCustomElements)
-      for (const child of children)
-        if (isRawElement(child) && isDocumentRecord(treeRoot(child, true)))
-          updateCustomSubtree(child, true);
   }
 
   function parseElementMarkup(context: Raw.Element, markup: string) {
@@ -5631,15 +5633,13 @@ function buildWindow(
         ...(previous ? { previous } : {}),
         ...(before && "parentNode" in before ? { next: before } : {}),
       });
+    const connecting = queueConnectedCustomElements(added);
     updateSlotsAfterChildren(target);
     reconcileInsertedDetails(added, target);
     finishInsertedContent(added, target);
     reactions?.forEach((react) => react());
+    for (const node of connecting) invokeCustomReactions(node);
     if (lifecycleRoots) refreshCustomFormLifecycle([target, ...lifecycleRoots, ...removed]);
-    if (hasCustomElements)
-      for (const member of added)
-        if (isRawElement(member) && isDocumentRecord(treeRoot(member, true)))
-          updateCustomSubtree(member, true);
   }
 
   function removeNodeRecord(node: Raw.ChildNode): void {
@@ -5763,11 +5763,15 @@ function buildWindow(
       );
       if (isDocumentRecord(copy)) {
         if (declarativeShadowDocuments.has(owner)) declarativeShadowDocuments.add(copy);
-        const settings = detachedSettings?.get(owner) ?? {
-          isXML: options.isXML ?? false,
-          contentType: options.contentType ?? "text/html",
-          encoding: options.encoding ?? "UTF-8",
-          url: url.href,
+        const settings = {
+          ...(detachedSettings?.get(owner) ?? {
+            isXML: options.isXML ?? false,
+            contentType: options.contentType ?? "text/html",
+            encoding: options.encoding ?? "UTF-8",
+            url: url.href,
+            inheritedBase: options.inheritedBase,
+          }),
+          copiedBase: baseURL(owner),
         };
         const cloned: Node =
           this instanceof XMLDocument
@@ -8422,7 +8426,10 @@ function buildWindow(
       if (!customStates.get(node))
         throw new TypeError("Custom element constructor must return a custom element");
       const prefix = rawElementPrefix(record);
-      if (prefix !== null) setRawElementPrefix(node, prefix);
+      if (prefix !== null) {
+        node.tagName = record.tagName;
+        setRawElementPrefix(node, prefix);
+      }
       const is = customIsValue(record);
       if (is !== null) (customIsValues ??= new WeakMap()).set(node, is);
       return result;
@@ -8595,7 +8602,8 @@ function buildWindow(
     return reactions;
   }
 
-  function updateCustomSubtree(root: Raw.Node, connecting = false): void {
+  /** Queues upgrades and connected callbacks in tree order, returning the affected elements. */
+  function queueCustomSubtree(root: Raw.Node, connecting: boolean): Raw.Element[] {
     const candidates = [...shadowIncludingElements(root)];
     const pending: Raw.Element[] = [];
     for (const node of candidates) {
@@ -8615,8 +8623,23 @@ function buildWindow(
         pending.push(node);
       }
     }
+    return pending;
+  }
+
+  function updateCustomSubtree(root: Raw.Node, connecting = false): void {
     // Enqueue the entire finite candidate list before any author callback can mutate it.
-    for (const node of pending) invokeCustomReactions(node);
+    for (const node of queueCustomSubtree(root, connecting)) invokeCustomReactions(node);
+  }
+
+  /** Queued before the insertion steps, whose own reactions come after the connected callbacks. */
+  function queueConnectedCustomElements(added: readonly Raw.ChildNode[]): Raw.Element[] {
+    return hasCustomElements
+      ? added.flatMap((node) =>
+          isRawElement(node) && isDocumentRecord(treeRoot(node, true))
+            ? queueCustomSubtree(node, true)
+            : [],
+        )
+      : [];
   }
 
   function isCustomConstructor(value: unknown): value is CustomConstructor {
@@ -17871,7 +17894,7 @@ function buildWindow(
     );
   }
 
-  function resolveDocumentBase(owner: Raw.Document, fallback: string): string {
+  function resolveDocumentBase(owner: Raw.Document, fallback: string, copied = fallback): string {
     for (const candidate of descendants(owner)) {
       if (!htmlChildNamed(candidate, "base")) continue;
       const href = attribute(candidate, "href");
@@ -17885,7 +17908,7 @@ function buildWindow(
         ? base.href
         : fallback;
     }
-    return fallback;
+    return copied;
   }
 
   function documentEncoding(owner: Raw.Document = source): string {
@@ -17920,10 +17943,12 @@ function buildWindow(
         if (resolve) return resolve(owner, kind);
       }
     }
+    const settings = owner === source ? options : detachedSettings?.get(owner);
     const fallback =
-      (owner === source ? options.inheritedBase : detachedSettings?.get(owner)?.url) ?? url.href;
+      settings?.inheritedBase ?? (owner === source ? url.href : (settings?.url ?? url.href));
     if (kind === "fallback") return fallback;
-    if (owner !== source) return resolveDocumentBase(owner, fallback);
+    if (owner !== source)
+      return resolveDocumentBase(owner, fallback, detachedSettings?.get(owner)?.copiedBase);
     if (cachedDocumentBase?.fallback === fallback) return cachedDocumentBase.url;
     const base = resolveDocumentBase(owner, fallback);
     cachedDocumentBase = { fallback, url: base };
@@ -20388,7 +20413,16 @@ function buildWindow(
     const onResponseComplete = () => {
       if (!request.signal.aborted) recordResourceTiming(request.url, startTime, initiator);
     };
-    return load({ ...request, onHTTPErrorResponse: onResponseComplete }).then((resource) => {
+    const resolved = { ...request, onHTTPErrorResponse: onResponseComplete };
+    const blob = request.url.startsWith("blob:") && blobURLs?.resolve(request.url)?.blob;
+    const loading = blob
+      ? blob.bytes().then(async (bytes) => {
+          const content = Buffer.from(bytes).toString("base64");
+          const resource = await load({ ...resolved, url: `data:${blob.type};base64,${content}` });
+          return { ...resource, url: request.url };
+        })
+      : load(resolved);
+    return loading.then((resource) => {
       onResponseComplete();
       return resource;
     });
@@ -22842,19 +22876,60 @@ function buildWindow(
     }
 
     function canInsert(parent: Raw.ParentNode, node: Raw.ChildNode): boolean {
-      // Reactions may give a newly created element a parent before parse5 attaches it.
-      if (node.parentNode || wouldCreateCycle(parent, node)) return false;
-      if (!isDocumentRecord(parent)) return true;
-      if (tree.isTextNode(node)) return false;
-      return !tree.isElementNode(node) || !parent.childNodes.some(tree.isElementNode);
+      if (wouldCreateCycle(parent, node)) return false;
+      if (
+        isDocumentRecord(parent) &&
+        (tree.isTextNode(node) ||
+          (tree.isElementNode(node) && parent.childNodes.some(tree.isElementNode)))
+      )
+        return false;
+      // A constructor may have given the new element a parent before parse5 attaches it.
+      if (node.parentNode) removeNodeRecord(node);
+      return true;
+    }
+
+    /** Runs a text insertion, which extends an adjacent text node or creates one. */
+    function insertingText(
+      parent: Raw.ParentNode,
+      reference: Raw.ChildNode | null,
+      run: () => void,
+    ) {
+      const index = reference ? positionOf(parent.childNodes, reference) : parent.childNodes.length;
+      const adjacent = parent.childNodes[index - 1];
+      const extended = adjacent && tree.isTextNode(adjacent) ? adjacent : undefined;
+      const oldValue = extended?.value;
+      run();
+      if (!mutationObserversActive()) return;
+      const created = parent.childNodes[index];
+      if (extended && oldValue !== undefined)
+        queueMutation({ type: "characterData", target: extended, oldValue });
+      else if (created) queueParserInsertion(created);
+    }
+
+    function queueParserInsertion(node: Raw.ChildNode): void {
+      const target = node.parentNode;
+      if (!target) return;
+      const index = positionOf(target.childNodes, node);
+      const previous = target.childNodes[index - 1];
+      const next = target.childNodes[index + 1];
+      queueMutation({
+        type: "childList",
+        target,
+        added: [node],
+        removed: [],
+        ...(previous ? { previous } : {}),
+        ...(next ? { next } : {}),
+      });
     }
 
     function createElement(
       tagName: string,
       namespace: html.NS,
       attrs: AttributeRecord[],
+      prefix?: string,
     ): Raw.Element {
       const node = adapter.createElement(tagName, namespace, attrs);
+      if (prefix) setRawElementPrefix(node, prefix);
       if (tagName === "script" && namespace === html.NS.HTML) scriptAsyncCleared.add(node);
       if (
         !customDefinitions ||
@@ -22881,6 +22956,7 @@ function buildWindow(
     }
 
     function inserted(node: Raw.ChildNode): void {
+      if (mutationObserversActive()) queueParserInsertion(node);
       invalidateDocumentBaseIn(node);
       advanceRevision({ namesChanged: containsDocumentNames(node), changed: "structure" });
       if (hasFormLifecycleCallbacks) refreshCustomFormLifecycle([node]);
@@ -22941,7 +23017,7 @@ function buildWindow(
       insertText(parent, text) {
         parent = insertionParent(parent);
         if (!isDocumentRecord(parent)) {
-          adapter.insertText(parent, text);
+          insertingText(parent, null, () => adapter.insertText(parent, text));
           noteChange("structure");
           if (invalidateStyleSource(parent))
             advanceRevision({ namesChanged: false, idsChanged: false, changed: "text" });
@@ -22954,7 +23030,7 @@ function buildWindow(
           return;
         }
         if (!isDocumentRecord(parent) && reference.parentNode === parent) {
-          adapter.insertTextBefore(parent, text, reference);
+          insertingText(parent, reference, () => adapter.insertTextBefore(parent, text, reference));
           noteChange("structure");
           if (invalidateStyleSource(parent))
             advanceRevision({ namesChanged: false, idsChanged: false, changed: "text" });
@@ -23011,8 +23087,8 @@ function buildWindow(
           document: source,
           markup,
           url: url.href,
-          ...(customDefinitions
-            ? { createElement: liveParserAdapter(tree, () => false).createElement }
+          ...(customDefinitions || parserOptions.scriptingEnabled
+            ? { adapter: liveParserAdapter(tree, () => false) }
             : {}),
           ...(customDefinitions || parserOptions.scriptingEnabled ? { active: parsing } : {}),
           ...(parserOptions.scriptingEnabled ? { onScript } : {}),

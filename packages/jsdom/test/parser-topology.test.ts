@@ -52,14 +52,14 @@ describe("JSDOM parser reentry", () => {
     });
   }
 
-  it("preserves the parent chosen by an attribute reaction before parser insertion", () => {
+  it("moves an element its attribute reaction placed elsewhere to the parser's position", () => {
     // Given: the token's attribute reaction moves its element to head.
     const markup = `<script>customElements.define('x-a',class extends HTMLElement {static observedAttributes=['x'];attributeChangedCallback(){window.el=this;document.head.appendChild(this)}})</script><body><x-a x=1><p>y</p></x-a>`;
     // When: parsing proceeds into the element's children.
-    // Then: the element stays in head with the following content.
+    // Then: the parser's insertion comes last, so the element is in body with its content.
     parseAndAssert(
       markup,
-      `assert.equal(w.el.parentNode,d.head);assert.equal(d.body.innerHTML,'');assert.equal(w.el.innerHTML,'<p>y</p>');`,
+      `assert.equal(w.el.parentNode,d.body);assert.equal(d.head.querySelector('x-a'),null);assert.equal(w.el.innerHTML,'<p>y</p>');`,
     );
   });
 

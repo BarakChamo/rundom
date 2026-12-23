@@ -286,11 +286,73 @@ const markupStreams: readonly Case[] = [
   ],
 ];
 
+const documentCases: readonly Case[] = [
+  [
+    "keeps an about:blank document's inherited base in its clones",
+    `const frame = document.createElement("iframe"); document.body.append(frame); const page = frame.contentDocument;
+     const clones = [page.cloneNode(true), page.cloneNode(false)];
+     const base = page.createElement("base"); base.setAttribute("href", "sub/"); page.head.append(base);
+     clones.push(page.cloneNode(true), page.cloneNode(false)); frame.remove();
+     for (const clone of clones) log(clone.URL, clone.baseURI);
+     const other = clones[1].createElement("base"); other.setAttribute("href", "data:,x"); clones[1].append(other);
+     log(clones[1].baseURI);`,
+  ],
+  [
+    "copies the base of an XHTML document to a shallow clone until it has its own",
+    `const page = new DOMParser().parseFromString('<html xmlns="http://www.w3.org/1999/xhtml"><head><base href="https://base.test/a/"/></head></html>', "application/xhtml+xml");
+     const clone = page.cloneNode(false); page.querySelector("base").remove(); log(page.baseURI, clone.baseURI);
+     const base = clone.createElementNS("http://www.w3.org/1999/xhtml", "base"); base.setAttribute("href", "other/");
+     clone.append(base); log(clone.baseURI);`,
+  ],
+  [
+    "queues records for nodes the parser inserts",
+    `log(observer.takeRecords().map((record) => [record.type, record.target.nodeName, record.addedNodes[0]?.nodeName,
+       record.previousSibling?.nodeName, record.oldValue].join()).join("; "));`,
+    `<body><script>var observer = new MutationObserver(() => {});
+     observer.observe(document, { childList: true, subtree: true, characterDataOldValue: true });
+     document.write("<p>on"); document.write("e</p><table><b>x</b></table>"); </script>`,
+  ],
+  [
+    "moves an element its constructor inserted to the parser's position",
+    `log([...document.querySelectorAll("*")].map((node) => node.localName).join());`,
+    `<body><main></main><script>customElements.define("x-a", class extends HTMLElement {
+       constructor() { super(); document.querySelector("main").append(this); } });</script><x-a></x-a>`,
+  ],
+  [
+    "queues connected callbacks before the insertion steps' own reactions",
+    `const calls = []; customElements.define("x-details", class extends HTMLDetailsElement {
+       static observedAttributes = ["open"]; connectedCallback() { calls.push("connected " + this.open); }
+       attributeChangedCallback(name, from, to) { calls.push([name, from, to].join()); } }, { extends: "details" });
+     for (const is of [undefined, "x-details"]) {
+       const node = document.createElement("details", { is }); node.name = "group"; node.open = true;
+       calls.push("insert"); document.body.append(node);
+     }
+     log(calls.join("; "));`,
+  ],
+  [
+    "drains a mutated element's adopted and connected callbacks together",
+    `const calls = []; const nodes = []; customElements.define("x-b", class extends HTMLElement {
+       static observedAttributes = ["id"]; connectedCallback() { calls.push(nodes.indexOf(this) + " connected"); }
+       adoptedCallback() { calls.push(nodes.indexOf(this) + " adopted"); if (this === nodes[0]) nodes[2].id = "x"; }
+       attributeChangedCallback() { calls.push(nodes.indexOf(this) + " changed"); } });
+     const box = document.createElement("div");
+     for (let i = 0; i < 3; i++) nodes.push(box.appendChild(document.createElement("x-b")));
+     document.implementation.createHTMLDocument().body.append(box); log(calls.join("; "));`,
+  ],
+  [
+    "keeps a custom element's prefix in clones",
+    `customElements.define("x-c", class extends HTMLElement {});
+     const node = document.createElementNS("http://www.w3.org/1999/xhtml", "p:x-c");
+     log(node.tagName, node.cloneNode().tagName, node.cloneNode().constructor === node.constructor);`,
+  ],
+];
+
 const groups = {
   "Web IDL behaviour": webIDL,
   "Event handlers and error reports": eventHandlers,
   Frames: frameCases,
   "Document markup streams": markupStreams,
+  "Cloned documents and parsing": documentCases,
 };
 for (const [group, cases] of Object.entries(groups))
   describe(group, () => {
