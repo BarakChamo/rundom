@@ -11,18 +11,24 @@ type Entries = {
 };
 
 const hostHeaders = hostGlobal("Headers");
+const hostFormData = hostGlobal("FormData");
+const { isPrototypeOf } = Object.prototype;
+type FormEntry = string | HostFile;
 const HostSearchParams = URLSearchParams;
 
-/** Makes `instanceof` accept the instances the engine and Node create from the host class. */
+/** Names a realm class and makes `instanceof` accept the host instances the engine and Node create. */
 function acceptHostInstances(
   constructor: Function,
   host: abstract new (...args: never) => object,
 ): void {
+  // The bundler renames classes that share a name with an import.
+  Object.defineProperty(constructor, "name", { value: host.name, configurable: true });
   Object.defineProperty(constructor, Symbol.hasInstance, {
     configurable: true,
     value(this: unknown, value: unknown): boolean {
       return this === constructor
-        ? value instanceof host
+        ? value instanceof host ||
+            Reflect.apply(Function.prototype[Symbol.hasInstance], constructor, [value])
         : Reflect.apply(Function.prototype[Symbol.hasInstance], this, [value]);
     },
   });
@@ -86,6 +92,7 @@ export function createRealmInterfaces(realm: Realm) {
   let blobClass: typeof HostBlob | undefined;
   let fileClass: typeof HostFile | undefined;
   let headersClass: typeof Headers | undefined;
+  let formDataClass: typeof FormData | undefined;
   let searchParamsClass: typeof URLSearchParams | undefined;
 
   async function readBytes(blob: HostBlob): Promise<Uint8Array<ArrayBuffer>> {
@@ -126,6 +133,7 @@ export function createRealmInterfaces(realm: Realm) {
     }
     Object.defineProperty(File, "length", { value: 2, configurable: true });
     acceptHostInstances(File, HostFile);
+    exposeInterfaceMembers("File", File);
     return File;
   }
 
@@ -140,6 +148,87 @@ export function createRealmInterfaces(realm: Realm) {
     });
     acceptHostInstances(Headers, HostHeaders);
     return Headers;
+  }
+
+  /**
+   * Node's FormData copies every File outside Node's prototype chain, which this realm's Files are.
+   * It stores a Node copy for request bodies, and scripts read the File they appended.
+   */
+  function buildFormData(): typeof FormData {
+    const HostFormData = hostFormData();
+    const files = new WeakMap<object, HostFile>();
+    const shown = (value: FormEntry): FormEntry =>
+      typeof value === "string" ? value : (files.get(value) ?? value);
+    function stored(
+      argumentCount: number,
+      value: string | HostBlob,
+      fileName: string | undefined,
+    ): string | HostFile {
+      if (argumentCount < 2) throw new realm.TypeError("A name and a value are required");
+      if (!(value instanceof HostBlob)) {
+        if (fileName !== undefined) throw new realm.TypeError("Only a Blob has a file name");
+        return value;
+      }
+      const from = value instanceof interfaces.File ? value : undefined;
+      const file =
+        from && fileName === undefined && isPrototypeOf.call(interfaces.File.prototype, from)
+          ? from
+          : new interfaces.File([value], fileName ?? from?.name ?? "blob", {
+              type: value.type,
+              lastModified: from?.lastModified ?? Date.now(),
+            });
+      const copy = new HostFile([file], file.name, {
+        type: file.type,
+        lastModified: file.lastModified,
+      });
+      files.set(copy, file);
+      return copy;
+    }
+    class FormData extends HostFormData {
+      override append(name: string, value: string | HostBlob, fileName?: string): void {
+        Reflect.apply(super.append, this, [name, stored(arguments.length, value, fileName)]);
+      }
+      override set(name: string, value: string | HostBlob, fileName?: string): void {
+        Reflect.apply(super.set, this, [name, stored(arguments.length, value, fileName)]);
+      }
+      override get(name: string): FormEntry | null {
+        const value = Reflect.apply(super.get, this, arguments);
+        return value === null ? null : shown(value);
+      }
+      override getAll(name: string): FormEntry[] {
+        return Reflect.apply(super.getAll, this, arguments).map(shown);
+      }
+    }
+    Object.defineProperty(FormData.prototype, "forEach", {
+      value: function forEach(
+        this: globalThis.FormData,
+        callback: unknown,
+        receiver: unknown = undefined,
+      ) {
+        if (typeof callback !== "function") throw new realm.TypeError("A callback is required");
+        for (const [name, value] of this) Reflect.apply(callback, receiver, [value, name, this]);
+      },
+      configurable: true,
+      enumerable: true,
+      writable: true,
+    });
+    const { entries, keys } = HostFormData.prototype;
+    function* shownEntries(this: globalThis.FormData): Generator<[string, FormEntry]> {
+      for (const [name, value] of entries.call(this)) yield [name, shown(value)];
+    }
+    adoptIteration({
+      name: "FormData",
+      prototype: FormData.prototype,
+      host: {
+        entries: shownEntries,
+        keys,
+        *values(this: globalThis.FormData) {
+          for (const [, value] of shownEntries.call(this)) yield value;
+        },
+      },
+      realm,
+    });
+    return FormData;
   }
 
   function buildSearchParams(): typeof URLSearchParams {
@@ -175,6 +264,9 @@ export function createRealmInterfaces(realm: Realm) {
     },
     get File(): typeof HostFile {
       return (fileClass ??= buildFile());
+    },
+    get FormData(): typeof FormData {
+      return (formDataClass ??= buildFormData());
     },
     get Headers(): typeof Headers {
       return (headersClass ??= buildHeaders());
