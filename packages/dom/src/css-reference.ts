@@ -203,15 +203,6 @@ function shorthandIndex(): ReadonlyMap<string, readonly ShorthandEntry[]> {
   return shorthandsByLonghand;
 }
 
-/** jsdom's outline text for the longhands `outline: none` stores; other outlines decline. */
-function initialOutline(read: (name: string) => string): string | undefined {
-  return read("outline-width") === "medium" &&
-    read("outline-style") === "none" &&
-    read("outline-color") === "currentcolor"
-    ? "currentcolor"
-    : undefined;
-}
-
 /**
  * jsdom's declaration block serialization (serialize.js serializeDeclarationBlock) for blocks of
  * stored longhands whose completed shorthands the direct tier serializes, or undefined to decline.
@@ -267,8 +258,11 @@ function directDeclarationBlock(text: string): string | undefined {
       for (let i = index + 1; i < last; i++)
         if (!longhands.includes(declarations[i]!.name)) return undefined;
       const read = (longhand: string) => declarations[byName.get(longhand)!]!.value;
+      // An all-initial outline prints its first declared component.
       const shorthandValue =
-        shorthand.name === "outline" ? initialOutline(read) : directShorthand(shorthand.name, read);
+        shorthand.name === "outline" && name !== "outline-width"
+          ? undefined
+          : directShorthand(shorthand.name, read);
       if (shorthandValue === undefined) return undefined;
       list.push(`${shorthand.name}: ${shorthandValue}${suffix}`);
       for (const longhand of longhands) serialized.add(longhand);
@@ -539,26 +533,6 @@ export function referenceSelectorList(
   return result;
 }
 
-/** Evaluates selector feature support, including discarded branches in forgiving lists. */
-export function selectorFeatureSupported(selector: string): boolean {
-  const {
-    parseGrammar,
-  }: {
-    parseGrammar(text: string, grammar: string, global: object): unknown;
-  } = require("rundom-css-reference/lib/jsdom/living/css/parse/parser.js");
-  const {
-    isFailure,
-  }: {
-    isFailure(value: unknown): boolean;
-  } = require("rundom-css-reference/lib/jsdom/living/css/values/value.js");
-  const evaluate: (
-    condition: unknown,
-    global: object,
-  ) => boolean = require("rundom-css-reference/lib/jsdom/living/css/match/support.js");
-  const condition = parseGrammar(`(selector(${selector}))`, "<supports-condition>", globalThis);
-  return !isFailure(condition) && evaluate(condition, globalThis);
-}
-
 export function validPseudoSelectorList(
   text: string,
   namespaces?: ReadonlyMap<string, string>,
@@ -691,7 +665,7 @@ export function grammarLonghands(name: string): readonly string[] | undefined {
   if (
     name !== "all" &&
     name !== "font" &&
-    !/^(?:(?:(?:row|column)-)?rule|grid|corner|animation|font-variant|white-space|text-wrap|text-spacing|font-synthesis|size|border-(?:block|inline)(?:-(?:start|end))?|scroll-timeline|view-timeline|text-align|border-radius|border-image|contain-intrinsic-size|flex|text-emphasis|text-decoration-inset|container|flex-flow|caret|margin-block|margin-inline|padding-block|padding-inline|vertical-align|transition|gap|grid-gap|inset|scroll-padding|scroll-margin|place|list-style|text-box|overflow-clip-margin|mask|columns|column-rule|position-try|offset)(?:-|$)/.test(
+    !/^(?:(?:(?:row|column)-)?rule|grid|corner|animation|font-variant|white-space|text-wrap|text-spacing|font-synthesis|size|border-(?:block|inline)(?:-(?:start|end))?|scroll-timeline|view-timeline|text-align|border-radius|border-image|contain-intrinsic-size|flex|text-emphasis|text-decoration-inset|container|flex-flow|caret|margin-block|margin-inline|padding-block|padding-inline|vertical-align|transition|gap|grid-gap|inset|scroll-padding|scroll-margin|place|list-style|text-box|overflow-clip-margin|mask|columns|column-rule|position-try|offset|timeline-trigger|line-clamp|-webkit-line-clamp|marker|interest-delay|max-size|min-size|overscroll-behavior|-webkit-text-stroke|border-(?:top|right|bottom|left)-radius|border-clip|text-decoration-skip|color-adjust|glyph-orientation-vertical|page-break|outline)(?:-|$)/.test(
       name,
     )
   )

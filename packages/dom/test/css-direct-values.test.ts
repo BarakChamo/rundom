@@ -291,8 +291,11 @@ describe("directSpecifiedValue", () => {
     for (const value of [
       "-ms-flexbox",
       "-ms-inline-flexbox",
+      "-ms-grid",
+      "-ms-inline-grid",
       "-webkit-box",
       "-webkit-flex",
+      "-webkit-inline-flex",
       "flex",
     ]) {
       // When: the direct tier is asked whether the value is invalid
@@ -301,6 +304,56 @@ describe("directSpecifiedValue", () => {
         referenceSpecifiedDeclaration("display", value) === undefined,
       );
     }
+  });
+
+  it("serializes clip rectangles and transition lists as the pinned reference grammar does", () => {
+    // Given: values component libraries write for hidden labels and split transitions
+    const candidates: [string, string][] = [
+      ...["display", "zoom", "alignment-baseline", "background-size"].flatMap((name) =>
+        ["-webkit-box", "-webkit-inline-box", "reset", "auto", "cover", "contain", "1"].map(
+          (text): [string, string] => [name, text],
+        ),
+      ),
+      ...[
+        "rect(0,0,0,0)",
+        "rect(0 0 0 0)",
+        "rect(1px, auto, -2em, 0)",
+        "rect(0 0, 0 0)",
+        "rect(1%, 0, 0, 0)",
+        "rect(0,0,0)",
+        "auto",
+      ].map((text): [string, string] => ["clip", text]),
+      ...["transition", "animation"].flatMap((family) =>
+        ["duration", "delay"].flatMap((name) =>
+          ["1s", "-1s", "1s,200ms", "0s, -1ms", "auto", "1s,", "1"].map(
+            (text): [string, string] => [`${family}-${name}`, text],
+          ),
+        ),
+      ),
+      ...["all, color", "none, color", "opacity,transform", "ease", "Color"].map(
+        (text): [string, string] => ["transition-property", text],
+      ),
+      ...["normal", "normal,allow-discrete", "none"].map((text): [string, string] => [
+        "transition-behavior",
+        text,
+      ]),
+      ...["ease, linear", "step-start", "steps(2)"].map((text): [string, string] => [
+        "animation-timing-function",
+        text,
+      ]),
+    ];
+    let accepted = 0;
+    for (const [name, text] of candidates) {
+      const reference = referenceSpecifiedDeclaration(name, text);
+      if (directlyInvalid(name, text)) expect(reference, `${name}: ${text}`).toBeUndefined();
+      // When: the value is served directly
+      const direct = directSpecifiedValue(name, text);
+      if (direct === undefined) continue;
+      accepted++;
+      // Then: it equals the reference specified value
+      expect(direct, `${name}: ${text}`).toBe(reference);
+    }
+    expect(accepted).toBeGreaterThan(20);
   });
 
   it("serializes keyword-only values exactly as the pinned reference grammar does", () => {
@@ -481,6 +534,26 @@ const shorthandValues: Record<string, readonly string[]> = {
     "underline red",
     "underline dotted",
     "UNDERLINE",
+  ],
+  outline: [
+    "none",
+    "0",
+    "medium",
+    "auto",
+    "2px solid",
+    "solid 2px",
+    "2px solid rgb(1, 2, 3)",
+    "rgba(1, 2, 3, 0.5) dotted thin",
+    "5px auto rgb(1, 2, 3)",
+    "auto currentcolor",
+    "currentcolor",
+    "-1px solid",
+    "10% solid",
+    "solid dotted",
+    "2px 2px",
+    "hidden",
+    "red",
+    "",
   ],
   "list-style": ["none", "disc", "inside", "none inside", "NONE", "square"],
   gap: [

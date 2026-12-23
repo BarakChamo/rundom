@@ -90,6 +90,33 @@ describe.each([
     }
   });
 
+  it.each([
+    ["min-size", "1px 1px", "1px"],
+    ["flex-basis", "FIT-CONTENT", "fit-content"],
+    ["background-size", "1px", "1px auto"],
+    ["font-variant-ligatures", "contextual common-ligatures", "common-ligatures contextual"],
+    ["break-before", "always", "page"],
+    ["stroke-width", "0", "0px"],
+    ["transition-delay", "0s,-1ms", "0s, -1ms"],
+    ["clip", "rect(0,0,0,auto)", "rect(0px, 0px, 0px, auto)"],
+    ["outline", "red solid 2px", "2px solid red"],
+    ["outline", "none", "medium"],
+    ["zoom", "reset", ""],
+  ])("canonicalizes %s: %s as %s", (name, value, expected) => {
+    // Given: a value cssstyle stores as written, or accepts although the grammar rejects it
+    const { window: w } = new Constructor("<p></p>");
+    try {
+      const style = w.document.createElement("p").style;
+      // When: it is declared
+      style.setProperty(name, value);
+      // Then: the reference grammar's text is served, and support agrees with acceptance
+      expect(style.getPropertyValue(name)).toBe(expected);
+      expect(w.CSS.supports(name, value)).toBe(expected !== "");
+    } finally {
+      w.close();
+    }
+  });
+
   it("exposes the CSS namespace class-string descriptor", () => {
     // Given: namespace identity has a configurable, readonly, non-enumerable symbol tag.
     const { window: w } = new Constructor();

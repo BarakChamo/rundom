@@ -6,7 +6,6 @@ import {
   type PositionTry,
   bindCSSWrapper,
   canonicalSelectorList,
-  selectorFeatureSupported,
   grammarLonghands,
   importResource,
   parseContainerConditions,
@@ -105,7 +104,6 @@ const require = createRequire(import.meta.url);
 const revisionedPseudos =
   /:(?:hover|active|visited|link|any-link|enabled|disabled|required|optional|read-only|read-write|lang\([^()]*\))(?![\w-])/gi;
 const arrayValues = Array.prototype.values;
-const setParsedOutline = Symbol();
 const setParsedDeclaration = Symbol();
 const storedPropertyValue = Symbol();
 const referenceShorthandValue = Symbol();
@@ -113,7 +111,6 @@ type Declaration = DeclarationFields &
   Iterable<string> & {
     readonly _length: number;
     [index: number]: string;
-    [setParsedOutline](value: string, priority: string, preserveImportant: boolean): void;
     [setParsedDeclaration](name: string, value: string, important: boolean): void;
   };
 type DeclarationFields = {
@@ -929,56 +926,6 @@ function unsetComputedValue(property: string): string | undefined {
   return initial;
 }
 
-function splitOutline(value: string): ReadonlyMap<string, string> | undefined {
-  const keyword = value.toLowerCase();
-  if (/^(?:initial|inherit|unset|revert(?:-layer)?)$/.test(keyword))
-    return new Map(outlineLonghands.map((name) => [name, keyword]));
-  const {
-    lexer,
-    parse,
-    generate,
-  }: Pick<typeof import("css-tree"), "parse" | "generate"> & {
-    lexer: {
-      matchProperty(
-        name: string,
-        value: CssNode,
-      ): {
-        error: unknown;
-        getTrace(node: CssNode): { type: string; name: string }[] | null;
-      };
-    };
-  } = require("./css-runtime.cjs").cssTree;
-  let syntax: CssNode;
-  try {
-    syntax = parse(value, { context: "value" });
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return;
-  }
-  if (syntax.type !== "Value") return;
-  const match = lexer.matchProperty("outline", syntax);
-  if (match.error !== null) return;
-  const components = new Map<string, string>();
-  for (const node of syntax.children) {
-    const trace = match.getTrace(node);
-    const name = outlineLonghands.find((property) =>
-      trace?.some((term) => term.type === "Property" && term.name === property),
-    );
-    if (!name) return;
-    const component = generate(node);
-    if (name === "outline-width" && Number.parseFloat(component) < 0) return;
-    components.set(name, name === "outline-width" && node.type === "Number" ? "0px" : component);
-  }
-  if (!components.has("outline-width")) components.set("outline-width", "medium");
-  if (!components.has("outline-style")) components.set("outline-style", "none");
-  if (!components.has("outline-color"))
-    components.set(
-      "outline-color",
-      components.get("outline-style") === "auto" ? "auto" : "currentcolor",
-    );
-  return components;
-}
-
 /** A CSS-wide keyword is one identifier token, including escaped spellings. */
 function canonicalWideKeyword(value: string): string {
   if (!value.includes("/*") && !value.includes("\\")) return value;
@@ -1320,6 +1267,24 @@ const plainRescan = 2;
 // Longhands whose shorthand cssstyle stores without separate longhand entries.
 const unstoredLonghand = /^(?:overflow-[xy]|border-image-|background-(?:position|repeat)-[xy]$)/;
 
+// Physical border components keep cssstyle's setters, which recombine the border shorthands.
+const borderComponent = /^border-(?:top|right|bottom|left)-(?:width|style|color)$/;
+// Longhands whose lone keywords and numbers jsdom rewrites or judges differently from cssstyle.
+const grammarOwnedLonghand =
+  /^(?:counter-reset$|counter-increment$|counter-set$|(?:animation|transition)-timing-function$|grid-auto-flow$|grid-(?:column|row)-(?:start|end)$|paint-order$|color-scheme$|container-name$|grid-template-areas$|box-shadow$|vertical-align$|transform$|shape-outside$|scale$|object-position$|perspective-origin$|transform-origin$|list-style-image$|text-box-edge$|font-palette$|clip-path$|text-autospace$|text-spacing-|text-transform$|font-variation-settings$|font-synthesis-|font-family$|will-change$|content$|offset-path$|mask-|border-image-|white-space-|text-decoration-line$|position-area|row-rule-|column-rule-|view-transition-|corner-|text-box-|animation-range-|animation-delay-(?:start|end)|alignment-baseline$|zoom$|background-size$|box-shadow-offset$|break-(?:after|before)$|offset-(?:anchor|position)$|stroke-width$)/;
+const plainKeyword = /^[a-z][a-z-]*$/;
+const plainDimension = /^(?:0|(?:0|[1-9]\d{0,5})(?:\.\d{0,4}[1-9])?(?:[a-z]+|%)?)$/;
+const plainReference = /^var\(--[\w-]+\)$/i;
+/** Whether cssstyle's verdict and spelling of a lone keyword, number or reference match jsdom's. */
+function selfSerialized(name: string, value: string): boolean {
+  return (
+    plainKeyword.test(value) ||
+    plainDimension.test(value) ||
+    plainReference.test(value) ||
+    ((name === "z-index" || name === "order") && /^-[1-9]\d{0,5}$/.test(value))
+  );
+}
+
 const flattenedCSSLonghands = new Map<string, readonly string[]>();
 function shorthandLonghands(
   name: string,
@@ -1578,11 +1543,6 @@ function createDeclarationInterface(key: symbol) {
   // A block's text is re-serialized after every write and repeats across renders; splicing a shorthand
   // into it depends only on these strings.
   const splicedBlocks = new Map<string, string>();
-  function serializeOutline(text: string, shorthand: string, priority: string): string {
-    return remembered(splicedBlocks, `o${priority}\0${shorthand}\0${text}`, 2048, () =>
-      spliceOutline(text, shorthand, priority),
-    );
-  }
   /** Replaces the block's physical border declarations with `declared` at the first one; "" when it has none. */
   function spliceBorder(text: string, declared: string): string {
     const { parse }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
@@ -1599,24 +1559,6 @@ function createDeclarationInterface(key: symbol) {
     }
     return emitted ? output.join(" ") : "";
   }
-  function spliceOutline(text: string, shorthand: string, priority: string): string {
-    const { parse }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
-    const list = parse(text, { context: "declarationList", parseValue: false, positions: true });
-    if (list.type !== "DeclarationList") return text;
-    const output: string[] = [];
-    let emitted = false;
-    for (const node of list.children) {
-      if (node.type !== "Declaration" || !node.loc) return text;
-      if (outlineProperties.has(node.property)) {
-        if (!emitted) output.push(`outline: ${shorthand}${priority ? " !important" : ""};`);
-        emitted = true;
-      } else {
-        output.push(text.slice(node.loc.start.offset, node.loc.end.offset) + ";");
-      }
-    }
-    return emitted ? output.join(" ") : text;
-  }
-
   class CSSStyleDeclaration extends Base {
     constructor(token: symbol, onChange?: (text: string) => void) {
       if (token !== key) throw new TypeError("Illegal constructor");
@@ -1830,12 +1772,7 @@ function createDeclarationInterface(key: symbol) {
             text = serializeDeclarationBlock(text);
         }
       }
-      if (!super.getPropertyValue("outline-width") || super.getPropertyValue("outline"))
-        return text;
-      const shorthand = this.getPropertyValue("outline");
-      return shorthand
-        ? serializeOutline(text, shorthand, this.getPropertyPriority("outline"))
-        : text;
+      return text;
     }
     // Advances whenever the stored index list changes.
     #indexRevision = 0;
@@ -2073,34 +2010,6 @@ function createDeclarationInterface(key: symbol) {
       super.removeProperty(name);
     }
     declare [Symbol.iterator]: () => ArrayIterator<string>;
-    [setParsedOutline](value: string, priority: string, preserveImportant: boolean): void {
-      const normalized = priority.toLowerCase();
-      if (normalized && normalized !== "important") return;
-      const pending = variableSyntax.test(value);
-      const components = pending ? undefined : splitOutline(value);
-      if (!pending && !components) return;
-      this.#serialized = undefined;
-      const changed = this._onChange;
-      const original = changed && !this._updating ? this.cssText : undefined;
-      this._onChange = undefined;
-      try {
-        if (!preserveImportant || normalized || !super.getPropertyPriority("outline"))
-          super.removeProperty("outline");
-        for (const name of outlineLonghands) {
-          if (preserveImportant && !normalized && super.getPropertyPriority(name)) continue;
-          super.removeProperty(name);
-          const component = components?.get(name);
-          if (component === undefined) continue;
-          if (name === "outline-color" && component.toLowerCase() !== "auto")
-            super.setProperty(name, component, normalized);
-          if (!super.getPropertyValue(name)) this._setProperty(name, component, normalized);
-        }
-        if (pending) this._setProperty("outline", value, normalized);
-      } finally {
-        this._onChange = changed;
-      }
-      if (original !== undefined && original !== this.cssText) changed?.(this.cssText);
-    }
     #removeProperty(property: string): string {
       this.#serialized = undefined;
       const name = property.toLowerCase();
@@ -2109,16 +2018,14 @@ function createDeclarationInterface(key: symbol) {
       const longhands =
         name === "background-repeat"
           ? ["background-repeat-x", "background-repeat-y"]
-          : name === "outline"
-            ? outlineLonghands
-            : name === "border"
-              ? // The border shorthand also resets border-image, which its setter stores.
-                [
-                  ...shorthandLonghands(name, propertyDefinitions),
-                  "border-image",
-                  ...(grammarLonghands("border-image") ?? []),
-                ]
-              : (grammarLonghands(name) ?? shorthandLonghands(name, propertyDefinitions));
+          : name === "border"
+            ? // The border shorthand also resets border-image, which its setter stores.
+              [
+                ...shorthandLonghands(name, propertyDefinitions),
+                "border-image",
+                ...(grammarLonghands("border-image") ?? []),
+              ]
+            : (grammarLonghands(name) ?? shorthandLonghands(name, propertyDefinitions));
       if (this._readonly) return super.removeProperty(property);
       if (name.startsWith("background-") && super.getPropertyValue(name))
         super.removeProperty("background");
@@ -2205,9 +2112,7 @@ function createDeclarationInterface(key: symbol) {
         return children.every((child) => super.getPropertyPriority(child) === "important")
           ? "important"
           : "";
-      if (property !== "outline" || super.getPropertyValue(property))
-        return super.getPropertyPriority(property);
-      return this.getPropertyValue(property) ? super.getPropertyPriority("outline-color") : "";
+      return super.getPropertyPriority(property);
     }
     #specifiedBackground(): string | undefined {
       const blend = super.getPropertyValue("background-blend-mode");
@@ -2354,6 +2259,7 @@ function createDeclarationInterface(key: symbol) {
           children,
           (child) => this.getPropertyValue(child),
           (child) => super.getPropertyPriority(child),
+          this._computed && property === "outline",
         );
       const value = super.getPropertyValue(property);
       if (!value && !this._computed && unstoredLonghand.test(property)) {
@@ -2406,36 +2312,6 @@ function createDeclarationInterface(key: symbol) {
         /^(inherit|initial|unset|revert(?:-layer)?)(?:\s+\1)+$/.test(value)
       )
         return value.split(" ")[0] ?? "";
-      if (property === "outline" && this._computed) {
-        return serializeShorthand(
-          "outline",
-          outlineLonghands,
-          (name) => this.getPropertyValue(name),
-          () => "",
-          true,
-        );
-      }
-      if (property === "outline" && !value) {
-        const [width, style, color] = outlineLonghands.map((name) => super.getPropertyValue(name));
-        if (!width || !style || !color) return "";
-        const priority = super.getPropertyPriority("outline-color");
-        if (outlineLonghands.some((name) => super.getPropertyPriority(name) !== priority))
-          return "";
-        if (width === style && style === color) return color;
-        if (
-          [width, style, color].some((item) =>
-            /^(?:inherit|initial|unset|revert(?:-layer)?)$/.test(item),
-          )
-        )
-          return "";
-        const omitColor = style === "auto" ? color === "auto" : color === "currentcolor";
-        const omitStyle = style === "none" && color !== "auto";
-        return (
-          [omitColor ? "" : color, omitStyle ? "" : style, width === "medium" ? "" : width]
-            .filter(Boolean)
-            .join(" ") || "none"
-        );
-      }
       if (
         !this._computed &&
         !requestedStyleWrites.has(this) &&
@@ -2600,26 +2476,6 @@ function createDeclarationInterface(key: symbol) {
         return !style || style === "none" || style === "hidden" ? "0px" : "3px";
       }
       return completedForegrounds.get(this) ?? super.getPropertyValue("color");
-    }
-    #setOutlineLonghand(name: string, value: string, priority: string): void {
-      const normalized = priority.toLowerCase();
-      if (normalized && normalized !== "important") return;
-      if (variableSyntax.test(value)) {
-        this._setProperty(name, value, normalized);
-        return;
-      }
-      const { lexer }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
-      if (lexer.matchProperty(name, value).error !== null) return;
-      if (name === "outline-width" && Number.parseFloat(value) < 0) return;
-      const keyword = value.toLowerCase();
-      if (name === "outline-color" && keyword === "auto") {
-        this._setProperty(name, keyword, normalized);
-        return;
-      }
-      // The base setter changes priority before it checks whether it accepts a value.
-      const parsed = new Base();
-      parsed.setProperty(name, value);
-      this._setProperty(name, parsed.getPropertyValue(name) || value, normalized);
     }
     override setProperty(property: string, value: string, priority = ""): void {
       const owner = styleMutationOwners.get(this);
@@ -2798,7 +2654,6 @@ function createDeclarationInterface(key: symbol) {
       if (!name.startsWith("--") && value.trim() === "") {
         if (name.startsWith("background-")) super.removeProperty("background");
         if (
-          name === "outline" ||
           name === "background-repeat" ||
           grammarLonghands(name) ||
           isPhysicalBorder(name) ||
@@ -2915,7 +2770,10 @@ function createDeclarationInterface(key: symbol) {
       }
       if (
         !this._readonly &&
-        (name === "color" || name.endsWith("-color") || name === "fill" || name === "stroke") &&
+        (name === "color" ||
+          (name.endsWith("-color") && name !== "scrollbar-color") ||
+          name === "fill" ||
+          name === "stroke") &&
         propertyDefinitions.has(name) &&
         !propertyDefinitions.get(name)?.longhands
       ) {
@@ -2926,13 +2784,6 @@ function createDeclarationInterface(key: symbol) {
           this._setProperty(name, serialized, priority);
           return;
         }
-      }
-      if (!this._readonly && outlineProperties.has(name)) {
-        const text = value == null ? "" : `${value}`.trim();
-        if (!text) this.removeProperty(name);
-        else if (name === "outline") this[setParsedOutline](text, priority, this._updating);
-        else this.#setOutlineLonghand(name, text, priority);
-        return;
       }
       if (
         !this._readonly &&
@@ -3014,13 +2865,10 @@ function createDeclarationInterface(key: symbol) {
         value &&
         !property.startsWith("--") &&
         !propertyDefinitions.get(name)?.longhands &&
-        (/^(?:counter-reset$|counter-increment$|counter-set$|transition-timing-function$|grid-auto-flow$|grid-(?:column|row)-(?:start|end)$|paint-order$|color-scheme$|container-name$|grid-template-areas$|box-shadow$|vertical-align$|transform$|shape-outside$|scale$|object-position$|perspective-origin$|transform-origin$|list-style-image$|text-box-edge$|font-palette$|clip-path$|text-autospace$|text-spacing-|text-transform$|font-variation-settings$|font-synthesis-|font-family$|will-change$|content$|offset-path$|mask-|border-image-|white-space-|text-decoration-line$|position-area|row-rule-|column-rule-|view-transition-|corner-|text-box-|animation-range-|animation-delay-(?:start|end))/.test(
-          name,
-        ) ||
-          (name.startsWith("grid-template-") && value.includes("calc(")))
+        !borderComponent.test(name) &&
+        (grammarOwnedLonghand.test(name) || !selfSerialized(name, value))
       ) {
-        const serialized = specifiedDeclaration(name, value);
-        if (serialized !== undefined) this._setProperty(name, serialized, priority);
+        this.#setSpecified(name, value, priority);
         return;
       }
       if (value && !property.startsWith("--")) {
@@ -3030,12 +2878,8 @@ function createDeclarationInterface(key: symbol) {
               propertyDefinitions.has(name) && !propertyDefinitions.get(name)?.longhands
                 ? unresolvedMathValue(name, value)
                 : undefined;
-            const serialized =
-              unresolved ??
-              (!propertyDefinitions.get(name)?.longhands
-                ? specifiedDeclaration(name, value)
-                : undefined);
-            if (serialized !== undefined) this._setProperty(name, serialized, priority);
+            if (unresolved !== undefined) this._setProperty(name, unresolved, priority);
+            else this.#setSpecified(name, value, priority);
             return;
           }
         } catch (error) {
@@ -3069,7 +2913,24 @@ function createDeclarationInterface(key: symbol) {
             this._priorities.set(child, importance);
         if (previousPriority === undefined) this._priorities.delete(name);
         else this._priorities.set(name, previousPriority);
+        if (value && !name.startsWith("--")) this.#setSpecified(name, value, priority);
       }
+    }
+    /** Stores jsdom's parse of a value cssstyle would reject or keep in the author's spelling. */
+    #setSpecified(name: string, value: string, priority: string): void {
+      if (propertyDefinitions.get(name)?.longhands) {
+        const expanded = expandedDeclaration(name, value, priority === "important");
+        if (!expanded) return;
+        this.#removeProperty(name);
+        for (const [child, component] of expanded.entries)
+          this._setProperty(child, component, priority);
+        this._setProperty(name, expanded.text, priority);
+        return;
+      }
+      const serialized = specifiedDeclaration(name, value);
+      if (serialized === undefined) return;
+      this.#releaseStoredShorthands(name, true);
+      this._setProperty(name, serialized, priority);
     }
   }
 
@@ -5508,13 +5369,11 @@ function readStylesheetDeclaration(
   const priority = entry.important ? "important" : "";
   if (!priority && style.getPropertyPriority(entry.property) === "important") return;
   const value = generate(entry.value);
-  if (entry.property.toLowerCase() === "outline") style[setParsedOutline](value, priority, true);
-  else
-    style[setParsedDeclaration](
-      entry.property.startsWith("--") ? entry.property : entry.property.toLowerCase(),
-      value,
-      Boolean(entry.important),
-    );
+  style[setParsedDeclaration](
+    entry.property.startsWith("--") ? entry.property : entry.property.toLowerCase(),
+    value,
+    Boolean(entry.important),
+  );
 }
 
 // Lean blocks: the entries cssstyle would store for declarations whose result is known without it.
@@ -5920,7 +5779,6 @@ function parseSheet(
   statePseudos: Parameters<typeof compileSelector>[0]["statePseudos"],
   interfaces: ReturnType<typeof createRuleInterfaces>,
   declaration: () => StylesheetDeclaration,
-  supports: (condition: string) => ReturnType<typeof readSupportsCondition>,
   flatPlans: WeakMap<CssNode, readonly FlatStyleRule[] | null>,
   recentSyntax: Map<string, WeakRef<CssNode>>,
   namespaces?: Map<string, string>,
@@ -6227,7 +6085,7 @@ function parseSheet(
       return;
     }
     if (node.type === "Atrule" && node.name === "supports" && node.prelude && node.block) {
-      const condition = supports(generate(node.prelude));
+      const condition = readSupportsCondition(generate(node.prelude));
       if (!condition) return;
       const nested: Rule[] = [];
       readContents(node.block, nested, mode);
@@ -6992,24 +6850,10 @@ export function createStyles(input: {
   windowStructures.set(input.statePseudos, input.structure);
   // Adopted sheets change without a DOM mutation, so computed-style frame reuse stops in this Window.
   let didAdoptStylesheets = false;
-  function supportsSelector(selector: string): boolean {
-    if (selector.includes(":") && !selector.includes("::details-content"))
-      return selectorFeatureSupported(selector);
-    return (
-      parseRuleSelection({
-        text: selector,
-        isXML: input.isXML,
-        statePseudos: input.statePseudos,
-        requireMatchable: true,
-        featureQuery: true,
-      }) !== undefined
-    );
-  }
-
   let cssNamespace: ReturnType<typeof createCSSNamespace> | undefined;
   let scriptRegistrations: Map<string, RegisteredProperty> | undefined;
   function css() {
-    return (cssNamespace ??= createCSSNamespace(supportsSelector, (inputValue) => {
+    return (cssNamespace ??= createCSSNamespace((inputValue) => {
       const result = registeredProperty(inputValue, scriptRegistrations, input.DOMException);
       (scriptRegistrations ??= new Map()).set(result.name, result);
       linkedSheetChanged();
@@ -7098,7 +6942,6 @@ export function createStyles(input: {
       input.statePseudos,
       ruleInterfaces(),
       declaration,
-      (condition) => readSupportsCondition(condition, supportsSelector),
       flatPlans,
       recentSyntax,
       namespaces,
@@ -9283,12 +9126,7 @@ export function createStyles(input: {
         const colorPair = logicalBorderColorShorthands.get(shorthand);
         if (colorPair) return splitLogicalBorderColors(shorthand, value)?.[colorPair.indexOf(name)];
         expanded = declaration();
-        if (shorthand === "outline") {
-          for (const [property, component] of splitOutline(value) ?? [])
-            expanded._setProperty(property, component, "");
-        } else {
-          expanded.setProperty(shorthand, value);
-        }
+        expanded.setProperty(shorthand, value);
         if (shorthand === "background-position") {
           const axes = splitBackgroundPosition(expanded.getPropertyValue(shorthand));
           if (axes) {

@@ -138,7 +138,7 @@ it("reports implemented CSS at-rules in feature queries", () => {
     expect(window.CSS.supports("at-rule(@media screen)")).toBe(false);
     expect(window.CSS.supports("at-rule(@ media)")).toBe(false);
     expect(window.CSS.supports("at-rule(@charset)")).toBe(false);
-    expect(window.CSS.supports("at-rule(@starting-style)")).toBe(false);
+    expect(window.CSS.supports("at-rule(@starting-style)")).toBe(true);
 
     const target = window.document.querySelector("p");
     if (!target) throw new Error("Expected a styled paragraph");

@@ -62,12 +62,6 @@ const knownSerialization = new Set([
   "rule L!S border-left-style",
   "attribute L!S border-left-style",
   "setProperty S!L border-left-style",
-  // RunDOM serializes `outline` as "solid 1px" and its initial colour as currentcolor, not auto.
-  ...["rule", "attribute", "setProperty"]
-    .flatMap((origin) =>
-      ["L!S", "S!L", "L!S!", "S!L!", "LS!"].map((order) => `${origin} ${order} outline-width`),
-    )
-    .filter((key) => key !== "attribute L!S outline-width"),
   // A stored background shorthand keeps its longhands in cssstyle's order.
   "rule S!L! background-color",
   "attribute S!L! background-color",
