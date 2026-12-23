@@ -536,3 +536,29 @@ it.each(["is", "where"])(
     }
   },
 );
+
+it.each([
+  "@media all { --x:hover { color: red } p { color: blue } }",
+  "@media all { --x:hover, p { color: red } }",
+  "@media all { @layer a { --x :hover {} } }",
+  "@supports (color: red) { --x:is(a) { b { color: red } } }",
+  "@media all { --x: { color: red } p { color: blue } }",
+  "@media all { p { --x:hover { color: red } color: blue } }",
+  "p { @media all { --x:hover { color: red } color: blue } }",
+  "--x:hover { color: red } p { color: blue }",
+])("reads a dashed selector where jsdom does: %s", (source) => {
+  // Given: a rule whose first compound could start a custom property declaration.
+  const [ours, theirs] = [JSDOM, Reference].map((Constructor) => {
+    const { window: w } = new Constructor();
+    try {
+      // When: the sheet is parsed.
+      const sheet = new w.CSSStyleSheet();
+      sheet.replaceSync(source);
+      return Array.from(sheet.cssRules, (rule) => rule?.cssText);
+    } finally {
+      w.close();
+    }
+  });
+  // Then: it is kept in rule-only blocks and dropped at the top level and in style rules.
+  expect(ours).toEqual(theirs);
+});

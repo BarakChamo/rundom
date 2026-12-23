@@ -99,4 +99,41 @@ describe.each([
       foreign.close();
     }
   });
+
+  it("gives rules inside @function the sheet their function belongs to", () => {
+    // Given: a function with declarations and a nested media rule, in a style element.
+    const { window: w } = new Constructor(
+      "<style>@function --f(--a) { --x: 1; @media (width > 1px) { result: 3 } result: 4 }</style>",
+    );
+    try {
+      const sheet = w.document.styleSheets[0];
+      const rule = sheet?.cssRules[0];
+      if (!sheet || !(rule instanceof w.CSSGroupingRule)) throw new Error("Expected @function");
+      const [declarations, media] = Array.from(rule.cssRules);
+      if (!declarations || !(media instanceof w.CSSMediaRule)) throw new Error("Expected @media");
+      const nested = media.cssRules[0];
+      // When/Then: every level names the sheet, including a rule inserted later.
+      expect([declarations, media, nested].map((each) => each?.parentStyleSheet)).toEqual([
+        sheet,
+        sheet,
+        sheet,
+      ]);
+      rule.insertRule("@media (width > 2px) { result: 9 }", 0);
+      const inserted = rule.cssRules[0];
+      expect(inserted?.parentStyleSheet).toBe(sheet);
+      // When: the inserted rule, then the whole function, are deleted.
+      rule.deleteRule(0);
+      expect([inserted?.parentStyleSheet, inserted?.parentRule]).toEqual([null, null]);
+      sheet.deleteRule(0);
+      // Then: the function's rules leave the sheet with it but keep their parents.
+      expect([declarations, media, nested].map((each) => each?.parentStyleSheet)).toEqual([
+        null,
+        null,
+        null,
+      ]);
+      expect([declarations.parentRule, nested?.parentRule]).toEqual([rule, media]);
+    } finally {
+      w.close();
+    }
+  });
 });

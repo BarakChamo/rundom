@@ -99,7 +99,8 @@ function startsRule(parser: BlockParser, nested: boolean): boolean {
     css().ident.decode(parser.source.slice(parser.tokenStart, parser.tokenEnd)).startsWith("--")
   )
     return false;
-  if (parser.tokenType === tokens.Ident) {
+  // Outside a style rule nothing is a declaration, so recovery consumes the block as a rule's.
+  if (nested && parser.tokenType === tokens.Ident) {
     let offset = 1;
     const skipTrivia = () => {
       while (

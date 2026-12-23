@@ -759,6 +759,10 @@ export type FunctionRuleData<List> = {
   deleteRule(index: number): void;
 };
 
+type ParentedRule = {
+  readonly parentRule: { readonly parentStyleSheet: object | null } | null;
+};
+
 // The rules inside an @function body are the reference's own; scripts see them as this Window's.
 const referenceChildInterfaces = [
   "CSSRuleList",
@@ -908,6 +912,14 @@ export function createDescriptorRuleParser(
           idl.install(globals, ["Window"]);
         }
         const child = (name: string): object => Reflect.get(globals, name).prototype;
+        // The reference parses these rules without a sheet; the @function rule knows the real one.
+        Object.defineProperty(child("CSSRule"), "parentStyleSheet", {
+          configurable: true,
+          enumerable: true,
+          get(this: ParentedRule) {
+            return this.parentRule?.parentStyleSheet ?? null;
+          },
+        });
         for (const name of referenceChildInterfaces) ownInheritedMembers(child(name));
         ownInheritedMembers(child("CSSFunctionDeclarations"));
         for (const name of referenceChildInterfaces) {

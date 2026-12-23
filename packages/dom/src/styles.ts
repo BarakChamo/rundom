@@ -5837,10 +5837,10 @@ function parseSheet(
     }
     if (node.type !== "Rule") return;
     const prelude = preludeText(node.prelude, generate);
-    // Such a prelude may be a broken declaration: a custom one is never a rule, and any other is one
-    // only when its pseudo-class exists.
+    // Such a prelude may be a broken declaration: a custom one is never a rule at the top level or
+    // in a style rule, and any other is one only when its pseudo-class exists.
     if (/^[-\w\\\u0080-\uffff]+\s*:(?!:)/.test(prelude)) {
-      if (declaredName(prelude).startsWith("--")) return;
+      if ((mode || target === rules) && declaredName(prelude).startsWith("--")) return;
       if (mode && parseReferenceSelectors(prelude, namespaces) === undefined) return;
     }
     const parsed = parseRuleSelection({
