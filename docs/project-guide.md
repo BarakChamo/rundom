@@ -428,4 +428,6 @@ First-use CSS cost (2026-12-17). A contextual longhand (easing lists, CSS-wide k
 
 The suites do not cover these, which also differ: `parentStyleSheet` is null on rules inside `@function`; `--x:hover {}` inside `@media` is dropped; an `@property` rule in a shadow tree moved into an iframe does not register there; a `noscript` in a `createHTMLDocument()` document serializes escaped; `script.async` is true for parser-created scripts when scripts are disabled; and a script first inserted into an inert document runs once it is moved into the page.
 
+**How CI gets the Web Platform Tests.** The `wpt-corpus` job fetches the pinned commit over git and caches it for the other jobs. GitHub answers archive downloads from its runners with HTTP 429, and a cache made on one branch is not visible to a sibling branch.
+
 **Running Web Platform Tests locally.** `qualification/wpt-local.mjs` runs named test titles against RunDOM or jsdom without CI. Start the servers with its `serve` command and `WPT_CHECKOUT` pointing at a checkout of the revision jsdom pins, then run titles by substring; `--reference` runs jsdom and `--known` runs the recorded gaps. Without titles it runs everything, in about two minutes. Run whole directories before finishing a change: several regressions only showed there. Files the local server interrupts are retried one at a time.
