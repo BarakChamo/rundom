@@ -28,6 +28,15 @@ type DeclarationReader = {
   getPropertyValue: (property: string) => string;
   getPropertyPriority: (property: string) => string;
 };
+/** One longhand of a block, or its part of `shorthand`, whose text still awaits substitution. */
+export type SharedEntry = {
+  name: string;
+  value: string;
+  important: boolean;
+  order: undefined;
+  shorthand?: string;
+  base?: string;
+};
 export type DeclarationImplementation = {
   readonly _length: number;
   readonly [index: number]: string | undefined;
@@ -35,6 +44,8 @@ export type DeclarationImplementation = {
   publicNames?: () => readonly (string | undefined)[] | undefined;
   /** jsdom's own declaration, which answers script reads of a block with overlapping shorthands. */
   reference?: () => DeclarationReader | undefined;
+  /** What the cascade reads when a `var()` shorthand shares longhands with another declaration. */
+  sharedEntries?: () => readonly SharedEntry[] | undefined;
   cssText: string;
   readonly parentRule: object | null;
   /** Its number among the declarations of one Window; see `declarationIdentity` in styles.ts. */

@@ -76,6 +76,7 @@ import {
   createDeclarationViews,
   type DeclarationImplementation,
   type ProjectedIndexGroup,
+  type SharedEntry,
   type StyleProperty,
 } from "./css-declaration-view.js";
 type PublicDeclaration = ReturnType<ReturnType<typeof createDeclarationViews>["expose"]>;
@@ -756,7 +757,9 @@ function outranks(candidate: CascadePriority, incumbent: CascadePriority): boole
   const candidateDistance = candidate.proximity ?? Infinity;
   const incumbentDistance = incumbent.proximity ?? Infinity;
   if (candidateDistance !== incumbentDistance) return candidateDistance < incumbentDistance;
-  if (candidate.block !== incumbent.block) return (candidate.block ?? 0) > (incumbent.block ?? 0);
+  // Only some winners record their block; without both, the incumbent was declared later.
+  if (candidate.block === undefined || incumbent.block === undefined) return false;
+  if (candidate.block !== incumbent.block) return candidate.block > incumbent.block;
   return (candidate.order ?? 0) > (incumbent.order ?? 0);
 }
 
@@ -1510,6 +1513,7 @@ type DeclarationBlock = {
   borderOrder: ReadonlyMap<string, number> | undefined;
   lastBorderOrder: number;
   overlap: OverlapState;
+  shared?: boolean;
 };
 
 type DeclarationViews = ReturnType<typeof createDeclarationViews>;
@@ -1626,6 +1630,11 @@ function createDeclarationInterface(key: symbol) {
     }
     writtenLonghands.set(source, found);
     return found;
+  }
+  /** `writes`, completed for the border shorthands, whose longhands the property table omits. */
+  function parts(name: string): ReadonlySet<string> {
+    const longhands = deferredShorthandLonghands.get(name);
+    return longhands ? new Set(longhands) : writes(name);
   }
   // The flow-relative or physical longhands each declared name writes, for logical pairing.
   const logicalWrites = new Map<string, readonly string[]>();
@@ -1863,6 +1872,7 @@ function createDeclarationInterface(key: symbol) {
         borderOrder: borderColorSourceOrder.get(this) && new Map(borderColorSourceOrder.get(this)),
         lastBorderOrder: this.#borderColorOrder,
         overlap: this.#overlap,
+        shared: this.#shared,
       };
     }
 
@@ -1877,6 +1887,7 @@ function createDeclarationInterface(key: symbol) {
       }
       this.#borderColorOrder = block.lastBorderOrder;
       this.#overlap = block.overlap;
+      this.#shared = !!block.shared;
       if (block.borderOrder) borderColorSourceOrder.set(this, new Map(block.borderOrder));
     }
     override get cssText(): string {
@@ -2025,8 +2036,40 @@ function createDeclarationInterface(key: symbol) {
         !sides.every((side, index) => stored[first + index] === side)
       );
     }
+    // Whether a shorthand awaits substitution. The store keeps it under its own name, where it
+    // would neither override a weaker rule's longhand nor share one with another declaration.
+    #shared = false;
+    sharedEntries(): readonly SharedEntry[] | undefined {
+      const ordered = this.#shared ? this.reference() : undefined;
+      return ordered?._declarations.flatMap(({ name: part, important, pending, source }) => {
+        const shorthand = pending === part ? undefined : pending;
+        const base = declarationBases?.get(this)?.get(shorthand ?? part);
+        // The cascade keeps the axes of background-repeat under one name, which substitution
+        // reads from the axes.
+        const axis = /^background-repeat-[xy]$/.test(part);
+        const names =
+          axis && shorthand
+            ? ["background-repeat", part]
+            : [axis && ordered.getPropertyValue("background-repeat") ? "background-repeat" : part];
+        return names.map((name) => ({
+          name,
+          value:
+            (shorthand
+              ? source
+              : (calculationSources?.get(this)?.get(name) ?? ordered.getPropertyValue(name))) ?? "",
+          important,
+          order: undefined,
+          ...(shorthand && { shorthand }),
+          ...(base && { base }),
+        }));
+      });
+    }
     /** The state a write of `name` leaves this block in. */
     #overlapAfter(name: string, value: string, important: boolean): OverlapState {
+      // jsdom resolves box-shadow as one value, not from its longhands.
+      this.#shared ||=
+        variableSyntax.test(value) && !/^(?:--|box-shadow$)/.test(name) && parts(name).size > 1;
+      if (this.#shared) return overlappingBlock;
       if (this.#overlap === overlappingBlock) return overlappingBlock;
       if (this._values.has("all") || (name === "all" && this._values.size)) return overlappingBlock;
       if (value && this.#foldsSidesOutOfOrder(name)) return overlappingBlock;
@@ -2206,6 +2249,7 @@ function createDeclarationInterface(key: symbol) {
       declarationBases?.delete(this);
       calculationSources?.delete(this);
       this.#overlap = exactBlock;
+      this.#shared = false;
       this.#source = undefined;
       this.#setCSSText(value);
       if (trackOrder) this.#overlap = overlappingBlock;
@@ -2319,7 +2363,7 @@ function createDeclarationInterface(key: symbol) {
       if (entries) {
         // The held longhands keep their place; the shorthand's other longhands follow in order.
         for (const [child, component] of entries.entries)
-          if (component && !held.includes(child))
+          if (component && !held.some((kept) => child === kept || child.startsWith(`${kept}-`)))
             mutationOperations.setProperty.call(this, child, component, "");
         return;
       }
@@ -4676,15 +4720,24 @@ function declaredText({ authored, block }: InlineBlock): string {
       pending && pending !== name ? [[pending, { source, important }]] : [],
     ),
   );
+  // Of two that overlap, the one holding the shared part was written last and comes last.
+  const listPending = (shorthand: string) => {
+    const waiting = unlisted.get(shorthand);
+    if (!waiting) return;
+    unlisted.delete(shorthand);
+    for (const { name, pending } of records) if (pending === shorthand) listSetting(name);
+    list(shorthand, waiting.source, waiting.important);
+  };
+  const listSetting = (name: string) => {
+    for (const shorthand of unlisted.keys())
+      if (referenceShorthands().get(shorthand)?.flat().includes(name)) listPending(shorthand);
+  };
   let listed = 0;
   for (const [index, record] of records.entries()) {
     if (index < listed) continue;
     const { name, pending } = record;
-    for (const [shorthand, { source, important }] of unlisted)
-      if (shorthand === pending || referenceShorthands().get(shorthand)?.flat().includes(name)) {
-        unlisted.delete(shorthand);
-        list(shorthand, source, important);
-      }
+    listSetting(name);
+    if (pending) listPending(pending);
     // An uninterrupted shorthand keeps its own text, which cssstyle may know when its parts are new.
     for (const [shorthand, groups] of referenceShorthands()) {
       const members = groups.flat();
@@ -6131,10 +6184,24 @@ const maximumExpandedValueLength = 1_000_000;
 // jsdom's bound on what doubling references can build.
 const maximumExpandedTokens = 65_536;
 
+// Neighbours CSS reads as one token: two names, a name and `(`, a number and what extends it, `/*`.
+const fusedTokens = [
+  [/[-\w\\\u0080-\uffff#@]$/, /^[-\w\\\u0080-\uffff]/],
+  [/(?:^|[^-\w\\\u0080-\uffff.+])(?:--|-?[a-z_\\\u0080-\uffff])[-\w\\\u0080-\uffff]*$/i, /^\(/],
+  [/[-\d.+]$/, /^(?:\.?\d|%)/],
+  [/\/$/, /^\*/],
+] as const;
+const fuse = (left: string, right: string) =>
+  fusedTokens.some(([end, start]) => start.test(right) && end.test(left));
+/** Puts two token lists side by side; a comment keeps `5` and `px` from becoming one token. */
+const joinTokens = (left: string, right: string) =>
+  left + (fuse(left, right) ? "/**/" : "") + right;
+
 function createVariableResolver(lookup: (name: string) => string | undefined) {
   // css-tree's type declarations omit its tokenizer.
   const css: typeof import("css-tree") & {
-    tokenize(text: string, onToken: () => void): void;
+    tokenize(text: string, onToken: (type: number, start: number, end: number) => void): void;
+    tokenTypes: { Comment: number };
   } = require("./css-runtime.cjs").cssTree;
   const active: string[] = [];
   const cyclic = new Set<string>();
@@ -6202,7 +6269,10 @@ function createVariableResolver(lookup: (name: string) => string | undefined) {
           invalid = true;
           return this.break;
         }
-        text += source.slice(copied, node.loc.start.offset) + replacement;
+        text = joinTokens(
+          joinTokens(text, source.slice(copied, node.loc.start.offset)),
+          replacement,
+        );
         copied = node.loc.end.offset;
         return this.skip;
       },
@@ -6210,7 +6280,7 @@ function createVariableResolver(lookup: (name: string) => string | undefined) {
     const sourceLength = length;
     css.walk(ast, substitution);
     if (invalid) return;
-    text += source.slice(copied, ast.loc.end.offset);
+    text = joinTokens(text, source.slice(copied, ast.loc.end.offset));
     // Every token has at least one character, so ordinary values are never counted.
     if (length === sourceLength || text.length <= maximumExpandedTokens) return text;
     let tokens = 0;
@@ -6218,10 +6288,23 @@ function createVariableResolver(lookup: (name: string) => string | undefined) {
     return tokens > maximumExpandedTokens ? undefined : text;
   }
 
+  /** Ordinary properties read tokens only; a space separates two that a comment kept apart. */
+  function withoutComments(text: string): string {
+    let result = "";
+    css.tokenize(text, (type, start, end) => {
+      if (type === css.tokenTypes.Comment) return;
+      const token = text.slice(start, end);
+      const apart = text.startsWith("*/", start - 2);
+      result += apart && fuse(result, token) ? ` ${token}` : token;
+    });
+    return result.trim();
+  }
+
   return (name: string, source: string): string | undefined => {
     if (name.startsWith("--")) return readVariable(name, 0);
     const ast = readValue(source);
-    return ast && substitute(ast, source, source.length, 0);
+    const text = ast && substitute(ast, source, source.length, 0);
+    return text?.includes("/*") ? withoutComments(text) : text;
   };
 }
 
@@ -7990,13 +8073,33 @@ export function createStyles(input: {
     /** A user-agent length in em of the element's own font size. */
     em?: number;
   };
+  function sameEntries(left: readonly CascadeEntry[], right: readonly CascadeEntry[]): boolean {
+    return (
+      left === right ||
+      (left.length === right.length &&
+        left.every((entry, index) => {
+          const other = right[index];
+          return (
+            !!other &&
+            entry.name === other.name &&
+            entry.value === other.value &&
+            entry.important === other.important &&
+            entry.shorthand === other.shorthand &&
+            entry.base === other.base &&
+            entry.order === other.order
+          );
+        }))
+    );
+  }
   const privateRuleEntries = new WeakMap<DeclarationImplementation, readonly CascadeEntry[]>();
   const themeBlocks = new WeakMap<readonly CascadeEntry[], CustomBlock>();
   const recentRuleEntries = new WeakMap<
     DeclarationImplementation,
     WeakRef<readonly CascadeEntry[]>
   >();
-  function declaredEntries(style: DeclarationImplementation): CascadeEntry[] {
+  function declaredEntries(style: DeclarationImplementation): readonly CascadeEntry[] {
+    const shared = style.sharedEntries?.();
+    if (shared) return shared;
     const entries: CascadeEntry[] = [];
     const order = borderColorSourceOrder.get(style);
     for (let index = 0; index < style._length; index++) {
@@ -8047,7 +8150,7 @@ export function createStyles(input: {
     presentational?: true;
     // Identifies the script-reachable declaration the entries were read from. Frames outlive rules,
     // so they hold its number: positive for a style rule's declaration, negative for an inline one.
-    declaration?: number;
+    declaration?: number | undefined;
   };
   // One shared input per user-agent rule and specificity, so frame reuse compares identities.
   const userAgentInputs = new Map<number, CascadeInput>();
@@ -9349,6 +9452,92 @@ export function createStyles(input: {
     return { resolveValue, expandPending, substitution, registrations };
   }
 
+  // The longhands a substituted shorthand sets, "" for one that needs the evaluation frame, and
+  // null when all do.
+  const substitutedShorthands = new Map<string, ReadonlyMap<string, string> | null>();
+  function expandSubstituted(shorthand: string, text: string): ReadonlyMap<string, string> | null {
+    const key = `${shorthand}\0${text}`;
+    const known = substitutedShorthands.get(key);
+    if (known !== undefined) return known;
+    let longhands: Map<string, string> | null = null;
+    // CSS-wide keywords and values that read the element, a URL base or the viewport keep the frame.
+    if (
+      text.length <= 256 &&
+      !/\\|url\(|^\s*(?:initial|inherit|unset|revert[-\w]*)\s*$/i.test(text) &&
+      !substitutionFunction.test(text)
+    ) {
+      const style = declaration();
+      style.setProperty(shorthand, text);
+      longhands = new Map(declaredEntries(style).map(({ name, value }) => [name, value]));
+      const position = splitBackgroundPosition(longhands.get("background-position") ?? "");
+      if (position)
+        for (const [axis, name] of backgroundPositionAxes.entries())
+          longhands.set(name, position[axis] ?? "");
+      for (const [name, value] of longhands)
+        if (
+          (contextualLonghand.test(name) && !keepsOwnText(name, value)) ||
+          usesTypedValueGrammar(name, value) ||
+          elementDimension.test(value)
+        )
+          longhands.set(name, "");
+      if (!longhands.size) longhands = null;
+    }
+    rememberSyntax(substitutedShorthands, key, longhands, 512);
+    return longhands;
+  }
+  /**
+   * Replaces the longhands of shorthands awaiting substitution with the ones their substituted text
+   * sets, as if it had been written there, and returns whether any still need the evaluation frame.
+   */
+  function substituteShorthands(
+    winners: Map<string, Winner>,
+    inheritedValue: (name: string) => string | undefined,
+  ): boolean {
+    // if(), attr() and the like need the frame, and the resolver cannot read all of them.
+    let evaluated = false;
+    function lookup(name: string): string | undefined {
+      const own = winners.get(name)?.value;
+      const value =
+        own === undefined || /^(?:inherit|unset)$/i.test(own) ? inheritedValue(name) : own;
+      evaluated ||= value !== undefined && substitutionFunction.test(value);
+      return value;
+    }
+    let resolver: ReturnType<typeof createVariableResolver> | undefined;
+    function expand(
+      shorthand: string,
+      value: string,
+    ): ReadonlyMap<string, string> | null | undefined {
+      if (substitutionFunction.test(value)) return null;
+      const variable = directVariable.exec(value)?.[1];
+      const token = variable && lookup(variable);
+      // Text without var(), escapes, comments or a lone keyword substitutes as it stands.
+      const text =
+        token && /[\s(]/.test(token) && !/var\(|\\|\/\*/i.test(token)
+          ? token.trim()
+          : (resolver ??= createVariableResolver(lookup))(shorthand, value);
+      if (text === undefined) return evaluated ? null : undefined;
+      return expandSubstituted(shorthand, text);
+    }
+    let previous: Winner | undefined;
+    let longhands: ReadonlyMap<string, string> | null | undefined;
+    let pending = false;
+    for (const [name, winner] of winners) {
+      const { shorthand, ...direct } = winner;
+      if (!shorthand) continue;
+      // The longhands of one shorthand usually follow each other.
+      if (previous?.shorthand !== shorthand || previous.value !== winner.value)
+        longhands = expand(shorthand, winner.value);
+      previous = winner;
+      // A shorthand resets the longhands it does not mention, and a missing variable unsets all.
+      const longhand =
+        longhands === undefined ? "unset" : longhands && (longhands.get(name) ?? "initial");
+      if (longhand && /^background-repeat-[xy]$/.test(name)) winners.delete(name);
+      else if (longhand) winners.set(name, { ...direct, value: longhand });
+      else pending = true;
+    }
+    return pending;
+  }
+
   // A computed write whose validation stores exactly its own normalized longhand, with no
   // provenance, is replayed from that text instead of re-validating per element.
   const validatedWrites = new Map<string, string | null>();
@@ -9385,6 +9574,13 @@ export function createStyles(input: {
         }
         values.set(name, stored);
       }
+      // A shorthand awaiting substitution takes the full block next to one of its longhands, and
+      // `font` always, since em lengths need the size inside it.
+      for (const [name, value] of values)
+        if (variableSyntax.test(value))
+          for (const other of values.keys())
+            if (name === "font" || other.startsWith(`${name}-`))
+              return (rememberSyntax(leanInlineViews, text, null, 256), undefined);
       if (values.size || /^[\t\n\f\r ;]*$/.test(text))
         lean = new LeanDeclaration({
           values,
@@ -9550,6 +9746,13 @@ export function createStyles(input: {
           variableSyntax.test(specified) ||
           (!isCustomProperty && elementDimension.test(specified)))
       ) {
+        // Left unset, the color follows `color`, and the serialized shorthand omits it.
+        if (
+          name === "text-decoration-color" &&
+          shorthand &&
+          /^(?:currentcolor)?$/i.test(expandPending(name, shorthand, specified) ?? "")
+        )
+          continue;
         const computed = resolver.substitution.read(name);
         if (shorthand && /^(?:(?:column|row)-)?rule$/.test(shorthand))
           computedGapRules.set(result, resolver.substitution);
@@ -10401,12 +10604,16 @@ export function createStyles(input: {
       ): void {
         const old = previous?.inputs?.[inputs.length];
         const depth = outerPart?.depth ?? (activeSlot ? -1 : undefined);
-        if (immutable) {
-          const entries = ruleEntries(style);
+        const identity = immutable ? undefined : declarationIdentity(style);
+        const fixed = immutable ? ruleEntries(style) : style.sharedEntries?.();
+        if (fixed) {
+          // Shared entries are built per call; equal ones keep the previous input's identity.
+          const entries = old && sameEntries(old.entries, fixed) ? old.entries : fixed;
           if (entries.length >= minimumPackedTokens && themeBlocks.has(entries))
             themeEntries = entries;
           if (
             old?.entries === entries &&
+            old.declaration === identity &&
             old.weight === weight &&
             old.outerDepth === depth &&
             old.hostContext === hostContext &&
@@ -10423,11 +10630,11 @@ export function createStyles(input: {
               proximity,
               layerIndex,
               entries,
+              declaration: identity,
               ...(depth !== undefined && { outerDepth: depth }),
             });
           return;
         }
-        const identity = declarationIdentity(style);
         let entries: CascadeEntry[] | undefined;
         const declarationOrder = borderColorSourceOrder.get(style);
         let index = 0;
@@ -10969,7 +11176,9 @@ export function createStyles(input: {
                 (evaluated || !!shorthand || deferredShorthandLonghands.has(name)) &&
                 variableSyntax.test(value);
               if (tokenReader) {
-                if (dependsOnWinnersOnly(value.replace(/var\(/gi, "calc(")))
+                if (value === tokenReaders?.at(-1)) {
+                  // The longhands of one shorthand share its text.
+                } else if (dependsOnWinnersOnly(value.replace(/var\(/gi, "calc(")))
                   (tokenReaders ??= []).push(value);
                 else environmentSubstitution = true;
               }
@@ -10984,7 +11193,9 @@ export function createStyles(input: {
                 (value.includes("(") && substitutionFunction.test(value)) ||
                 (value.includes("{") && variableSyntax.test(value) && !name.startsWith("--")) ||
                 (!name.startsWith("--") && elementDimension.test(value));
-              usesSubstitution ||= evaluated || environmentSubstitution;
+              // A shorthand's var() is settled after the cascade; see substituteShorthands.
+              usesSubstitution ||=
+                (evaluated && !(shorthand && tokenReader)) || environmentSubstitution;
             }
             const winner: Winner = {
               context,
@@ -11180,6 +11391,14 @@ export function createStyles(input: {
         }
         // Custom properties keep jsdom's text only through the frame the skipped longhand made.
         if (skippedFrame && variableCustomProperty) usesSubstitution = true;
+        if (hasVariableShorthand && !registrations?.size) {
+          const inheritedTokens = prior && inheritedCustomBlocks?.get(prior)?.block.values;
+          hasVariableShorthand = substituteShorthands(
+            winners,
+            (name) =>
+              theme?.values.get(name) ?? inheritedTokens?.get(name) ?? prior?._values.get(name),
+          );
+        }
         const substitutionValues =
           usesSubstitution ||
           hasVariableShorthand ||
@@ -11460,11 +11679,15 @@ export function createStyles(input: {
             colorScheme,
             resolvedColor !== specifiedColor,
           );
-        const specifiedFontSize = winners.get("font-size")?.value;
+        const fontSizeWinner = winners.get("font-size");
+        const specifiedFontSize = fontSizeWinner?.value;
+        // `font: var(--f)` leaves the whole shorthand's text; only its size is wanted here.
         const resolvedFontSize =
           specifiedFontSize === undefined
             ? undefined
-            : resolveValue("font-size", specifiedFontSize);
+            : fontSizeWinner?.shorthand && substitution
+              ? substitution.read("font-size")
+              : resolveValue("font-size", specifiedFontSize);
         const computedFontSize = computeFontSize(
           resolvedFontSize,
           fontSize,
