@@ -2,7 +2,19 @@
 import type { DefaultTreeAdapterTypes as Raw } from "parse5";
 
 export type Point = { node: Raw.Node; offset: number };
-export type RangePoints = { start: Point; end: Point; observers?: Set<() => void> };
+export type RangePoints = {
+  start: Point;
+  end: Point;
+  observers?: Set<() => void>;
+  registration?: Registration;
+};
+type Registration = {
+  readonly state: WeakRef<RangePoints>;
+  /** Registrations whose boundary nodes changed since the index last filed them. */
+  readonly unfiled: Set<Registration>;
+  /** The per-node sets that hold this registration. */
+  filed: Set<Registration>[];
+};
 
 function samePoint(first: Point, second: Point): boolean {
   return first.node === second.node && first.offset === second.offset;
@@ -13,6 +25,9 @@ export function setRangePoints(points: RangePoints, start: Point, end: Point): v
   const observers = points.observers;
   const changed =
     observers?.size && (!samePoint(points.start, start) || !samePoint(points.end, end));
+  const { registration } = points;
+  if (registration && (points.start.node !== start.node || points.end.node !== end.node))
+    registration.unfiled.add(registration);
   points.start = start;
   points.end = end;
   if (observers && changed) for (const notify of observers) notify();
@@ -54,36 +69,87 @@ function within(node: Raw.Node, ancestor: Raw.Node): boolean {
 
 /** Creates the weak boundary registry for a document. */
 export function createRangeIndex() {
-  const entries = new Set<WeakRef<RangePoints>>();
-  const cleanup = new FinalizationRegistry<WeakRef<RangePoints>>((entry) => entries.delete(entry));
+  const registrations = new Set<Registration>();
+  const unfiled = new Set<Registration>();
+  // A mutation visits only the ranges with a boundary in a node it changes.
+  const byNode = new WeakMap<Raw.Node, Set<Registration>>();
+  const cleanup = new FinalizationRegistry<Registration>(forget);
 
-  function update(transform: (point: Point) => Point): void {
-    for (const entry of entries) {
-      const state = entry.deref();
-      if (!state) continue;
-      setRangePoints(state, transform(state.start), transform(state.end));
+  function forget(registration: Registration): void {
+    registrations.delete(registration);
+    unfiled.delete(registration);
+    for (const filed of registration.filed) filed.delete(registration);
+  }
+
+  function fileAll(): void {
+    for (const registration of unfiled) {
+      for (const filed of registration.filed) filed.delete(registration);
+      const state = registration.state.deref();
+      const nodes = state ? new Set([state.start.node, state.end.node]) : [];
+      registration.filed = Array.from(nodes, (node) => {
+        let filed = byNode.get(node);
+        if (!filed) byNode.set(node, (filed = new Set()));
+        filed.add(registration);
+        return filed;
+      });
+    }
+    unfiled.clear();
+  }
+
+  function update(nodes: Iterable<Raw.Node>, transform: (point: Point) => Point): void {
+    if (!registrations.size) return;
+    fileAll();
+    const affected = new Set<Registration>();
+    for (const node of nodes)
+      for (const registration of byNode.get(node) ?? []) affected.add(registration);
+    for (const { state } of affected) {
+      const points = state.deref();
+      if (points) setRangePoints(points, transform(points.start), transform(points.end));
+    }
+  }
+
+  /** The boundary nodes inside `root`, found from whichever of the subtree or the ranges is smaller. */
+  function* boundariesWithin(root: Raw.Node): Generator<Raw.Node> {
+    const pending = [root];
+    let visited = 0;
+    for (let node = pending.pop(); node; node = pending.pop()) {
+      if (visited++ > registrations.size) {
+        for (const { state } of registrations) {
+          const points = state.deref();
+          if (!points) continue;
+          if (within(points.start.node, root)) yield points.start.node;
+          if (within(points.end.node, root)) yield points.end.node;
+        }
+        return;
+      }
+      yield node;
+      if ("childNodes" in node) for (const child of node.childNodes) pending.push(child);
     }
   }
 
   return {
     register(state: RangePoints): () => void {
-      const entry = new WeakRef(state);
-      entries.add(entry);
-      cleanup.register(state, entry, entry);
+      const registration: Registration = { state: new WeakRef(state), unfiled, filed: [] };
+      state.registration = registration;
+      registrations.add(registration);
+      unfiled.add(registration);
+      cleanup.register(state, registration, registration);
       return () => {
-        entries.delete(entry);
-        cleanup.unregister(entry);
+        forget(registration);
+        delete state.registration;
+        cleanup.unregister(registration);
       };
     },
     inserted(parent: Raw.ParentNode, index: number, count: number): void {
-      update((point) =>
+      update([parent], (point) =>
         point.node === parent && point.offset > index
           ? { node: parent, offset: point.offset + count }
           : point,
       );
     },
     removed(parent: Raw.ParentNode, node: Raw.ChildNode, index: number): void {
-      update((point) => {
+      if (!registrations.size) return;
+      update([parent, ...boundariesWithin(node)], (point) => {
         if (within(point.node, node)) return { node: parent, offset: index };
         if (point.node === parent && point.offset > index)
           return { node: parent, offset: point.offset - 1 };
@@ -91,7 +157,7 @@ export function createRangeIndex() {
       });
     },
     dataReplaced(node: Raw.Node, offset: number, removed: number, inserted: number): void {
-      update((point) => {
+      update([node], (point) => {
         if (point.node !== node || point.offset <= offset) return point;
         if (point.offset <= offset + removed) return { node, offset };
         return { node, offset: point.offset + inserted - removed };
@@ -104,7 +170,7 @@ export function createRangeIndex() {
       owner: Raw.ParentNode,
       index: number,
     ): void {
-      update((point) => {
+      update([node, owner], (point) => {
         if (point.node === node && point.offset > offset)
           return { node: remainder, offset: point.offset - offset };
         if (point.node === owner && point.offset === index)
@@ -119,7 +185,7 @@ export function createRangeIndex() {
       owner: Raw.ParentNode,
       index: number,
     ): void {
-      update((point) => {
+      update([node, owner], (point) => {
         if (point.node === node) return { node: target, offset: offset + point.offset };
         if (point.node === owner && point.offset === index) return { node: target, offset };
         return point;
