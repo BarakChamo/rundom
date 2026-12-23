@@ -1992,6 +1992,20 @@ function createDeclarationInterface(key: symbol) {
       const source = this.#source;
       if (!source) this.#overlap = exactBlock;
       ordered = orderedDeclaration(source ? source() : this.cssText);
+      if (!source) {
+        // Serialization joins a complete shorthand's longhands, which loses what stood between them.
+        const names = this.#longhandNames() ?? this.#storedNames();
+        const { length } = ordered;
+        if (length === names.length && names.some((name, index) => ordered?.item(index) !== name))
+          ordered = orderedDeclaration(
+            names
+              .map((name) => {
+                const priority = this.getPropertyPriority(name) && " !important";
+                return `${serializedName(name)}: ${this.getPropertyValue(name)}${priority}`;
+              })
+              .join("; "),
+          );
+      }
       orderedStyles.set(this, ordered);
       return ordered;
     }
@@ -2057,6 +2071,10 @@ function createDeclarationInterface(key: symbol) {
       const reference = this.reference();
       if (reference)
         return Array.from({ length: reference.length }, (_, index) => reference.item(index));
+      return this.#longhandNames();
+    }
+    /** `publicNames` as the store itself answers. */
+    #longhandNames(): readonly string[] | undefined {
       if (this.#publicNames?.revision === this.#indexRevision) return this.#publicNames.names;
       let names: string[] | undefined;
       for (let i = 0; i < this._length && !names; i++)
@@ -2302,7 +2320,8 @@ function createDeclarationInterface(key: symbol) {
           );
       // A redeclared name moves to the end. Longhands of a stored background stay, since its
       // serialization reads that entry.
-      const background = this._values.has("background") && !/var\(/i.test(value);
+      const background =
+        name !== "background" && this._values.has("background") && !/var\(/i.test(value);
       const moved = [name, ...covered].flatMap((child) => {
         const previous = this._values.get(child);
         return previous === undefined ||
