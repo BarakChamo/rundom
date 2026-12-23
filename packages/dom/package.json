@@ -41,8 +41,7 @@
     "rundom-css-reference": "npm:jsdom@31.3.0",
     "saxes": "6.0.0",
     "w3c-xmlserializer": "6.0.0",
-    "whatwg-url": "17.3.2",
-    "xpath": "0.0.35"
+    "whatwg-url": "17.3.2"
   },
   "devDependencies": {
     "@types/css-tree": "2.3.11",

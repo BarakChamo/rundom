@@ -67,8 +67,6 @@ const keysOnlyInRunDOM = [
   "TextEncoderStream",
   "TransformStream",
   "WritableStream",
-  // jsdom 31.3.0 gap, not yet ported: jsdom dropped XPathException.
-  "XPathException",
   "oncommand",
   "onpagereveal",
   "onpageswap",
@@ -182,8 +180,6 @@ const prototypeTagsDifferingFromJsdom = [
   "MediaList",
   "MutationObserver",
   "StyleSheet",
-  "XPathEvaluator",
-  "XPathExpression",
 ];
 
 /** Runs `read` on two fresh Windows of one implementation and closes them. */
