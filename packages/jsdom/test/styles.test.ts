@@ -569,7 +569,12 @@ describe("Window stylesheets", () => {
         left: 0,
       });
       expect(target.getBoundingClientRect() === rect).toBe(false);
-      expect(target.getClientRects()).toEqual([]);
+      const rects = target.getClientRects();
+      expect([Object.prototype.toString.call(rects), rects.length, [...rects]]).toEqual([
+        "[object DOMRectList]",
+        0,
+        [],
+      ]);
       expect([
         target.clientWidth,
         target.clientHeight,

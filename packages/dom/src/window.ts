@@ -118,6 +118,7 @@ import {
 import { hostGlobal } from "./host-globals.js";
 import { exposeInterfaceMembers, exposeInterfaces, iterateAsArray } from "./interface-members.js";
 import { createMessageChannels } from "./message-channel.js";
+import { createGeometry, createRectList } from "./geometry.js";
 import { createEventHandlers } from "./event-handlers.js";
 import {
   checkedness,
@@ -7429,9 +7430,9 @@ function buildWindow(
       element(this);
       return { x: 0, y: 0, bottom: 0, height: 0, left: 0, right: 0, top: 0, width: 0 };
     }
-    getClientRects(): DOMRect[] {
+    getClientRects(): ReturnType<typeof createRectList> {
       element(this);
-      return [];
+      return createRectList(geometry().DOMRectList.prototype);
     }
     get scrollLeft(): number {
       return scrollOffsets.get(element(this))?.left ?? 0;
@@ -19614,6 +19615,17 @@ function buildWindow(
     ));
   }
 
+  let geometryInterfaces: ReturnType<typeof createGeometry> | undefined;
+  function geometry(): ReturnType<typeof createGeometry> {
+    return (geometryInterfaces ??= exposeInterfaces(
+      createGeometry({
+        realm: context ? (context as typeof globalThis) : globalThis,
+        DOMException,
+        DOMRect,
+      }),
+    ));
+  }
+
   function closeWindow(): void {
     if (closed) return;
     closed = true;
@@ -20946,6 +20958,27 @@ function buildWindow(
     readonly DOMParser = DOMParser;
     readonly DOMRectReadOnly = DOMRectReadOnly;
     readonly DOMRect = DOMRect;
+    get DOMRectList() {
+      return geometry().DOMRectList;
+    }
+    get DOMPointReadOnly() {
+      return geometry().DOMPointReadOnly;
+    }
+    get DOMPoint() {
+      return geometry().DOMPoint;
+    }
+    get DOMQuad() {
+      return geometry().DOMQuad;
+    }
+    get DOMMatrixReadOnly() {
+      return geometry().DOMMatrixReadOnly;
+    }
+    get DOMMatrix() {
+      return geometry().DOMMatrix;
+    }
+    get WebKitCSSMatrix() {
+      return geometry().DOMMatrix;
+    }
     readonly XMLSerializer = XMLSerializer;
     readonly HTMLTemplateElement = HTMLTemplateElement;
     readonly HTMLFrameElement = HTMLFrameElement;
