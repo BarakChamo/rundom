@@ -1,14 +1,20 @@
 // Recognizes common inline declarations whose serialized spelling is known without the CSS parser.
+import { createRequire } from "node:module";
+import { remembered } from "./bounded-cache.js";
 import type { DeclarationImplementation } from "./css-declaration-view.js";
+
+const require = createRequire(import.meta.url);
 
 type InlineBlock = {
   readonly text: string;
   readonly entries: readonly (readonly [name: string, value: string])[];
   /** Whether an entry stands for several longhands, which only the full CSSOM can enumerate. */
   readonly hasShorthand: boolean;
+  /** Whether every value is one this module spells itself, which cssstyle can store as is. */
+  readonly isSpelled: boolean;
 };
 
-const empty: InlineBlock = { text: "", entries: [], hasShorthand: false };
+const empty: InlineBlock = { text: "", entries: [], hasShorthand: false, isSpelled: true };
 // Bound magnitude and precision so CSS number serialization cannot round or switch notation.
 const number = String.raw`(?:0|[1-9][0-9]{0,4})(?:\.[0-9]{0,3}[1-9])?`;
 const positive = `${number}(?:px|em|rem|vw|vh|%)`;
@@ -37,7 +43,7 @@ const longhands = new Map<string, RegExp>([
       `none|translate[XY]?\\(${signed}\\)|translate\\(${signed}, ${signed}\\)|scale\\(${number}\\)|rotate\\(-?[1-9][0-9]{0,3}deg\\)`,
     ),
   ],
-  ...["width", "height", "block-size", "inline-size"].flatMap((name) => [
+  ...["width", "height"].flatMap((name) => [
     [name, exactly(`auto|${positive}`)] as const,
     [`min-${name}`, exactly(positive)] as const,
     [`max-${name}`, exactly(positive)] as const,
@@ -81,8 +87,9 @@ const families = new Map<string, string>([
   ]),
 ]);
 const entry =
-  /[\t\n\f\r ]*([A-Za-z0-9_-]+)[\t\n\f\r ]*:[\t\n\f\r ]*([A-Za-z0-9.%#(), -]*[A-Za-z0-9%)-])[\t\n\f\r ]*(?:;[\t\n\f\r ]*|$)/y;
-const limit = 8;
+  /[\t\n\f\r ]*([A-Za-z0-9_-]+)[\t\n\f\r ]*:[\t\n\f\r ]*([^\t\n\f\r;:!*{}[\]\\]+?)[\t\n\f\r ]*(?:;[\t\n\f\r ]*|$)/y;
+const limit = 16;
+const textLimit = 1024;
 
 const isKnown = (name: string) =>
   longhands.has(name) || shorthands.has(name) || customName.test(name);
@@ -95,8 +102,8 @@ function decimalColor(hex: string): string {
   return `rgb(${channels.join(", ")})`;
 }
 
-/** The stored spelling of a supported value, or undefined when only the CSS parser can tell. */
-function storedValue(name: string, value: string): string | undefined {
+/** The stored spelling of a value this module recognizes. */
+function spelledValue(name: string, value: string): string | undefined {
   const pattern = longhands.get(name) ?? shorthands.get(name);
   if (!pattern) return customName.test(name) && customValue.test(value) ? value : undefined;
   if (pattern.test(value)) return value;
@@ -108,16 +115,96 @@ function storedValue(name: string, value: string): string | undefined {
 
 /** The value a lone longhand stores, when it is known without the CSS parser. */
 export function independentLonghand(name: string, value: string): string | undefined {
-  return longhands.has(name) ? storedValue(name, value) : undefined;
+  return longhands.has(name) ? spelledValue(name, value) : undefined;
 }
+
+/**
+ * Stores one declaration through the full CSSOM and returns the resulting block text; undefined
+ * when the block keeps more than its text says.
+ */
+type Store = (name: string, value: string) => string | undefined;
+// What the CSS parser stored for other values: their text, "" when invalid, or null when a lone
+// declaration does not tell. The result depends on nothing but the name and value.
+const learnedValues = new Map<string, string | null>();
+// Flow-relative names pair with physical ones, and a leading hyphen may mark an alias.
+const unlearnable = /^-|^all$|(?:^|-)(?:block|inline)(?:-|$)/;
+// These values keep a base URL, a pending substitution or more precision than their text.
+const contextual =
+  /(?:url|image-set|var|env|attr|if|calc|min|max|clamp|round|mod|rem|sin|cos|tan|asin|acos|atan2?|pow|sqrt|hypot|log|exp|abs|sign|random|progress|sibling-[a-z]+)\(|\.[0-9]{5}|[0-9]e[-+]?[0-9]/i;
+
+function isBalanced(value: string): boolean {
+  let rest = value.replace(/"[^"]*"|'[^']*'/g, "");
+  // Each pass removes the innermost groups, so nesting depth bounds the passes.
+  for (let previous = ""; rest !== previous;) {
+    previous = rest;
+    rest = rest.replace(/\([^()]*\)/g, "");
+  }
+  return !/["'()]/.test(rest);
+}
+
+function learnedValue(name: string, value: string, store: Store): string | undefined {
+  if (value.length > 128 || unlearnable.test(name) || contextual.test(value)) return;
+  if (!/[^\t\n\f\r ]/.test(value)) return;
+  const learned = remembered(learnedValues, `${name}\0${value}`, 1024, () => {
+    if (!isBalanced(value)) return null;
+    const text = store(name, value);
+    if (!text) return text ?? null;
+    const prefix = `${name}: `;
+    const stored = text.slice(prefix.length, -1);
+    return text.startsWith(prefix) && text.endsWith(";") && !stored.includes(";") ? stored : null;
+  });
+  return learned ?? undefined;
+}
+
+let containing: ReadonlyMap<string, ReadonlySet<string>> | undefined;
+/** For each property, the shorthands it is, belongs to, or shares a longhand with. */
+function overlappingShorthands(name: string): ReadonlySet<string> | undefined {
+  if (!containing) {
+    const table: ReadonlyMap<
+      string,
+      readonly (readonly string[])[]
+    > = require("rundom-css-reference/lib/jsdom/living/css/properties/shorthands.js");
+    const result = new Map<string, Set<string>>();
+    const add = (key: string, shorthand: string) => {
+      const known = result.get(key);
+      if (known) known.add(shorthand);
+      else result.set(key, new Set([shorthand]));
+    };
+    for (const [shorthand, groups] of table) {
+      if (shorthand === "all") continue;
+      add(shorthand, shorthand);
+      for (const member of groups.flat()) add(member, shorthand);
+    }
+    for (const [shorthand, groups] of table)
+      if (shorthand !== "all")
+        for (const member of groups.flat())
+          for (const other of result.get(member) ?? []) add(shorthand, other);
+    containing = result;
+  }
+  return containing.get(name);
+}
+
+function overlaps(name: string, other: string): boolean {
+  const own = overlappingShorthands(name);
+  const others = overlappingShorthands(other);
+  if (own && others) for (const shorthand of own) if (others.has(shorthand)) return true;
+  return false;
+}
+
+const isShorthand = (name: string) =>
+  shorthands.has(name) || (!isKnown(name) && !!overlappingShorthands(name)?.has(name));
 
 /** Whether `name` can join the entries without overlapping them or completing a shorthand. */
 function isIndependent(entries: InlineBlock["entries"], name: string): boolean {
   const family = families.get(name);
-  if (!family) return true;
+  const known = isKnown(name);
   let related = 0;
   for (const [other] of entries) {
-    if (families.get(other) !== family) continue;
+    if (!known || !isKnown(other)) {
+      if (overlaps(name, other)) return false;
+      continue;
+    }
+    if (!family || families.get(other) !== family) continue;
     if (shorthands.has(other) || shorthands.has(name) || ++related === 3) return false;
   }
   return true;
@@ -126,26 +213,31 @@ function isIndependent(entries: InlineBlock["entries"], name: string): boolean {
 function blockOf(entries: InlineBlock["entries"]): InlineBlock {
   let text = "";
   let hasShorthand = false;
+  let isSpelled = true;
   for (const [name, value] of entries) {
     text += (text ? " " : "") + name + ": " + value + ";";
-    hasShorthand ||= shorthands.has(name);
+    hasShorthand ||= isShorthand(name);
+    isSpelled &&= spelledValue(name, value) === value;
   }
-  return { text, entries, hasShorthand };
+  return { text, entries, hasShorthand, isSpelled };
 }
 
 // Script usually reads or writes one declaration several times in a row.
 let recentSource = "";
 let recentBlock: InlineBlock | undefined = empty;
 
-/** Parses a bounded list of independent declarations. Other inputs retain the full CSSOM parser. */
-export function parseInlineBlock(source: string): InlineBlock | undefined {
-  if (source === recentSource) return recentBlock;
-  if (source.length > 384) return;
+/**
+ * Parses a bounded list of independent declarations. Other inputs retain the full CSSOM parser.
+ * Without `store`, only values this module spells itself are recognized.
+ */
+export function parseInlineBlock(source: string, store?: Store): InlineBlock | undefined {
+  if (source === recentSource && (recentBlock || !store)) return recentBlock;
+  if (source.length > textLimit) return;
   recentSource = source;
-  return (recentBlock = readBlock(source));
+  return (recentBlock = readBlock(source, store));
 }
 
-function readBlock(source: string): InlineBlock | undefined {
+function readBlock(source: string, store: Store | undefined): InlineBlock | undefined {
   const entries: [string, string][] = [];
   let cursor = 0;
   while (cursor < source.length && entries.length < limit) {
@@ -153,8 +245,9 @@ function readBlock(source: string): InlineBlock | undefined {
     const match = entry.exec(source);
     if (!match) return;
     const [, name, value] = match;
-    const stored = name && value && storedValue(name, value);
-    if (!name || !stored) return;
+    if (!name || !value) return;
+    const stored = spelledValue(name, value) ?? (store && learnedValue(name, value, store));
+    if (!stored) return;
     if (entries.some(([key]) => key === name) || !isIndependent(entries, name)) return;
     entries.push([name, stored]);
     cursor = entry.lastIndex;
@@ -164,40 +257,44 @@ function readBlock(source: string): InlineBlock | undefined {
 
 /** Resolves a specified declaration, including its empty value when absent. */
 function inlineValue(block: InlineBlock, name: string): string | undefined {
-  if (!isKnown(name)) return;
   const own = block.entries.find(([key]) => key === name);
   if (own) return own[1];
+  if (!isKnown(name)) return block.entries.length ? undefined : "";
   const family = families.get(name);
   // A related declaration may supply a part of this one.
-  if (family && block.entries.some(([key]) => families.get(key) === family)) return;
-  return "";
+  const isRelated = ([other]: readonly [string, string]) =>
+    isKnown(other) ? !!family && families.get(other) === family : overlaps(name, other);
+  return block.entries.some(isRelated) ? undefined : "";
 }
 
 /** Applies a supported update in declaration order. Undefined delegates the whole write to CSSOM. */
-function updateInlineBlock(
-  block: InlineBlock,
-  name: string,
-  value: unknown,
-): InlineBlock | undefined {
-  if (typeof value !== "string" || !isKnown(name)) return;
-  const stored = value && storedValue(name, value);
-  if (stored === undefined) return;
+function updateInlineBlock(input: {
+  block: InlineBlock;
+  name: string;
+  value: unknown;
+  store: Store;
+}): InlineBlock | undefined {
+  const { block, name, value, store } = input;
+  if (typeof value !== "string") return;
   const index = block.entries.findIndex(([key]) => key === name);
-  if (index >= 0) {
-    if (block.entries[index]?.[1] === stored) return block;
-    const entries = stored
-      ? block.entries.with(index, [name, stored])
-      : block.entries.toSpliced(index, 1);
-    return blockOf(entries);
+  if (!value) {
+    if (index >= 0) return blockOf(block.entries.toSpliced(index, 1));
+    return inlineValue(block, name) === undefined ? undefined : block;
   }
-  if (!stored) return inlineValue(block, name) === undefined ? undefined : block;
+  const stored = spelledValue(name, value) ?? learnedValue(name, value, store);
+  if (stored === undefined) return;
+  // An invalid value leaves the block as it is.
+  if (!stored || (index >= 0 && block.entries[index]?.[1] === stored)) return block;
+  if (index >= 0) return blockOf(block.entries.with(index, [name, stored]));
   if (block.entries.length === limit || !isIndependent(block.entries, name)) return;
   return blockOf([...block.entries, [name, stored]]);
 }
 
 type InlineAccess<Node> = {
+  /** The style attribute's text; undefined while the full declaration holds more than it. */
   source(node: Node): string | undefined;
   update(node: Node, text: string): void;
+  store: Store;
   materialize(node: Node): DeclarationImplementation;
 };
 
@@ -210,10 +307,15 @@ export class InlineDeclaration<Node> implements DeclarationImplementation {
   ) {}
   private block(): InlineBlock | undefined {
     const source = this.access.source(this.node);
-    return source === undefined ? undefined : parseInlineBlock(source);
+    return source === undefined ? undefined : parseInlineBlock(source, this.access.store);
   }
   materialize(): DeclarationImplementation {
     return this.access.materialize(this.node);
+  }
+  /** The full declaration's reader: jsdom's own block when the parsed one cannot answer. */
+  private reader(): Pick<DeclarationImplementation, "getPropertyValue" | "getPropertyPriority"> {
+    const style = this.materialize();
+    return style.reference?.() ?? style;
   }
   get _length(): number {
     const block = this.block();
@@ -232,7 +334,7 @@ export class InlineDeclaration<Node> implements DeclarationImplementation {
     return this.block()?.text ?? this.materialize().cssText;
   }
   set cssText(value: string) {
-    const block = this.access.source(this.node) !== undefined && parseInlineBlock(value);
+    const block = parseInlineBlock(value, this.access.store);
     if (block) this.access.update(this.node, block.text);
     else this.materialize().cssText = value;
   }
@@ -248,13 +350,13 @@ export class InlineDeclaration<Node> implements DeclarationImplementation {
         (!source.includes("\\") && !/all/i.test(source) && !source.toLowerCase().includes(name)))
     )
       return "";
-    const block = parseInlineBlock(source);
+    const block = parseInlineBlock(source, this.access.store);
     return block && inlineValue(block, name);
   }
   write(name: string, value: unknown): boolean {
     const block = this.block();
     if (!block) return false;
-    const next = updateInlineBlock(block, name, value);
+    const next = updateInlineBlock({ block, name, value, store: this.access.store });
     if (next === undefined) return false;
     if (next !== block) {
       this.access.update(this.node, next.text);
@@ -264,10 +366,10 @@ export class InlineDeclaration<Node> implements DeclarationImplementation {
     return true;
   }
   getPropertyValue(name: string): string {
-    return this.read(name) ?? this.materialize().getPropertyValue(name);
+    return this.read(name) ?? this.reader().getPropertyValue(name);
   }
   getPropertyPriority(name: string): string {
-    return this.block() ? "" : this.materialize().getPropertyPriority(name);
+    return this.block() ? "" : this.reader().getPropertyPriority(name);
   }
   setProperty(name: string, value: string, priority = ""): void {
     if (priority || !this.write(name, value)) this.materialize().setProperty(name, value, priority);

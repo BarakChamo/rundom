@@ -303,7 +303,7 @@ let declarationBases: WeakMap<object, Map<string, string>> | undefined;
 const urlDependentValue = /(?:url|image-set|var)\(/i;
 const orderedStyles = new WeakMap<object, ReturnType<typeof orderedDeclaration>>();
 const logicalBoxName =
-  /^(?:(?:margin|padding|inset|border)-(?:block|inline)(?:-|$)|border-(?:start|end)-(?:start|end)-radius$)/;
+  /^(?:(?:margin|padding|inset|border)-(?:block|inline)(?:-|$)|border-(?:start|end)-(?:start|end)-radius$|(?:min-|max-)?(?:block|inline)-size$)/;
 const computedGapRules = new WeakMap<object, SubstitutionFrame>();
 let shorthandSources: WeakMap<object, Map<string, ShorthandSource>> | undefined;
 function setShorthandSource(owner: object, child: string, value: ShorthandSource): void {
@@ -2023,7 +2023,9 @@ function createDeclarationInterface(key: symbol) {
       this.#serialized = undefined;
       const trackOrder =
         this._onChange &&
-        /(?:margin|inset|border|padding)-(?:block|inline|start|end)-?/i.test(value);
+        /(?:margin|inset|border|padding)-(?:block|inline|start|end)-?|(?:block|inline)-size/i.test(
+          value,
+        );
       this.#updateStyle(() => {
         orderedStyles.delete(this);
         declarationBases?.delete(this);
@@ -2670,11 +2672,11 @@ function createDeclarationInterface(key: symbol) {
       const ordered = orderedStyles.get(this);
       this.#updateStyle(() => {
         const previous = requestedStyleWrites.get(this);
-        const order = this._length > 1 ? this.#storedNames() : undefined;
+        const order = this.#storedNames();
         requestedStyleWrites.set(this, { property: name.toLowerCase(), priority: importance });
         try {
           this.#setPropertyValue(name, text, importance);
-          if (order) this.#restoreOrder(name, order);
+          this.#restoreOrder(name, order);
           ordered?.setProperty(name, text, importance);
         } finally {
           if (previous) requestedStyleWrites.set(this, previous);
@@ -2688,22 +2690,24 @@ function createDeclarationInterface(key: symbol) {
     /** A rewritten declaration keeps its place; cssstyle's shorthand setters append theirs anew. */
     #restoreOrder(written: string, previous: readonly string[]): void {
       const current = this.#storedNames();
-      const kept = previous.filter((name) => this._values.has(name));
-      if (kept.every((name, index) => name === current[index])) return;
       // cssstyle stores background under changing component names, which take its whole place.
       const isPart = (name: string) => written === "background" && name.startsWith("background");
       const parts = current.filter(isPart);
       const names = new Set<string>();
-      for (const name of kept) {
+      for (const name of previous) {
+        if (!this._values.has(name)) continue;
         if (isPart(name)) for (const part of parts) names.add(part);
         names.add(name);
       }
       for (const name of current) names.add(name);
-      this.#indexRevision++;
       let index = 0;
       for (const name of names) {
-        this[index] = name;
-        this._propertyIndices.set(name, index++);
+        if (this[index] !== name) {
+          this.#indexRevision++;
+          this[index] = name;
+          this._propertyIndices.set(name, index);
+        }
+        index++;
       }
     }
     #setPropertyValue(property: string, value: string, priority: string): void {
@@ -4375,25 +4379,40 @@ export function invalidateStyleSource(node: Raw.ParentNode): boolean {
   return true;
 }
 
-type InlineStyle = { text: string; style: Declaration; syncing: boolean };
+type InlineStyle = {
+  style: Declaration;
+  /** `written` holds more than the attribute says, such as the order of a shorthand's parts. */
+  state: "parsed" | "written" | "stale";
+  /** Whether `style` is parsing the attribute, which must not echo back to it. */
+  parsing: boolean;
+  /** The text `style` is writing to the attribute. */
+  publishing: string | undefined;
+};
 let inlineStyles: ReturnType<typeof createSlotTable<Raw.Element, InlineStyle>> | undefined;
 
 let publicInlineViews:
   | ReturnType<typeof createSlotTable<Raw.Element, PublicDeclaration>>
   | undefined;
 
-/** Updates an existing inline declaration after its content attribute changes. */
+/** Marks an existing inline declaration for parsing after its content attribute changes. */
 export function syncInlineStyle(node: Raw.Element): void {
   const entry = inlineStyles?.get(node);
   if (!entry) return;
-  const text = node.attrs.find((attr) => !attr.namespace && attr.name === "style")?.value ?? "";
-  if (entry.text === text) return;
-  entry.syncing = true;
+  // Reactions to this write may set the attribute again, so its text is claimed once.
+  entry.state = entry.publishing === styleAttribute(node) ? "written" : "stale";
+  entry.publishing = undefined;
+}
+
+const styleAttribute = (node: Raw.Element) =>
+  node.attrs.find((attr) => !attr.namespace && attr.name === "style")?.value ?? "";
+
+function refreshInlineStyle(node: Raw.Element, entry: InlineStyle): void {
+  entry.state = "parsed";
+  entry.parsing = true;
   try {
-    entry.style.cssText = text;
-    entry.text = text;
+    entry.style.cssText = styleAttribute(node);
   } finally {
-    entry.syncing = false;
+    entry.parsing = false;
   }
 }
 
@@ -7430,54 +7449,54 @@ export function createStyles(input: {
   function inlineStyle(node: Raw.Element, base?: string): Declaration {
     const inline = (inlineStyles ??= createSlotTable());
     const existing = inline.get(node);
-    if (existing) return existing.style;
-    const state = {
-      text: "",
-      style: declaration((text) => {
-        if (state.syncing) return;
-        state.text = text;
-        writeInlineAttribute(node, text);
-      }),
-      syncing: false,
-    };
+    if (existing) {
+      if (existing.state === "stale") refreshInlineStyle(node, existing);
+      return existing.style;
+    }
+    const style = declaration((text) => {
+      if (state.parsing) return;
+      state.publishing = text;
+      writeInlineAttribute(node, text);
+    });
+    const state: InlineStyle = { style, state: "parsed", parsing: false, publishing: undefined };
     inline.set(node, state);
     const liveBase = () => input.baseURL(input.ownerDocument(node));
     inlineBaseReaders.set(state.style, base === undefined ? liveBase : () => base);
     const text = node.attrs.find((attr) => !attr.namespace && attr.name === "style")?.value;
     if (text) {
       const block = parseInlineBlock(text);
-      if (block && !block.hasShorthand) {
+      if (block?.isSpelled && !block.hasShorthand) {
         // These disjoint longhands already own CSSOM's exact specified values.
         // Seed the fresh indices in source order without issuing a second attribute mutation.
-        state.style._updating = true;
+        style._updating = true;
         try {
-          for (const [name, value] of block.entries) state.style._setProperty(name, value);
-          state.text = text;
+          for (const [name, value] of block.entries) style._setProperty(name, value);
         } finally {
-          state.style._updating = false;
+          style._updating = false;
         }
-      } else syncInlineStyle(node);
+      } else refreshInlineStyle(node, state);
     }
     if (base !== undefined) inlineBaseReaders.set(state.style, liveBase);
-    const view = publicInlineViews?.get(node);
-    if (view) views().materializedInline(view, state.style);
     return state.style;
   }
 
   const inlineAccess = {
     source(node: Raw.Element) {
-      if (inlineStyles?.get(node)) return;
-      return node.attrs.find((attr) => !attr.namespace && attr.name === "style")?.value ?? "";
+      return inlineStyles?.get(node)?.state === "written" ? undefined : styleAttribute(node);
     },
     update: writeInlineAttribute,
     materialize: inlineStyle,
+    store(name: string, value: string): string | undefined {
+      const style = declaration(() => {});
+      style.setProperty(name, value);
+      if (shorthandSources?.get(style)?.size || calculationSources?.get(style)?.size) return;
+      return style.cssText;
+    },
   };
   function publicInlineStyle(node: Raw.Element): PublicDeclaration {
-    const pending = publicInlineViews?.get(node);
-    if (pending) return pending;
-    const view = inlineStyles?.get(node)
-      ? views().expose(inlineStyle(node))
-      : views().inlineView(new InlineDeclaration(node, inlineAccess));
+    const existing = publicInlineViews?.get(node);
+    if (existing) return existing;
+    const view = views().inlineView(new InlineDeclaration(node, inlineAccess));
     (publicInlineViews ??= createSlotTable()).set(node, view);
     return view;
   }
@@ -10521,8 +10540,8 @@ export function createStyles(input: {
         const text = element.attrs.find((attr) => !attr.namespace && attr.name === "style")?.value;
         // attr() reads attribute writes that `observes` lets pass without a revision.
         if (text && /attr\(|\\/i.test(text)) reusableEligible = false;
-        const inline = inlineStyles?.get(element)?.style;
-        if (inline) take(inline, 2 ** 52);
+        const inline = inlineStyles?.get(element);
+        if (inline && inline.state !== "stale") take(inline.style, 2 ** 52);
         // A lean view leaves el.style unmaterialized; its values hold no URL needing a base.
         else if (text) take(leanInlineDeclaration(text) ?? inlineStyle(element), 2 ** 52);
       }

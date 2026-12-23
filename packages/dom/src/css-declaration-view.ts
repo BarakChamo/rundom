@@ -161,11 +161,6 @@ class ComputedTarget extends SlotTarget {
     if (!(#view in target) || target.#view !== view) return undefined;
     return target.#implementation ?? target.#resolve?.(target);
   }
-  static replace(target: object, implementation: DeclarationImplementation): boolean {
-    if (!(#implementation in target) || !target.#implementation) return false;
-    target.#implementation = implementation;
-    return true;
-  }
 }
 class ComputedView extends SlotTarget {
   #target: object;
@@ -622,6 +617,8 @@ export function createDeclarationViews(input: {
       set(value: unknown) {
         const style = receiver(this);
         const deferred = deferredDeclarations.get(style);
+        // Conversion may run page code that writes this declaration, so it comes first.
+        if (deferred?.write) value = value === null ? "" : cssString(value);
         if (!deferred?.write?.(property, value))
           write(deferred?.materialize() ?? style, name, property, value);
         edited(style);
@@ -849,11 +846,6 @@ export function createDeclarationViews(input: {
       new ComputedView(view, target);
       deferredDeclarations.set(style, style);
       return view;
-    },
-    materializedInline(view: object, style: DeclarationImplementation): void {
-      const target = ComputedView.target(view);
-      if (!target || !ComputedTarget.replace(target, style))
-        throw new TypeError("Expected an inline declaration view");
     },
     /** Binds private immutable context metadata once while returning a fresh public snapshot on every call. */
     freshPublisher(

@@ -6862,9 +6862,9 @@ function buildWindow(
         updateImage(record);
     }
     if (!namespace && name === "style") {
+      syncInlineStyle(record);
       if (attr.value !== oldValue && /(?:url|image-set|var)\(/i.test(attr.value))
         styles().captureInlineBase(record);
-      syncInlineStyle(record);
     }
     if (!namespace && name === "media") styleBinding?.syncSheetMedia(record);
     if (
