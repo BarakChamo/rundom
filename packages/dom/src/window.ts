@@ -130,6 +130,7 @@ import {
   createStyles,
   invalidateStyleSource,
   hasAdoptedStylesheets,
+  type Sheet,
   syncInlineStyle,
 } from "./styles.js";
 import { hostGlobal } from "./host-globals.js";
@@ -1306,6 +1307,7 @@ const realmTreeOperations = new WeakMap<
       root?: Raw.ParentNode,
       pseudo?: string,
     ) => ReturnType<ReturnType<typeof createStyles>["computedStyle"]>;
+    inlineSheet: (node: Raw.Element) => Sheet | null;
     templateOwner: (owner: Raw.Document) => Raw.Document;
     queueDocumentSelectionChange: (owner: Raw.Document) => void;
     frameWindow: (frame: Raw.Element) => ChildRealm["window"] | null;
@@ -2825,6 +2827,8 @@ function buildWindow(
   let hasAdditionalDocuments = false;
   let hasClonableShadows = false;
   let hasShadowRoots = false;
+  // Weak, so a removed host and its shadow tree can still be collected.
+  let shadowTrees: WeakRef<Raw.DocumentFragment>[] = [];
   if (!sourceIsXML && !options.detachedDocument) declarativeShadowDocuments.add(source);
   let url = options.url === undefined ? blankURL : new URL(options.url);
   const windowOrigin = options.inheritedOrigin ?? url.origin;
@@ -3113,12 +3117,21 @@ function buildWindow(
       objectPrototype: Object.getPrototypeOf(EventTarget.prototype),
       functionPrototype: Object.getPrototypeOf(EventTarget),
       arrayValues: realmArray.prototype.values,
+      realm: (name) => (context ? Reflect.get(context, name) : globalThis[name]),
+      Promise: registryPromise,
       document: source,
       ownerDocument: actualOwnerRecord,
       wrapOwner: wrapElement,
       assignedSlot,
       shadowRoot: (node) => shadowRoots.get(node),
       shadowHost: (root) => shadowHosts.get(root),
+      shadowTrees: () => {
+        const live = shadowTrees.flatMap((reference) => reference.deref() ?? []);
+        if (live.length < shadowTrees.length)
+          shadowTrees = shadowTrees.filter((reference) => reference.deref());
+        return live;
+      },
+      hasShadowTrees: () => shadowTrees.length !== 0,
       isConnected: (node) => isDocumentRecord(treeRoot(node, true)),
       styleScope,
       viewport: mediaEnvironment,
@@ -3145,14 +3158,17 @@ function buildWindow(
       track: trackStylesheet,
       resourcesEnabled: options.loadTextResource !== undefined,
       queueInlineLoad: (owner) => {
-        if (!closed)
-          timers.setTimeout(() => {
-            if (!closed)
-              Node.prototype.dispatchEvent.call(
-                wrapElement(owner),
-                events.trusted(new Event("load")),
-              );
-          });
+        if (closed) return;
+        const dispatched = Promise.withResolvers<void>();
+        timers.setTimeout(() => {
+          if (!closed)
+            Node.prototype.dispatchEvent.call(
+              wrapElement(owner),
+              events.trusted(new Event("load")),
+            );
+          dispatched.resolve();
+        });
+        trackResource(dispatched.promise, "load");
       },
       importCompleted: (owner, kind) => {
         if (!closed)
@@ -3566,6 +3582,7 @@ function buildWindow(
       pseudo && root
         ? styles().pseudoStyle(node, root, pseudo)
         : styles().computedStyle(node, root),
+    inlineSheet,
     templateOwner,
     queueDocumentSelectionChange,
     frameWindow,
@@ -3980,6 +3997,8 @@ function buildWindow(
     idsChanged = true,
     stylesheetMembershipChanged = true,
     styleChanged = true,
+    // Where a stylesheet owner moved in or out, when that is the only place membership changed.
+    stylesheetParent = undefined as Raw.ParentNode | undefined,
     // What changed, for the change counters; "recorded" when the caller already noted it.
     changed = "everything" as ChangeKind | "everything" | "recorded",
     // True when the caller applied its structure change to the query indices (updateQueryIndices).
@@ -3990,7 +4009,9 @@ function buildWindow(
     revision++;
     if (stylesheetMembershipChanged) {
       stylesheetDiscoveryRevision++;
-      styleBinding?.invalidateSheetMembership();
+      styleBinding?.invalidateSheetMembership(
+        stylesheetParent && hasShadowRoots ? treeRoot(stylesheetParent) : stylesheetParent,
+      );
     }
     if (idsChanged) resetDocumentIds();
     if (namesChanged) {
@@ -5015,7 +5036,10 @@ function buildWindow(
     children.forEach(invalidateDocumentBaseIn);
     updateQueryIndices(target, removed, false);
     target.childNodes = children;
-    const sourceChanged = mayBeStyleSource(target) && invalidateStyleSource(target);
+    const sourceChanged =
+      (removed.length !== 0 || children.length !== 0) &&
+      mayBeStyleSource(target) &&
+      invalidateStyleSource(target);
     rangeIndex()?.inserted(target, 0, children.length);
     const destination =
       (exposedTemplateHosts || hasCustomElements || hasAdoptedStylesheets()) && ownerRecord(target);
@@ -5055,6 +5079,7 @@ function buildWindow(
         sourceChanged ||
         removed.some(containsSheetOwner) ||
         children.some(containsSheetOwner),
+      stylesheetParent: target,
       // Cleanup may have repopulated keys before a foreign rename; only resource-free edits preserve them.
       idsChanged: canReenter,
       changed: "structure",
@@ -5186,7 +5211,7 @@ function buildWindow(
     invalidateDocumentBaseIn(node);
     if (mayBeStyleSource(target) && invalidateStyleSource(target)) {
       stylesheetDiscoveryRevision++;
-      styleBinding?.invalidateSheetMembership();
+      styleBinding?.invalidateSheetMembership(treeRoot(target));
     }
     clearParserFormOwners(node);
     clearRemovedModals(node);
@@ -5625,6 +5650,7 @@ function buildWindow(
         sourceChanged ||
         added.some(containsSheetOwner) ||
         removed.some(containsSheetOwner),
+      stylesheetParent: target,
       idsChanged: false,
       changed: "structure",
       queryIndicesKept: true,
@@ -5651,7 +5677,7 @@ function buildWindow(
   }
 
   function removeNodeRecord(node: Raw.ChildNode): void {
-    const formerParent = hasFormLifecycleCallbacks && node.parentNode;
+    const parent = node.parentNode;
     const reactions = hasCustomElements ? customDisconnectReactions([node]) : undefined;
     detachWithRecord(node);
     disconnectResourcesIn(node);
@@ -5659,11 +5685,12 @@ function buildWindow(
       namesChanged: containsDocumentNames(node),
       idsChanged: false,
       stylesheetMembershipChanged: !styleBinding || containsSheetOwner(node),
+      stylesheetParent: parent ?? undefined,
       changed: "structure",
       queryIndicesKept: true,
     });
     reactions?.forEach((react) => react());
-    if (formerParent) refreshCustomFormLifecycle([formerParent, node]);
+    if (hasFormLifecycleCallbacks && parent) refreshCustomFormLifecycle([parent, node]);
   }
 
   function createChildList(node: Node): NodeList<Node> {
@@ -14485,17 +14512,14 @@ function buildWindow(
       this.setAttribute("media", value);
     }
     get disabled(): boolean {
-      const node = element(this);
-      return connected(node) && (styles().applyInline(node)?.disabled ?? false);
+      return inlineSheet(element(this))?.disabled ?? false;
     }
     set disabled(value: boolean) {
-      const node = element(this);
-      const sheet = connected(node) ? styles().exposeSheet(styles().applyInline(node)) : null;
+      const sheet = inlineSheet(element(this));
       if (sheet) sheet.disabled = Boolean(value);
     }
     get sheet() {
-      const node = element(this);
-      return connected(node) ? styles().exposeSheet(styles().applyInline(node)) : null;
+      return inlineSheet(element(this));
     }
   }
 
@@ -16265,6 +16289,7 @@ function buildWindow(
     shadowHosts.set(fragment, host);
     shadowRoots.set(host, fragment);
     advanceStyleRevision();
+    shadowTrees.push(new WeakRef(fragment));
     if (customStates.get(host) || constructingCustomElements.has(host))
       internalsVisibleShadows.add(fragment);
     hasShadowRoots = true;
@@ -22223,6 +22248,13 @@ function buildWindow(
 
   function connected(node: Raw.Element): boolean {
     return treeRoot(node, true) === source;
+  }
+
+  /** The sheet of a connected style element, from the Window whose document holds it. */
+  function inlineSheet(node: Raw.Element): Sheet | null {
+    const realm = owningRealm(node);
+    if (realm !== token) return realmTreeOperations.get(realm)?.inlineSheet(node) ?? null;
+    return connected(node) ? styles().exposeSheet(styles().applyInline(node)) : null;
   }
 
   function startStyle(node: Raw.Element, base?: string): void {

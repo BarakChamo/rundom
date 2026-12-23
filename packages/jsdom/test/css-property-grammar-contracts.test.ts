@@ -137,6 +137,14 @@ describe.each([
     ["display", "math", "inline"],
     ["display", "block math", "block"],
     ["border-top", "thin", "0px rgb(1, 2, 3)"],
+    ["color", "color-mix(in srgb, red 60%, green, blue 50%)", "color(srgb 0.545455 0 0.454545)"],
+    ["animation", "none; animation-delay: 1s", "0s 1s"],
+    ["animation", "none; animation-delay: 1s; animation-timeline: scroll()", "auto 1s scroll()"],
+    [
+      "background-position-x",
+      "0; direction: rtl; background-position-inline: center, end 20%",
+      "50%, 20%",
+    ],
   ])("computes %s: %s", (name, value, expected) => {
     // Given: a declared value whose computed text differs from its specified text
     const { window: w } = new Constructor("<p></p>");

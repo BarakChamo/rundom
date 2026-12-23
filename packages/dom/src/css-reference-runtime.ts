@@ -54,6 +54,10 @@ const modules: Record<string, () => unknown> = {
     require("rundom-css-reference/lib/generated/idl/CSSSupportsRule.js"),
   "lib/generated/idl/CSSViewTransitionRule.js": () =>
     require("rundom-css-reference/lib/generated/idl/CSSViewTransitionRule.js"),
+  "lib/generated/idl/DOMException.js": () =>
+    require("rundom-css-reference/lib/generated/idl/DOMException.js"),
+  "lib/generated/idl/MediaList.js": () =>
+    require("rundom-css-reference/lib/generated/idl/MediaList.js"),
   "lib/generated/idl/PropertyDefinition.js": () =>
     require("rundom-css-reference/lib/generated/idl/PropertyDefinition.js"),
   "lib/generated/idl/webidl2js-internals.js": () =>

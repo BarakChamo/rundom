@@ -57,7 +57,10 @@ type ParserConfiguration = {
     StyleSheet: { parse: Consumer };
     Block: { parse: BlockParser["Block"] };
   };
-  atrule: { scope: { parse: { block: (this: BlockParser) => Block } } };
+  atrule: Record<
+    "scope" | "layer",
+    { parse: { block: (this: BlockParser, nested?: boolean) => Block } }
+  >;
 };
 type Syntax = {
   List: new <T>() => List<T>;
@@ -227,6 +230,10 @@ function nestingParser(configuration: ParserConfiguration): ParserConfiguration 
   };
   configuration.atrule.scope.parse.block = function () {
     return this.Block(true);
+  };
+  // CSS-tree reads a layer nested in a style rule as rules only, without its declarations.
+  configuration.atrule.layer.parse.block = function (nested = false) {
+    return this.Block(nested);
   };
   return configuration;
 }

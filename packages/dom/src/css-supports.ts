@@ -1,6 +1,7 @@
 // Evaluates CSS feature queries with the pinned jsdom grammar, which declarations and stylesheets also use.
 import { remembered } from "./bounded-cache.js";
 import { directSpecifiedValue } from "./css-direct-values.js";
+import { ruleContext } from "./css-reference.js";
 import { ownedString } from "./owned-string.js";
 import { createRequire } from "node:module";
 
@@ -20,7 +21,6 @@ function isFailure(value: unknown): boolean {
   return values.isFailure(value);
 }
 
-let ruleContext: object | undefined;
 const declarations = new Map<string, boolean>();
 function supportedDeclaration(property: string, value: string): boolean {
   if (directSpecifiedValue(property, value) !== undefined) return true;
@@ -30,13 +30,7 @@ function supportedDeclaration(property: string, value: string): boolean {
   );
 }
 function parsesDeclaration(property: string, value: string): boolean {
-  const {
-    createVirtualContext,
-  }: {
-    createVirtualContext(global: object, rule: string): object;
-  } = require("rundom-css-reference/lib/jsdom/living/css/parse/context.js");
-  ruleContext ??= createVirtualContext(globalThis, "@style");
-  return !isFailure(grammar().parseDeclarationValue(value, property, ruleContext));
+  return !isFailure(grammar().parseDeclarationValue(value, property, ruleContext("@style")));
 }
 
 type Condition = { conditionText: string; matches: boolean };

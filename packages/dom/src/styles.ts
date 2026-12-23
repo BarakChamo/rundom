@@ -597,7 +597,7 @@ type SheetMedia = {
   appendMedium(medium: string): void;
   deleteMedium(medium: string): void;
 };
-type Sheet = {
+export type Sheet = {
   readonly type: string;
   get media(): SheetMedia;
   set media(value: string);
@@ -933,6 +933,18 @@ function computePositionAxis(value: string): string {
     .join(", ");
 }
 
+/** Computes a flow-relative position axis; `reversed` when its start is the right or bottom edge. */
+function computeFlowPositionAxis(value: string, reversed: boolean): string {
+  return cssLayers(value)
+    .map(([edge = "0%", offset]) => {
+      if (edge === "center") return "50%";
+      const fromEnd = edge === "end";
+      const distance = offset ?? (fromEnd || edge === "start" ? "0%" : edge);
+      return fromEnd === reversed ? distance : simplifyCSSCalculation(`calc(100% - ${distance})`);
+    })
+    .join(", ");
+}
+
 const computedInitialValues = new Map([
   ["background-color", "rgba(0, 0, 0, 0)"],
   ["display", "inline"],
@@ -1242,6 +1254,57 @@ function cssInput(value: unknown, replaceEscapedEOF = true): string {
     : normalized;
 }
 
+/** Trims CSS whitespace only: an identifier may end in any other space character. */
+function trimCSS(value: string): string {
+  return value.trim().length === value.length
+    ? value
+    : value.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "");
+}
+
+/** Whether a custom property's validity or stored text depends on its tokens. */
+function needsCustomGrammar(value: string): boolean {
+  if (!/[()[\]{}'"!;\\]|\/\*/.test(value)) return false;
+  if (/['"!;\\]|\/\*/.test(value) || substitutionFunction.test(value)) return true;
+  const open: string[] = [];
+  for (const [bracket] of value.matchAll(/[()[\]{}]/g)) {
+    if (bracket === "(") open.push(")");
+    else if (bracket === "[") open.push("]");
+    else if (bracket === "{") open.push("}");
+    else if (open.pop() !== bracket) return true;
+  }
+  return open.length !== 0;
+}
+
+/** The declared name behind its escapes, as CSSOM exposes it. */
+function declaredName(source: string): string {
+  if (!source.includes("\\")) return source;
+  const { ident }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
+  return ident.decode(source);
+}
+
+/** The identifier that parses back to a declared name. */
+function serializedName(name: string): string {
+  if (!name.startsWith("--") || /^[-\w\u0080-\uffff]+$/.test(name)) return name;
+  const { ident }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
+  return ident.encode(name);
+}
+
+/** Whether a declaration's source has a string or URL that a newline or stray quote ended. */
+function hasBadToken(source: string): boolean {
+  const {
+    tokenize,
+    tokenTypes,
+  }: typeof import("css-tree") & {
+    tokenTypes: { BadString: number; BadUrl: number };
+    tokenize(source: string, visit: (type: number) => void): void;
+  } = require("./css-runtime.cjs").cssTree;
+  let bad = false;
+  tokenize(source, (type) => {
+    bad ||= type === tokenTypes.BadString || type === tokenTypes.BadUrl;
+  });
+  return bad;
+}
+
 const cssNumericToken = /^[+-]?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?$/i;
 const alphaValueProperty = /^(?:(?:fill-|stroke-|flood-|stop-)?opacity|shape-image-threshold)$/;
 
@@ -1334,6 +1397,8 @@ const unstoredLonghand = /^(?:overflow-[xy]|border-image-|background-(?:position
 
 // Physical border components keep cssstyle's setters, which recombine the border shorthands.
 const borderComponent = /^border-(?:top|right|bottom|left)-(?:width|style|color)$/;
+// An animation cannot animate itself; only its easing applies between keyframes.
+const keyframeExcluded = /^(?:-webkit-)?animation(?!-timing-function$)/;
 // Longhands whose lone keywords and numbers jsdom rewrites or judges differently from cssstyle.
 const grammarOwnedLonghand =
   /^(?:counter-reset$|counter-increment$|counter-set$|(?:animation|transition)-timing-function$|grid-auto-flow$|grid-(?:column|row)-(?:start|end)$|paint-order$|color-scheme$|container-name$|grid-template-areas$|box-shadow$|vertical-align$|transform$|shape-outside$|scale$|object-position$|perspective-origin$|transform-origin$|list-style-image$|text-box-edge$|font-palette$|clip-path$|text-autospace$|text-spacing-|text-transform$|font-variation-settings$|font-synthesis-|font-family$|will-change$|content$|offset-path$|mask-|border-image-|white-space-|text-decoration-line$|position-area|row-rule-|column-rule-|view-transition-|corner-|text-box-|animation-range-|animation-delay-(?:start|end)|alignment-baseline$|zoom$|background-size$|box-shadow-offset$|break-(?:after|before)$|offset-(?:anchor|position)$|stroke-width$)/;
@@ -1796,7 +1861,7 @@ function createDeclarationInterface(key: symbol) {
         this.#overlap === overlappingBlock ? this.reference() : orderedStyles.get(this);
       if (ordered) return ordered.cssText;
       const plain = this.#plainBlockText();
-      let text = plain ?? super.cssText;
+      let text = plain ?? this.#dependencyText();
       const pending = shorthandSources?.get(this)?.size;
       if (pending || this.#completesShorthand()) {
         // CSSOM deliberately hides the value of a longhand with a pending shorthand.
@@ -1817,7 +1882,10 @@ function createDeclarationInterface(key: symbol) {
             ? "initial"
             : super.getPropertyValue(name);
           declarations.push(
-            name + ": " + value + (super.getPropertyPriority(name) ? " !important;" : ";"),
+            serializedName(name) +
+              ": " +
+              (value === " " ? "" : value) +
+              (super.getPropertyPriority(name) ? " !important;" : ";"),
           );
         }
         text = serializeDeclarationBlock(declarations.join(" "), shorthandSources?.get(this));
@@ -1880,6 +1948,14 @@ function createDeclarationInterface(key: symbol) {
     #source: (() => string) | undefined;
     // While parsed declarations are stored, overlaps are only recorded.
     #parsing = false;
+    #keyframe = false;
+    /** Limits the block to the declarations a keyframe accepts. */
+    restrictToKeyframe(): void {
+      this.#keyframe = true;
+    }
+    #rejects(name: string, important: boolean): boolean {
+      return this.#keyframe && (important || keyframeExcluded.test(name));
+    }
     retainSource(read: () => string): void {
       this.#source = read;
     }
@@ -1986,6 +2062,19 @@ function createDeclarationInterface(key: symbol) {
       }
       return false;
     }
+    /** cssstyle's block text, with the custom properties it writes unescaped respelled. */
+    #dependencyText(): string {
+      let text = super.cssText;
+      for (let i = 0; i < this._length; i++) {
+        const name = this[i] ?? "";
+        if (!name.startsWith("--")) continue;
+        const value = this._values.get(name) ?? "";
+        const declared = serializedName(name);
+        if (declared !== name || value === " ")
+          text = text.replace(`${name}: ${value}`, () => `${declared}: ${value.trimStart()}`);
+      }
+      return text;
+    }
     // cssstyle's block serializer only rewrites shorthands and border declarations; a block
     // without them is its declarations in order, which skips its per-call normalization.
     // It also records in #plainRescan whether the text needs jsdom's block serializer, which
@@ -2008,7 +2097,7 @@ function createDeclarationInterface(key: symbol) {
           this.getPropertyValue(name);
         rescan ||= !!(kind & plainRescan) || value.includes("; ");
         const priority = this._priorities.get(name);
-        text += `${text ? " " : ""}${name}: ${value}${priority ? ` !${priority}` : ""};`;
+        text += `${text ? " " : ""}${serializedName(name)}: ${value === " " ? "" : value}${priority ? ` !${priority}` : ""};`;
       }
       if (rescan) rescan = blockSerializedDeclaration.test(text);
       this.#plainRescan = rescan;
@@ -2054,7 +2143,7 @@ function createDeclarationInterface(key: symbol) {
         if (!owner) throw new TypeError("Illegal invocation");
         return owner.removeProperty.call(this, property);
       }
-      const name = canonicalProperty(cssInput(property));
+      const name = canonicalProperty(cssInput(property, false));
       if (this._readonly)
         throw new this._global.DOMException(
           `Cannot remove property "${property}" from a read-only style declaration.`,
@@ -2077,7 +2166,10 @@ function createDeclarationInterface(key: symbol) {
         owner.setText.call(this, text);
         return;
       }
-      const value = cssInput(text);
+      let value = String(text ?? "")
+        .toWellFormed()
+        .replace(/\0/g, "\uFFFD");
+      if (value.endsWith("\\")) value = value.slice(0, -1) + "\uFFFD";
       if (this._readonly) {
         throw new this._global.DOMException(
           "Cannot set cssText on a read-only style declaration.",
@@ -2098,7 +2190,7 @@ function createDeclarationInterface(key: symbol) {
         this.#source = undefined;
         this.#setCSSText(value);
         if (trackOrder) this.#overlap = overlappingBlock;
-        if (this.#overlap !== exactBlock) this.#source = () => value;
+        if (this.#overlap !== exactBlock && !this.#keyframe) this.#source = () => value;
         // Priorities must refer to entries in the finite parsed declaration block.
         for (const name of this._priorities.keys())
           if (!this._values.has(name)) this._priorities.delete(name);
@@ -2114,8 +2206,13 @@ function createDeclarationInterface(key: symbol) {
       super.cssText = "";
       const { parse, generate }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
       let list: CssNode;
+      const mayBreakString = /["'(][^]*[\n\r\f]/.test(text);
       try {
-        list = parse(text, { context: "declarationList", parseValue: false });
+        list = parse(text, {
+          context: "declarationList",
+          parseValue: false,
+          positions: mayBreakString,
+        });
       } catch (error) {
         if (!(error instanceof SyntaxError)) throw error;
         return;
@@ -2134,11 +2231,17 @@ function createDeclarationInterface(key: symbol) {
           return;
         }
         if (node.type !== "Declaration") return;
-        const name = node.property.startsWith("--")
-          ? node.property
-          : canonicalProperty(node.property.toLowerCase());
-        const value = generate(node.value).trim();
-        if (!value && name.startsWith("--") && name !== "--") {
+        if (typeof node.important === "string" && node.important.toLowerCase() !== "important")
+          return;
+        if (node.loc && hasBadToken(text.slice(node.loc.start.offset, node.loc.end.offset + 1)))
+          return;
+        const property = declaredName(node.property);
+        const custom = property.startsWith("--");
+        const name = custom ? property : canonicalProperty(property.toLowerCase());
+        const source = trimCSS(generate(node.value));
+        const value = custom ? source : cssInput(source, false);
+        if (name === "--") return;
+        if (!value && custom) {
           if (node.important || this._priorities.get(name) !== "important")
             this._setProperty(name, " ", node.important ? "important" : "");
           return;
@@ -2150,6 +2253,7 @@ function createDeclarationInterface(key: symbol) {
     // never replaces an earlier important one, including the longhands a later shorthand covers.
     [setParsedDeclaration](name: string, value: string, important: boolean): void {
       if (!name.startsWith("--")) name = canonicalProperty(name);
+      if (this.#rejects(name, important)) return;
       this.#overlap = this.#overlapAfter(name, value, important);
       this.#parsing = true;
       try {
@@ -2169,7 +2273,7 @@ function createDeclarationInterface(key: symbol) {
           );
       // A redeclared name moves to the end. Longhands of a stored background stay, since its
       // serialization reads that entry.
-      const background = this._values.has("background");
+      const background = this._values.has("background") && !/var\(/i.test(value);
       const moved = [name, ...covered].flatMap((child) => {
         const previous = this._values.get(child);
         return previous === undefined ||
@@ -2468,13 +2572,9 @@ function createDeclarationInterface(key: symbol) {
         return serializeShorthand(
           property,
           children,
-          (child) =>
-            // The duration's used value depends on the timeline; the shorthand keeps its auto.
-            this._computed && child === "animation-duration"
-              ? super.getPropertyValue(child) || "auto"
-              : this.getPropertyValue(child),
+          (child) => this.getPropertyValue(child),
           (child) => super.getPropertyPriority(child),
-          this._computed && property === "outline",
+          this._computed && (property === "outline" || property === "animation"),
         );
       const value = super.getPropertyValue(property);
       if (!value && !this._computed && unstoredLonghand.test(property)) {
@@ -2634,10 +2734,10 @@ function createDeclarationInterface(key: symbol) {
         const simplified = value.replace(/calc\(([+-]?(?:\d*\.)?\d+(?:%|[a-z]+))\)/gi, "$1");
         if (simplified !== value) return specifiedDeclaration(property, simplified) ?? value;
       }
-      if (property === "animation-duration" && value.includes("auto"))
+      if (property === "animation-duration" && (!value || value.includes("auto")))
         return (super.getPropertyValue("animation-timeline") || "auto") === "auto"
-          ? value.replaceAll("auto", "0s")
-          : value;
+          ? (value || "auto").replaceAll("auto", "0s")
+          : value || "auto";
       if (property === "position-area" && value)
         return value === "initial" || value === "unset" ? "none" : computedPositionArea(value);
       const colorPair = logicalBorderColorShorthands.get(property);
@@ -2705,11 +2805,16 @@ function createDeclarationInterface(key: symbol) {
         owner.setProperty.call(this, property, value, priority);
         return;
       }
-      const inputName = cssInput(property);
+      const inputName = cssInput(property, false);
       const name = inputName.startsWith("--")
         ? inputName
         : canonicalProperty(inputName.toLowerCase());
-      const text = cssInput(value, false);
+      if (inputName === "--") return;
+      // A custom property keeps its source text, line endings included.
+      const text =
+        inputName.startsWith("--") && typeof value === "string"
+          ? value.toWellFormed().replace(/\0/g, "\uFFFD")
+          : cssInput(value, false);
       const importance = cssInput(priority).toLowerCase();
       if (this._readonly)
         throw new this._global.DOMException(
@@ -2717,6 +2822,7 @@ function createDeclarationInterface(key: symbol) {
           "NoModificationAllowedError",
         );
       if (text && importance && importance !== "important") return;
+      if (this.#rejects(name, importance !== "")) return;
       const tracked = orderedStyles.has(this);
       // Frameworks rewrite whole style objects: a plain longhand already holding this exact value and
       // priority would serialize to the same block, so nothing is written or published.
@@ -2775,24 +2881,27 @@ function createDeclarationInterface(key: symbol) {
       }
     }
     #setPropertyValue(property: string, value: string, priority: string): void {
-      if (
-        value.endsWith("\\") ||
-        (property.startsWith("--") &&
-          (value.includes("/*") ||
-            /['"]/u.test(value) ||
-            (/[([{]/u.test(value) && !/[)\]}]$/u.test(value))))
-      ) {
+      const custom = property.startsWith("--");
+      if (value.endsWith("\\") || (custom && needsCustomGrammar(value))) {
         const serialized = specifiedDeclaration(property, value);
         if (serialized !== undefined) this._setProperty(property, serialized, priority);
         return;
       }
-      if (property.startsWith("--") && value && /^(?:\s|\/\*[\s\S]*?\*\/)*$/.test(value)) {
-        this._setProperty(property, " ", priority);
+      if (custom && value) {
+        this._setProperty(property, trimCSS(value) || value, priority);
         return;
       }
-      if (!property.startsWith("--")) value = canonicalWideKeyword(value);
+      value = canonicalWideKeyword(value);
       if (property.toLowerCase() === "page" && value.toLowerCase() === "auto") value = "auto";
       const name = property.toLowerCase();
+      // A pending shorthand leaves none of its longhands' earlier values, and moves to the end.
+      if (
+        (name === "background" || borderShorthands.has(name)) &&
+        this._values.has(name) &&
+        /var\(/i.test(value)
+      )
+        if (name === "background") this.#removeProperty(name);
+        else super.removeProperty(name);
       // jsdom stores overflow as its two axes, so a later axis write updates the shorthand.
       if (name === "overflow" && value && !variableSyntax.test(value)) {
         const parsed = expandedDeclaration(name, value);
@@ -2842,7 +2951,7 @@ function createDeclarationInterface(key: symbol) {
         value.includes("(") &&
         (substitutionFunction.test(value) ||
           usesTypedValueGrammar(name, value) ||
-          (!name.startsWith("--") && /var\(\s*(?:[{},)]|[^)]*\{)/i.test(value))) &&
+          (!name.startsWith("--") && /\{|var\(\s*[,)]/i.test(value))) &&
         !propertyDefinitions.get(name)?.longhands &&
         !grammarLonghands(name)
       ) {
@@ -2851,8 +2960,9 @@ function createDeclarationInterface(key: symbol) {
           this._setProperty(property, serialized, priority);
           if (
             value !== serialized &&
-            /[0-9](?:dpi|dpcm|rad|cm|mm|q|pt)\b/i.test(value) &&
-            /\d\.\d+/.test(serialized)
+            ((/[0-9](?:dpi|dpcm|rad|cm|mm|q|pt)\b/i.test(value) && /\d\.\d+/.test(serialized)) ||
+              // The grammar serializes a surplus mix share as a negative one it cannot read.
+              (/color-mix\(/i.test(value) && / -[\d.]+%/.test(serialized)))
           ) {
             this.#retainCalculation(name, value);
           }
@@ -3387,6 +3497,20 @@ function createRuleInterfaces(
   const key = Symbol();
   const listMembers = new WeakMap<CSSRuleList, readonly Rule[]>();
 
+  /** Rethrows the reference's own DOMException as this Window's. */
+  function editReference<Result>(edit: () => Result): Result {
+    try {
+      return edit();
+    } catch (error) {
+      // Its wrapper has no Error prototype in the reference's bare global.
+      if (error && typeof error === "object" && !(error instanceof Error)) {
+        const { message, name } = error as DOMException;
+        throw new Exception(message, name);
+      }
+      throw error;
+    }
+  }
+
   function members(list: CSSRuleList): readonly Rule[] {
     const entries = listMembers.get(list);
     if (!entries) throw new TypeError("Illegal invocation");
@@ -3594,6 +3718,11 @@ function createRuleInterfaces(
     get style(): PublicDeclaration {
       return exposeDeclaration(ruleDeclaration(this));
     }
+    set style(value: string) {
+      const style = ruleDeclaration(this);
+      style.cssText = `${value}`;
+      edited(style);
+    }
     get keyText(): string {
       return this.#keyText;
     }
@@ -3604,7 +3733,8 @@ function createRuleInterfaces(
       edited();
     }
     get cssText(): string {
-      return `${this.#keyText} { ${this.style.cssText} }`;
+      const text = this.style.cssText;
+      return `${this.#keyText} { ${text}${text ? " " : ""}}`;
     }
     get [Symbol.toStringTag](): string {
       return "CSSKeyframeRule";
@@ -3704,7 +3834,8 @@ function createRuleInterfaces(
       const name = reservedKeyframesName.test(state.name)
         ? string.encode(state.name)
         : ident.encode(state.name);
-      return `@keyframes ${name} { ${state.rules.map((rule) => rule.view.cssText).join(" ")} }`;
+      const body = state.rules.map((rule) => `${rule.view.cssText}\n`).join("");
+      return `@keyframes ${name} {\n${body}}`;
     }
     get [Symbol.toStringTag](): string {
       return "CSSKeyframesRule";
@@ -4090,7 +4221,8 @@ function createRuleInterfaces(
       return this.#data.cssText;
     }
     override insertRule(text: string, index = 0) {
-      const position = this.#data.insertRule(text, index);
+      if (!arguments.length) throw new TypeError("CSS rule text is required");
+      const position = editReference(() => this.#data.insertRule(text, index));
       const entry: Rule = {
         kind: "margin",
         view: new CSSMarginRule(key, this.#data.cssRules[position]!),
@@ -4102,7 +4234,7 @@ function createRuleInterfaces(
     }
     override deleteRule(index: number) {
       const position = +index >>> 0;
-      this.#data.deleteRule(position);
+      editReference(() => this.#data.deleteRule(position));
       const [removed] = this.#rules.splice(position, 1);
       if (removed) detach(removed);
       edited();
@@ -4135,12 +4267,12 @@ function createRuleInterfaces(
       return this.#data.cssRules;
     }
     override insertRule(...args: [string, number?]) {
-      const position = this.#data.insertRule(...args);
+      const position = editReference(() => this.#data.insertRule(...args));
       edited();
       return position;
     }
     override deleteRule(...args: [number]) {
-      this.#data.deleteRule(...args);
+      editReference(() => this.#data.deleteRule(...args));
       edited();
     }
     get [Symbol.toStringTag]() {
@@ -4193,11 +4325,12 @@ function createRuleInterfaces(
       return this.media.mediaText;
     }
     get matches(): boolean {
-      return matchesMedia(this.media);
+      let sheet = this.parentStyleSheet;
+      while (sheet?.parentStyleSheet) sheet = sheet.parentStyleSheet;
+      return !!sheet?.ownerNode && matchesMedia(this.media);
     }
     get cssText(): string {
-      const heading = this.conditionText ? `@media ${this.conditionText}` : "@media";
-      return groupingText(this, heading);
+      return groupingText(this, `@media ${this.conditionText}`);
     }
   }
 
@@ -4624,7 +4757,7 @@ function parseRuleSelection({
   nesting?: NestingMode | undefined;
   namespaces?: ReadonlyMap<string, string> | undefined;
 }): RuleSelection | undefined {
-  const source = cssInput(text, false).trim();
+  const source = trimCSS(cssInput(text, false));
   if (!source) return;
   const isPlain = !nesting && !namespaces?.size;
   // A single unescaped class or ID is already in CSSOM serialization form.
@@ -4698,6 +4831,7 @@ type StylesheetDeclaration = Declaration & {
   snapshotBlock: (limit?: number, characterLimit?: number) => DeclarationBlock | undefined;
   restoreBlock: (block: DeclarationBlock) => void;
   retainSource: (read: () => string) => void;
+  restrictToKeyframe: () => void;
 };
 
 function readStylesheetDeclaration(
@@ -4706,10 +4840,13 @@ function readStylesheetDeclaration(
   generate: (typeof import("css-tree"))["generate"],
 ): void {
   const priority = entry.important ? "important" : "";
-  if (!priority && style.getPropertyPriority(entry.property) === "important") return;
-  const value = generate(entry.value);
+  const property = declaredName(entry.property);
+  if (property === "--") return;
+  if (!priority && style.getPropertyPriority(property) === "important") return;
+  // The generator separates a final backslash from the next token, but none follows at EOF.
+  const value = entry.value.type === "Raw" ? entry.value.value : generate(entry.value);
   style[setParsedDeclaration](
-    entry.property.startsWith("--") ? entry.property : entry.property.toLowerCase(),
+    property.startsWith("--") ? property : property.toLowerCase(),
     value,
     Boolean(entry.important),
   );
@@ -4831,7 +4968,10 @@ function leanEntries(
 ): readonly (readonly [string, string])[] | undefined {
   if (value.length > 256 || value !== value.trim() || /[\\\0\r\f]|\/\*|url\(|var\(/i.test(value))
     return undefined;
-  if (name.startsWith("--")) return value && !/["'([{]/.test(value) ? [[name, value]] : undefined;
+  if (name.startsWith("--"))
+    return value && name.length > 2 && !name.includes("\\") && !/["'([{]/.test(value)
+      ? [[name, value]]
+      : undefined;
   if (leanKeywords.get(name)?.has(value))
     return name === "overflow"
       ? [
@@ -5329,6 +5469,7 @@ function parseSheet(
         // url() values keep eager parsing because their base is captured when they are set.
         const build = (): Declaration => {
           const style = declaration();
+          style.restrictToKeyframe();
           for (const entry of child.block.children) {
             if (
               entry.type === "Declaration" &&
@@ -5395,9 +5536,10 @@ function parseSheet(
         return;
       }
       if (prelude.type !== "AtrulePrelude") return;
-      const [first, second] = prelude.children.toArray();
+      const [first, second, ...rest] = prelude.children.toArray();
       const prefix = first?.type === "Identifier" ? ident.decode(first.name) : "";
       const uri = prefix ? second : first;
+      if (rest.length || (!prefix && second)) return;
       if (uri?.type === "String" || uri?.type === "Url") {
         (namespaces ??= new Map()).set(prefix, uri.value);
         target.push({
@@ -5542,7 +5684,8 @@ function parseSheet(
             : generate(item);
           condition.supportsText = raw.slice(raw.indexOf("(") + 1, -1).trim();
         }
-        if (item.type === "MediaQueryList") condition.media = generate(item);
+        if (item.type === "MediaQueryList")
+          condition.media = item.loc ? source.slice(item.loc.start.offset) : generate(item);
       }
       target.push({
         kind: "import",
@@ -5612,8 +5755,15 @@ function parseSheet(
       return;
     }
     if (node.type !== "Rule") return;
+    const prelude = preludeText(node.prelude, generate);
+    // Such a prelude may be a broken declaration: a custom one is never a rule, and any other is one
+    // only when its pseudo-class exists.
+    if (/^[-\w\\\u0080-\uffff]+\s*:(?!:)/.test(prelude)) {
+      if (declaredName(prelude).startsWith("--")) return;
+      if (mode && parseReferenceSelectors(prelude, namespaces) === undefined) return;
+    }
     const parsed = parseRuleSelection({
-      text: preludeText(node.prelude, generate),
+      text: prelude,
       isXML,
       statePseudos,
       namespaces,
@@ -5646,6 +5796,14 @@ function parseSheet(
   if (nesting && container?.type === "Rule") readContents(container.block, rules, nesting);
   else ast.children.forEach((node) => readRule(node, rules));
   return { text, rules, errors };
+}
+
+/** An initial URL resolves where its property is registered, not where the property is read. */
+function withInitialBase(registration: RegisteredProperty, base: string): RegisteredProperty {
+  const { initialValue, syntax } = registration;
+  return initialValue !== undefined && syntax.trim() !== "*" && /url\(/i.test(initialValue)
+    ? { ...registration, initialValue: resolveCSSURLs(initialValue, base) }
+    : registration;
 }
 
 function resolveCSSURLs(value: string, base: string): string {
@@ -5704,6 +5862,22 @@ function usesDynamicViewportMath(value: string): boolean {
   );
 }
 
+/** The color evaluator RunDOM owns mixes exactly two colors. */
+function mixesOtherThanTwoColors(text: string): boolean {
+  const start = text.search(/color-mix\(/i);
+  if (start < 0) return false;
+  let depth = 0;
+  let commas = 0;
+  for (let index = text.indexOf("(", start); index < text.length; index++) {
+    const character = text[index];
+    if (character === "(") depth++;
+    else if (character === ")" && --depth === 0) break;
+    else if (character === "," && depth === 1) commas++;
+  }
+  // Without an interpolation method the first comma already separates colors.
+  return commas !== (/^color-mix\(\s*in\s/i.test(text.slice(start)) ? 2 : 1);
+}
+
 function usesTypedValueGrammar(name: string, text: string): boolean {
   return (
     !name.startsWith("--") &&
@@ -5714,6 +5888,7 @@ function usesTypedValueGrammar(name: string, text: string): boolean {
       name === "clip-path" ||
       name === "opacity" ||
       /\bcalc\(/i.test(text) ||
+      mixesOtherThanTwoColors(text) ||
       name === "mask-image" ||
       name === "filter" ||
       name === "backdrop-filter" ||
@@ -5833,6 +6008,12 @@ function resolveFontRelativeLengths(
 }
 
 const variableSyntax = /var\(|\\/i;
+// A var() whose name is itself substituted.
+const computedVariableName = /var\(\s*(?!--|\s)/;
+// Custom property text that only the token-preserving evaluator substitutes: tokens that would merge,
+// comments, and CSS-wide keywords that take effect after substitution.
+const exactCustomSubstitution =
+  /\)(?:var\(|[-\w%\\\u0080-\uffff])|\/\*|var\(\s*(?!--|\s)|(?:^|[\s,)])(?:initial|inherit|unset|revert(?:-layer|-rule)?)(?=[\s,)]|$)/i;
 // Only the resolver's serialized primitive output is shared across computations.
 const literalSubstitutions = new Map<string, string>();
 const directVariable = /^var\((--[-_a-zA-Z0-9]+)\)$/;
@@ -6199,7 +6380,9 @@ export function createStyles(input: {
   assignedSlot: (node: Raw.Element) => Raw.Element | undefined;
   shadowRoot: (node: Raw.Element) => Raw.DocumentFragment | undefined;
   shadowHost: (root: Raw.ParentNode) => Raw.Element | undefined;
-  isConnected: (node: Raw.Element) => boolean;
+  shadowTrees: () => Raw.DocumentFragment[];
+  hasShadowTrees: () => boolean;
+  isConnected: (node: Raw.ParentNode) => boolean;
   styleScope: (node: Raw.Element) => Raw.ParentNode | undefined;
   viewport: () => MediaEnvironment;
   /** The page's color scheme, and the preference that elements naming their own schemes choose by. */
@@ -6220,6 +6403,7 @@ export function createStyles(input: {
   objectPrototype: object;
   functionPrototype: object;
   arrayValues: typeof Array.prototype.values;
+  Promise: PromiseConstructor;
   report: (text: string, error: SyntaxError) => void;
   baseURL: (owner?: Raw.Document) => string;
   reportInvalidImport: (url: string, base: string) => void;
@@ -6237,6 +6421,10 @@ export function createStyles(input: {
   queueInlineLoad: (owner: Raw.Element) => void;
   importCompleted: (owner: Raw.Element, type: "load" | "error") => void;
   writeInlineStyle: (node: Raw.Element, text: string) => void;
+  /** This Window's own intrinsic of that name. */
+  realm: <Name extends "Array" | "TypeError" | "RangeError">(
+    name: Name,
+  ) => (typeof globalThis)[Name];
   exposeInterface: <T extends Function>(name: string, real: T) => T;
   structure: NonNullable<SelectorEnvironment["structure"]>;
   changes: ChangeEpochs["dependency"];
@@ -6244,11 +6432,15 @@ export function createStyles(input: {
   windowStructures.set(input.statePseudos, input.structure);
   // Adopted sheets change without a DOM mutation, so computed-style frame reuse stops in this Window.
   let didAdoptStylesheets = false;
+  let adoptionRevision = 0;
   let cssNamespace: ReturnType<typeof createCSSNamespace> | undefined;
   let scriptRegistrations: Map<string, RegisteredProperty> | undefined;
   function css() {
     return (cssNamespace ??= createCSSNamespace((inputValue) => {
-      const result = registeredProperty(inputValue, scriptRegistrations, input.DOMException);
+      const result = withInitialBase(
+        registeredProperty(inputValue, scriptRegistrations, input.DOMException),
+        input.baseURL(),
+      );
       (scriptRegistrations ??= new Map()).set(result.name, result);
       linkedSheetChanged();
     }));
@@ -6261,6 +6453,7 @@ export function createStyles(input: {
       linkedSheetChanged,
       () => views().CSSStyleDeclaration.prototype,
       input.exposeInterface,
+      (name) => (name === "MediaList" ? MediaList : ruleInterfaces()[name]).prototype,
     ));
   }
   // Built on first use: a Window that never parses a sheet or reads a rule interface skips its classes.
@@ -6358,6 +6551,7 @@ export function createStyles(input: {
 
   type SheetState = {
     attached?: true;
+    disabled?: boolean;
     mayHaveNamespace?: true;
     modificationDisallowed?: boolean;
     rules: Rule[];
@@ -6370,11 +6564,15 @@ export function createStyles(input: {
     base?: string;
     encoding?: string;
   };
-  const sheetStates = new WeakMap<Sheet, SheetState>();
+  const sheetStates = new WeakMap<object, SheetState>();
   const attachedOptions = { disabled: false };
 
+  function convertAdopted(value: unknown): Sheet {
+    if (typeof value === "object" && value && stylesheetInstances.has(value)) return value as Sheet;
+    throw new (input.realm("TypeError"))("Expected a CSSStyleSheet");
+  }
+
   function checkAdoption(root: Raw.ParentNode, sheet: Sheet): void {
-    if (!stylesheetInstances.has(sheet)) throw new TypeError("Expected a CSSStyleSheet");
     if (constructedSheetDocuments.get(sheet) !== input.ownerDocument(root))
       throw new input.DOMException(
         "Only constructed stylesheets from the same document may be adopted",
@@ -6384,35 +6582,83 @@ export function createStyles(input: {
     anyAdoptedStylesheets = true;
   }
 
+  /** Web IDL's observable array: `values` is the list, and the proxy's target holds only expandos. */
   function adoption(root: Raw.ParentNode) {
     const existing = adopted.get(root);
     if (existing) return existing;
     const values: Sheet[] = [];
-    const view = new Proxy(values, {
-      set(target, key, value: Sheet | number) {
-        if (key === "length") {
-          if (Number(value) > target.length) return false;
-          return Reflect.set(target, key, value);
-        }
-        if (typeof key === "string" && /^(?:0|[1-9]\d*)$/.test(key) && Number(key) < 0xffffffff) {
-          if (Number(key) > target.length) return false;
-          checkAdoption(root, value as Sheet);
-        }
-        return Reflect.set(target, key, value);
+    function changed(): void {
+      declaringTrees.delete(root);
+      adoptionRevision++;
+    }
+    function setLength(value: unknown): boolean {
+      const length = Number(value);
+      if (length >>> 0 !== length) throw new (input.realm("RangeError"))("Invalid array length");
+      if (length > values.length) return false;
+      values.length = length;
+      changed();
+      return true;
+    }
+    function setIndex(index: number, value: unknown): boolean {
+      if (index > values.length) return false;
+      const sheet = convertAdopted(value);
+      checkAdoption(root, sheet);
+      values.splice(index, 1, sheet);
+      changed();
+      return true;
+    }
+    const target: Sheet[] = Object.setPrototypeOf([], input.realm("Array").prototype);
+    const view = new Proxy(target, {
+      get(_, key, receiver) {
+        if (key === "length") return values.length;
+        const index = sheetIndex(key);
+        return index === undefined ? Reflect.get(target, key, receiver) : values[index];
       },
-      deleteProperty(target, key) {
+      set(_, key, value, receiver) {
+        if (key === "length") return setLength(value);
+        const index = sheetIndex(key);
+        return index === undefined
+          ? Reflect.set(target, key, value, receiver)
+          : setIndex(index, value);
+      },
+      has(_, key) {
+        const index = sheetIndex(key);
+        return index === undefined ? Reflect.has(target, key) : index < values.length;
+      },
+      ownKeys: () => [...values.keys()].map(String).concat(Reflect.ownKeys(target) as string[]),
+      getOwnPropertyDescriptor(_, key) {
+        if (key === "length")
+          return { value: values.length, writable: true, enumerable: false, configurable: false };
+        const index = sheetIndex(key);
+        if (index === undefined) return Reflect.getOwnPropertyDescriptor(target, key);
+        return index < values.length
+          ? { value: values[index], writable: true, enumerable: true, configurable: true }
+          : undefined;
+      },
+      defineProperty(_, key, descriptor) {
+        const index = sheetIndex(key);
+        if (key !== "length" && index === undefined)
+          return Reflect.defineProperty(target, key, descriptor);
+        // Items and the length keep their attributes; only a value can be defined.
+        const fixed = key !== "length";
         if (
-          typeof key === "string" &&
-          /^(?:0|[1-9]\d*)$/.test(key) &&
-          Number(key) < target.length
-        ) {
-          if (Number(key) !== target.length - 1) return false;
-          target.length--;
-          return true;
-        }
-        return Reflect.deleteProperty(target, key);
+          Object.hasOwn(descriptor, "get") ||
+          Object.hasOwn(descriptor, "set") ||
+          descriptor.configurable === !fixed ||
+          descriptor.enumerable === !fixed ||
+          descriptor.writable === false
+        )
+          return false;
+        if (!Object.hasOwn(descriptor, "value")) return true;
+        return index === undefined
+          ? setLength(descriptor.value)
+          : setIndex(index, descriptor.value);
       },
-      defineProperty: () => false,
+      deleteProperty(_, key) {
+        const index = sheetIndex(key);
+        if (key !== "length" && index === undefined) return Reflect.deleteProperty(target, key);
+        return index === values.length - 1 && setLength(index);
+      },
       preventExtensions: () => false,
     });
     const entry = { values, view };
@@ -6420,15 +6666,19 @@ export function createStyles(input: {
     return entry;
   }
 
-  function setAdopted(root: Raw.ParentNode, sheets: Iterable<Sheet>): void {
-    const replacement = [...sheets];
-    for (const sheet of replacement) checkAdoption(root, sheet);
+  function setAdopted(root: Raw.ParentNode, sheets: Iterable<unknown>): void {
+    const replacement = Array.from(sheets, convertAdopted);
     const { values } = adoption(root);
+    declaringTrees.delete(root);
+    adoptionRevision++;
     values.length = 0;
-    for (const sheet of replacement) values.push(sheet);
+    for (const sheet of replacement) {
+      checkAdoption(root, sheet);
+      values.push(sheet);
+    }
   }
 
-  function sheetState(sheet: Sheet): SheetState {
+  function sheetState(sheet: object): SheetState {
     const state = sheetStates.get(sheet);
     if (!state) throw new TypeError("Illegal invocation");
     return state;
@@ -6477,12 +6727,14 @@ export function createStyles(input: {
     }
     appendMedium(medium: string): void {
       const state = mediaListState(this);
+      if (!arguments.length) throw new TypeError("A medium is required");
       const [entry, extra] = parseMediaQuery(`${medium}`).queries;
       if (!entry || extra || state.queries.includes(entry)) return;
       this.mediaText = [...state.queries, entry].join(", ");
     }
     deleteMedium(medium: string): void {
       const state = mediaListState(this);
+      if (!arguments.length) throw new TypeError("A medium is required");
       const [entry, extra] = parseMediaQuery(`${medium}`).queries;
       if (!entry || extra) return;
       if (!state.queries.includes(entry))
@@ -6500,6 +6752,12 @@ export function createStyles(input: {
     constructor(key: symbol) {
       if (key !== styleSheetKey) throw new TypeError("Illegal constructor");
     }
+    get disabled(): boolean {
+      return sheetState(this).disabled ?? false;
+    }
+    set disabled(value: boolean) {
+      sheetState(this).disabled = Boolean(value);
+    }
     get type(): string {
       return "text/css";
     }
@@ -6513,7 +6771,6 @@ export function createStyles(input: {
   }
 
   class CSSStyleSheet extends StyleSheet implements Sheet {
-    disabled = false;
     constructor(options?: {
       baseURL?: string | null;
       disabled?: boolean;
@@ -6531,9 +6788,9 @@ export function createStyles(input: {
         return;
       }
       constructedSheetDocuments.set(this, input.document);
-      this.disabled = Boolean(options?.disabled);
       sheetStates.set(this, {
         rules: [],
+        disabled: Boolean(options?.disabled),
         ...(base === undefined ? {} : { base }),
       });
       const media = options?.media;
@@ -6549,7 +6806,7 @@ export function createStyles(input: {
     }
     get ownerNode(): object | null {
       const owner = sheetState(this).owner;
-      return owner ? input.wrapOwner(owner) : null;
+      return owner && input.isConnected(owner) ? input.wrapOwner(owner) : null;
     }
     get ownerRule(): (ImportRule & RuleParents) | null {
       return sheetState(this).importRule ?? null;
@@ -6711,26 +6968,35 @@ export function createStyles(input: {
         throw new input.DOMException("This stylesheet cannot be replaced", "NotAllowedError");
       replaceSheetContents(this, String(text));
     }
-    async replace(text: string): Promise<this> {
-      const state = sheetState(this);
-      if (arguments.length === 0) throw new TypeError("Stylesheet text is required");
-      if (state.attached || state.modificationDisallowed)
-        throw new input.DOMException("This stylesheet cannot be replaced", "NotAllowedError");
-      const source = String(text);
-      state.modificationDisallowed = true;
-      try {
-        await Promise.resolve();
-        replaceSheetContents(this, source);
-      } finally {
-        state.modificationDisallowed = false;
-      }
-      return this;
+    replace(text: string): Promise<this> {
+      const missing = arguments.length === 0;
+      return new input.Promise((resolve) => resolve(replaceSheet(this, text, missing)));
     }
   }
   Object.defineProperty(CSSStyleSheet.prototype, Symbol.toStringTag, {
     value: "CSSStyleSheet",
     configurable: true,
   });
+
+  async function replaceSheet<Target extends Sheet>(
+    sheet: Target,
+    text: string,
+    missing: boolean,
+  ): Promise<Target> {
+    const state = sheetState(sheet);
+    if (missing) throw new TypeError("Stylesheet text is required");
+    if (state.attached || state.modificationDisallowed)
+      throw new input.DOMException("This stylesheet cannot be replaced", "NotAllowedError");
+    const source = String(text);
+    state.modificationDisallowed = true;
+    try {
+      await Promise.resolve();
+      replaceSheetContents(sheet, source);
+    } finally {
+      state.modificationDisallowed = false;
+    }
+    return sheet;
+  }
 
   function replaceSheetContents(sheet: Sheet, text: string): void {
     const state = sheetState(sheet);
@@ -6984,17 +7250,21 @@ export function createStyles(input: {
     return view;
   }
 
-  function applyInline(node: Raw.Element, base?: string): Sheet | null {
-    const type = node.attrs.find((attr) => !attr.namespace && attr.name === "type")?.value;
-    if (node.namespaceURI !== html.NS.HTML || (type && type.toLowerCase() !== "text/css")) {
-      return null;
-    }
+  function sourceText(node: Raw.Element): string {
     let text = "";
     for (const child of node.childNodes) {
       if (tree.isTextNode(child)) text += child.value;
       else if (tree.isCommentNode(child) && xmlSpecial(child)?.kind === "cdata") text += child.data;
     }
-    return applySheet(node, text, base);
+    return text;
+  }
+
+  function applyInline(node: Raw.Element, base?: string): Sheet | null {
+    const type = node.attrs.find((attr) => !attr.namespace && attr.name === "type")?.value;
+    if (node.namespaceURI !== html.NS.HTML || (type && type.toLowerCase() !== "text/css")) {
+      return null;
+    }
+    return applySheet(node, sourceText(node), base);
   }
 
   type CollectionSnapshot = {
@@ -7002,6 +7272,9 @@ export function createStyles(input: {
     linkedRevision: number;
     entries: SheetRecord[];
   };
+  let propertyTrees: PropertyTrees | undefined;
+  // Whether each document or shadow tree declares `@property`, so a new component scans only itself.
+  let declaringTrees = new WeakMap<Raw.Node, boolean>();
   let documentSheets: CollectionSnapshot | undefined;
   // What the current document sheet set reads; see `readsOf`.
   let sheetReads:
@@ -7009,7 +7282,10 @@ export function createStyles(input: {
     | undefined;
   let scopedSheets: WeakMap<Raw.ParentNode, CollectionSnapshot> | undefined;
 
-  function invalidateSheetMembership(): void {
+  /** Drops what was collected; `root` names the only tree whose sheet owners changed. */
+  function invalidateSheetMembership(root?: Raw.Node): void {
+    if (root) declaringTrees.delete(root);
+    else declaringTrees = new WeakMap();
     // Sheet owners can keep an entire detached tree alive until the next CSS read.
     documentSheets = undefined;
     scopedSheets = undefined;
@@ -7048,7 +7324,7 @@ export function createStyles(input: {
   let cssomRevision = 0;
   let declarationEdits: { base: number; edited: Set<number> } | undefined;
   const ruleDeclarations = new WeakSet<DeclarationImplementation>();
-  // `disabled` is a plain field, so exposed sheets' flags are compared on each read instead.
+  // `disabled` writes advance no revision, so exposed sheets' flags are compared on each read instead.
   const seenDisabled = new WeakMap<Sheet, boolean>();
 
   let declarationCount = 0;
@@ -7140,6 +7416,76 @@ export function createStyles(input: {
     } else if (root === input.document) documentSheets = undefined;
     else scopedSheets?.delete(root);
     return result;
+  }
+
+  type PropertyTrees = {
+    tree: number | undefined;
+    linked: number;
+    cssom: number;
+    adoption: number;
+    roots: Raw.ParentNode[];
+  };
+
+  function holdsProperty(rules: readonly Rule[]): boolean {
+    return rules.some(
+      (rule) =>
+        rule.kind === "property" ||
+        (rule.kind === "import" && rule.imported && holdsProperty(rule.imported.rules)) ||
+        ("rules" in rule && rule.kind !== "keyframes" && holdsProperty(rule.rules)),
+    );
+  }
+
+  /**
+   * The document and connected shadow trees whose sheets hold `@property` rules, which register for
+   * the whole document wherever they are. Undefined when `scope` alone decides its registrations.
+   */
+  function registeringTrees(scope: Raw.ParentNode | undefined): Raw.ParentNode[] | undefined {
+    if (!input.hasShadowTrees()) return;
+    const membership = input.treeRevision(input.document);
+    if (
+      !propertyTrees ||
+      propertyTrees.tree !== membership ||
+      propertyTrees.linked !== linkedSheetRevision ||
+      propertyTrees.cssom !== cssomRevision ||
+      propertyTrees.adoption !== adoptionRevision
+    ) {
+      if (propertyTrees?.cssom !== cssomRevision) declaringTrees = new WeakMap();
+      propertyTrees = {
+        tree: membership,
+        linked: linkedSheetRevision,
+        cssom: cssomRevision,
+        adoption: adoptionRevision,
+        roots: [input.document, ...input.shadowTrees()].filter((root) => {
+          const known = declaringTrees.get(root);
+          if (known !== undefined) return known;
+          const declares = declaresProperty(root);
+          declaringTrees.set(root, declares);
+          return declares;
+        }),
+      };
+    }
+    const { roots } = propertyTrees;
+    if (!roots.length || (scope === input.document && roots.every((root) => root === scope)))
+      return;
+    return roots.filter(
+      (root) =>
+        root === input.document ||
+        (input.isConnected(root) && input.ownerDocument(root) === input.document),
+    );
+  }
+
+  function declaresProperty(root: Raw.ParentNode): boolean {
+    if (adopted.get(root)?.values.some((sheet) => holdsProperty(sheetState(sheet).rules)))
+      return true;
+    if (root === input.document) return collect(root).some(({ rules }) => holdsProperty(rules));
+    for (const node of input.sheetOwnerCandidates(root)) {
+      if (!tree.isElementNode(node)) continue;
+      const record = sheets.get(node);
+      // An unread sheet stays unparsed unless its text can hold the rule.
+      if (record && holdsProperty(record.rules)) return true;
+      if (node.tagName === "style" && /@property/i.test(sourceText(node))) return true;
+    }
+    return false;
   }
 
   const styleSheetListKey = Symbol();
@@ -8593,13 +8939,20 @@ export function createStyles(input: {
       revision !== undefined &&
       input.styleRevision(root) === revision &&
       linkedSheetRevision === linked;
-    if (!available.length && !scriptRegistrations && stableCollection && !input.isXML) {
+    if (
+      !available.length &&
+      !scriptRegistrations &&
+      stableCollection &&
+      !input.isXML &&
+      !registeringTrees(root)
+    ) {
       const snapshot = userAgentSnapshotView(node, revision);
       if (snapshot) return snapshot;
     }
     let proof: FrameRevision | undefined;
     if (stableCollection && !didAdoptStylesheets) {
-      const authorSheets = available.length !== 0;
+      // Edits to a shadow tree's sheet can register a property here.
+      const authorSheets = available.length !== 0 || input.hasShadowTrees();
       if (
         latestFrameRevision?.tree !== revision ||
         latestFrameRevision.linked !== linked ||
@@ -8954,7 +9307,7 @@ export function createStyles(input: {
       if (isCustomProperty) {
         // The cascade already selected the case-sensitive name and discarded
         // importance. Custom tokens only need the declaration's value cleanup.
-        const tokens = cssInput(value).trim();
+        const tokens = trimCSS(value.replace(/\0/g, "\uFFFD"));
         result._setProperty(name, tokens || " ", "");
         continue;
       }
@@ -9105,8 +9458,14 @@ export function createStyles(input: {
         // A side a stored shorthand wrote (overflow, border-radius) is stored too.
         const source = logicalWins ? logical : physical;
         const stored = result._values.get(source);
-        const value = stored ?? result.getPropertyValue(source);
+        let value = stored ?? result.getPropertyValue(source);
         if (!value) continue;
+        if (logicalWins && logical.startsWith("background-position-")) {
+          const [block, , inline] = physicalBorderSides(writingMode, rtl);
+          const side = logical.endsWith("inline") ? inline : block;
+          value = computeFlowPositionAxis(value, side === "right" || side === "bottom");
+          result._setProperty(logical, value, "");
+        }
         if (stored === undefined) result._setProperty(source, value, "");
         result._setProperty(logicalWins ? physical : logical, value, "");
       }
@@ -9519,7 +9878,9 @@ export function createStyles(input: {
           const def = rule.view;
           for (const name of def.names) {
             try {
-              const registration = registeredProperty(
+              const sheet = rule.view.parentStyleSheet;
+              const { href, base } = sheet ? sheetState(sheet) : {};
+              const parsed = registeredProperty(
                 {
                   name,
                   syntax: def.syntax,
@@ -9529,7 +9890,7 @@ export function createStyles(input: {
                 undefined,
                 input.DOMException,
               );
-              definitions.set(name, registration);
+              definitions.set(name, withInitialBase(parsed, href ?? base ?? input.baseURL()));
             } catch (error) {
               // Invalid descriptors keep their CSSOM rule but do not enter the registration map.
               if (!(error instanceof input.DOMException && error.name === "SyntaxError"))
@@ -9542,10 +9903,24 @@ export function createStyles(input: {
       cache.set(target, order);
       return order;
     }
+    let sharedRegistrations: Map<string, RegisteredProperty> | undefined;
+    for (const registering of registeringTrees(root) ?? []) {
+      layerOrder(registering);
+      const found = registrationsByScope?.get(registering);
+      if (found) sharedRegistrations = new Map([...(sharedRegistrations ?? []), ...found]);
+    }
+    if (sharedRegistrations) reusableEligible = false;
     const parents: { node: Raw.Element; scope: Raw.ParentNode | undefined; pseudo?: string }[] =
       pseudo
         ? [
-            { node, scope: root, pseudo },
+            // `::after::marker` inherits from `::after`, which inherits from the element.
+            ...(pseudo.match(/::[^:()]+(?:\([^)]*\))?/g) ?? [])
+              .map((_, index, chain) => ({
+                node,
+                scope: root,
+                pseudo: chain.slice(0, index + 1).join(""),
+              }))
+              .reverse(),
             { node, scope: root },
           ]
         : [{ node, scope: root }];
@@ -9611,7 +9986,7 @@ export function createStyles(input: {
       }
       let prior = result;
       const parentFrame = frame;
-      const role = element === node && (!pseudo || activePseudo) ? "target" : "ancestor";
+      const role = element === node && activePseudo === pseudo ? "target" : "ancestor";
       const documentChild = element.parentNode?.nodeName === "#document";
       let previous = activePseudo ? undefined : computedFrames.get(element)?.[role];
       let siblingAdopted = false;
@@ -9798,7 +10173,7 @@ export function createStyles(input: {
           });
         }
       }
-      let sheetRegistrations: Map<string, RegisteredProperty> | undefined;
+      let sheetRegistrations = sharedRegistrations;
       let activeSlot: Raw.Element | undefined;
       function activeScopes(
         source: ScopeSource,
@@ -10110,6 +10485,12 @@ export function createStyles(input: {
           // shares the owner's immutable values, including a deferred publisher.
           const copy: ComputedFrame = {
             ...previous,
+            // Equal inputs can come from another sheet's rules; a later edit names its own rule.
+            inputs: inputs.every(
+              ({ declaration }, index) => declaration === previous!.inputs?.[index]?.declaration,
+            )
+              ? previous.inputs
+              : inputs,
             family: previous.family ?? previous,
             reuse: undefined,
             focusRevision: undefined,
@@ -10278,7 +10659,10 @@ export function createStyles(input: {
               }
               environmentSubstitution ||=
                 (evaluated && !tokenReader && !dependsOnWinnersOnly(value)) ||
-                (name.startsWith("--") && /\)var\(/i.test(value)) ||
+                (value.includes("var(") &&
+                  (name.startsWith("--") ? exactCustomSubstitution : computedVariableName).test(
+                    value,
+                  )) ||
                 ((name === "container-type" || name === "container") &&
                   /(?:^|[ /])(?:inline-)?size(?:$| )/.test(value)) ||
                 (value.includes("(") && substitutionFunction.test(value)) ||
@@ -10462,19 +10846,22 @@ export function createStyles(input: {
           sheetRegistrations && scriptRegistrations
             ? new Map([...sheetRegistrations, ...scriptRegistrations])
             : (scriptRegistrations ?? sheetRegistrations);
-        if (registrations)
+        if (registrations) {
+          const inheritedBlock = prior && inheritedCustomBlocks?.get(prior)?.block;
           for (const [name, registration] of registrations) {
             const current = winners.get(name);
             if (
               current?.value === "initial" ||
               ((!current || current.value === "unset") &&
-                (!registration.inherits || !prior?.getPropertyValue(name)))
+                (!registration.inherits ||
+                  !(inheritedBlock?.values.get(name) ?? prior?.getPropertyValue(name))))
             ) {
               if (registration.initialValue !== undefined)
                 winners.set(name, { context: -1, weight: 0, value: registration.initialValue });
               else winners.delete(name);
             }
           }
+        }
         // Custom properties keep jsdom's text only through the frame the skipped longhand made.
         if (skippedFrame && variableCustomProperty) usesSubstitution = true;
         const substitutionValues =
@@ -11163,6 +11550,7 @@ export function createStyles(input: {
             !input.isXML &&
             !collect().length &&
             !adopted.get(input.document)?.values.length &&
+            !registeringTrees(input.document) &&
             !input.statePseudos["focus-visible"]?.(node)
           ) {
             frame = undefined;
