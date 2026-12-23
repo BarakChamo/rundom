@@ -1869,6 +1869,7 @@ export function createEvents(
       return !eventCanceled(event);
     }
   }
+  const targetDispatch = EventTarget.prototype.dispatchEvent;
 
   for (const name of ["addEventListener", "removeEventListener", "dispatchEvent"]) {
     Object.defineProperty(EventTarget.prototype, name, { enumerable: true });
@@ -2065,6 +2066,10 @@ export function createEvents(
     linkShadow(root: EventTarget, host: EventTarget, closed: boolean): void {
       shadowParents.set(root, { host, closed });
       hasShadowParents = true;
+    },
+    /** Dispatches an engine event on a target that is no node, whatever a page did to the public method. */
+    fire(target: object, event: Event): boolean {
+      return Reflect.apply(targetDispatch, target, [event]);
     },
     trusted<T extends Event>(event: T, legacyTarget?: object): T {
       eventRecord(event).trust = false;

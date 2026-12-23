@@ -413,6 +413,8 @@ First-use CSS cost (2026-12-17). A contextual longhand (easing lists, CSS-wide k
 
 **A script realm has its own `File` and `FormData`.** Node's `FormData` copies any `File` outside its own prototype chain. The realm's version keeps the appended object for readers and a Node copy for request bodies (`realm-interfaces.ts`). A `File` built from an array of another realm stays a plain Node one, because Node's fetch builds upload files with the global `File`, which Vitest replaces by the page's, and accepts only its own. Engine code creates page Files with `createFile`.
 
+**The engine fires its own events privately.** Pages and tests replace, remove or spy on `dispatchEvent`, so engine code calls `fireEvent` in `window.ts`, or `events.fire` for targets that are not nodes, never the public method.
+
 **State that selectors read outside the tree.** The fragment target and user validity are not attributes, so code that changes them calls `elementStateChanged()`; otherwise computed styles go stale.
 
 **A returning style element gets a new sheet.** Removing a `<style>` and inserting it again parses its text afresh, as in jsdom, so rules added with `insertRule` are lost. A style inside a shadow tree keeps its sheet when its host moves.

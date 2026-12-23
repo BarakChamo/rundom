@@ -168,6 +168,19 @@ const webIDL: readonly Case[] = [
 
 const eventHandlers: readonly Case[] = [
   [
+    "fires its own events without the public dispatchEvent",
+    `const seen = [];
+     EventTarget.prototype.dispatchEvent = () => { seen.push("public"); };
+     addEventListener("error", (event) => { seen.push("error"); event.preventDefault(); });
+     addEventListener("message", () => seen.push("message"));
+     const input = document.createElement("input"); input.type = "checkbox"; document.body.append(input);
+     input.addEventListener("change", () => seen.push("change")); input.click();
+     input.addEventListener("focus", () => seen.push("focus")); input.focus();
+     reportError(new Error("x")); postMessage(1, "*");
+     const reader = new FileReader(); reader.readAsText(new Blob(["a"]));
+     await new Promise((done) => { reader.onload = done; }); await new Promise((done) => setTimeout(done, 50)); log(seen.sort().join());`,
+  ],
+  [
     "keeps an object handler without calling it",
     `const button = document.createElement("button"); const handler = { handleEvent() { log("called"); } };
      button.onclick = handler; log(button.onclick === handler); button.click();

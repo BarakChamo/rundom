@@ -3296,13 +3296,12 @@ function buildWindow(
         const { promise, resolve } = Promise.withResolvers<void>();
         trackResource(promise, "stylesheet");
         queueTask(() => {
-          Node.prototype.dispatchEvent.call(wrapElement(owner), events.trusted(new Event("load")));
+          fireEvent(wrapElement(owner), events.trusted(new Event("load")));
           resolve();
         });
       },
       importCompleted: (owner, kind) => {
-        if (!closed)
-          Node.prototype.dispatchEvent.call(wrapElement(owner), events.trusted(new Event(kind)));
+        if (!closed) fireEvent(wrapElement(owner), events.trusted(new Event(kind)));
       },
       writeInlineStyle: (node, value) => {
         setAttributeValue(wrapElement(node), findAttributeNS(node, null, "style"), {
@@ -4929,7 +4928,7 @@ function buildWindow(
     queueAfterObservers(slot, () => {
       const target = wrapElement(slot);
       const EventType = target.ownerDocument?.defaultView?.Event ?? Event;
-      target.dispatchEvent(events.trusted(new EventType("slotchange", { bubbles: true })));
+      fireEvent(target, events.trusted(new EventType("slotchange", { bubbles: true })));
     });
   }
 
@@ -6293,6 +6292,11 @@ function buildWindow(
       },
     }.dispatchEvent,
   });
+  // The engine's own events: pages may replace, remove or spy on the public method.
+  const publicDispatch = EventTarget.prototype.dispatchEvent;
+  function fireEvent(target: object, event: InstanceType<typeof Event>): boolean {
+    return Reflect.apply(publicDispatch, target, [event]);
+  }
 
   type Members<T> = CollectionMembers<T>;
   const childLists = createSlotTable<Node, NodeList<Node>>();
@@ -8550,7 +8554,8 @@ function buildWindow(
     focus: boolean,
   ): void {
     const Focus = view.FocusEvent;
-    target.dispatchEvent(
+    fireEvent(
+      target,
       events.trusted(
         new Focus(focus ? "focus" : "blur", {
           composed: true,
@@ -8559,7 +8564,8 @@ function buildWindow(
         }),
       ),
     );
-    target.dispatchEvent(
+    fireEvent(
+      target,
       events.trusted(
         new Focus(focus ? "focusin" : "focusout", {
           bubbles: true,
@@ -10024,7 +10030,7 @@ function buildWindow(
       const target = this.#formAssociatedTarget();
       if (!controlIsInvalid(target)) return true;
       const event = events.trusted(new Event("invalid", { cancelable: true }));
-      if (wrapElement(target).dispatchEvent(event)) {
+      if (fireEvent(wrapElement(target), event)) {
         const anchor = customControlValidity?.get(target)?.anchor;
         if (anchor) updateFocus(wrapElement(anchor) as HTMLElement, true);
       }
@@ -10362,7 +10368,8 @@ function buildWindow(
         return;
       clicking.add(node);
       try {
-        this.dispatchEvent(
+        fireEvent(
+          this,
           new PointerEvent("click", {
             bubbles: true,
             cancelable: true,
@@ -10493,7 +10500,8 @@ function buildWindow(
         }
       }
     }
-    wrapElement(control).dispatchEvent(
+    fireEvent(
+      wrapElement(control),
       new MouseEvent("click", {
         bubbles: true,
         cancelable: true,
@@ -10612,11 +10620,12 @@ function buildWindow(
       } else if ((type === "checkbox" || !before) && isDocumentRecord(treeRoot(node, true))) {
         // Like jsdom's internal fire, these reach only listeners, so each is built only for one.
         if (events.typeObserved("input"))
-          wrapElement(node).dispatchEvent(
+          fireEvent(
+            wrapElement(node),
             events.trusted(new Event("input", { bubbles: true, composed: true })),
           );
         if (events.typeObserved("change"))
-          wrapElement(node).dispatchEvent(events.trusted(new Event("change", { bubbles: true })));
+          fireEvent(wrapElement(node), events.trusted(new Event("change", { bubbles: true })));
       }
     };
   }
@@ -11056,7 +11065,7 @@ function buildWindow(
 
   function checkControlValidity(control: Element): boolean {
     if (!controlIsInvalid(element(control))) return true;
-    control.dispatchEvent(events.trusted(new Event("invalid", { cancelable: true })));
+    fireEvent(control, events.trusted(new Event("invalid", { cancelable: true })));
     return false;
   }
 
@@ -11657,7 +11666,7 @@ function buildWindow(
     constructingFormData.add(form);
     try {
       appendFormEntries(data, form, submitter);
-      Node.prototype.dispatchEvent.call(
+      fireEvent(
         handle,
         events.trusted(
           new FormDataEvent("formdata", {
@@ -11726,7 +11735,7 @@ function buildWindow(
     resettingForms.add(form);
     try {
       const event = events.trusted(new Event("reset", { bubbles: true, cancelable: true }));
-      if (!Node.prototype.dispatchEvent.call(handle, event)) return;
+      if (!fireEvent(handle, event)) return;
       for (const control of ownedFormControls(form, resettableControlNames, true)) {
         userValidated.delete(control);
         const definition = hasCustomElements ? customStates.get(control) : undefined;
@@ -11875,9 +11884,7 @@ function buildWindow(
       const form = element(this);
       const controls = [...ownedValidationControls(form)].filter(controlIsInvalid);
       for (const control of controls) {
-        wrapElement(control).dispatchEvent(
-          events.trusted(new Event("invalid", { cancelable: true })),
-        );
+        fireEvent(wrapElement(control), events.trusted(new Event("invalid", { cancelable: true })));
       }
       return controls.length === 0;
     }
@@ -11918,11 +11925,7 @@ function buildWindow(
             submitter: submitter as HTMLElement | null,
           }),
         );
-        if (
-          !Node.prototype.dispatchEvent.call(this, event) ||
-          !isDocumentRecord(treeRoot(form, true))
-        )
-          return;
+        if (!fireEvent(this, event) || !isDocumentRecord(treeRoot(form, true))) return;
         // The submit event may move the submitter. Entry construction still uses its original identity.
         completeFormSubmission(this, form, button, "requestSubmit");
       } finally {
@@ -12093,7 +12096,7 @@ function buildWindow(
       queueSelectionChange(node, control);
     }
     timers.setTimeout(() => {
-      control.dispatchEvent(events.trusted(new Event("select", { bubbles: true })));
+      fireEvent(control, events.trusted(new Event("select", { bubbles: true })));
     });
   }
 
@@ -12107,7 +12110,8 @@ function buildWindow(
     pending.add(node);
     timers.setTimeout(() => {
       pending.delete(node);
-      target.dispatchEvent(
+      fireEvent(
+        target,
         events.trusted(new Event("selectionchange", { bubbles: tree.isElementNode(node) })),
       );
     });
@@ -13071,7 +13075,7 @@ function buildWindow(
     const newState = open ? "open" : "closed";
     const task = timers.setTimeout(() => {
       pending.delete(node);
-      Node.prototype.dispatchEvent.call(
+      fireEvent(
         wrapElement(node),
         events.trusted(new ToggleEvent("toggle", { oldState, newState })),
       );
@@ -13307,7 +13311,7 @@ function buildWindow(
           }),
         );
         if (
-          !Node.prototype.dispatchEvent.call(this, event) ||
+          !fireEvent(this, event) ||
           attribute(node, "open") !== null ||
           (modal && !connected(node))
         )
@@ -13331,12 +13335,7 @@ function buildWindow(
         return;
       dialogCloseRequests.add(node);
       try {
-        if (
-          Node.prototype.dispatchEvent.call(
-            this,
-            events.trusted(new Event("cancel", { cancelable: true })),
-          )
-        )
+        if (fireEvent(this, events.trusted(new Event("cancel", { cancelable: true }))))
           this.#close(value);
       } finally {
         dialogCloseRequests.delete(node);
@@ -13347,7 +13346,7 @@ function buildWindow(
       if (attribute(node, "open") === null || dialogTransitions.has(node)) return;
       dialogTransitions.add(node);
       try {
-        Node.prototype.dispatchEvent.call(
+        fireEvent(
           this,
           events.trusted(new ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" })),
         );
@@ -13369,7 +13368,7 @@ function buildWindow(
         }
         queueToggleEvent(node, false);
         timers.setTimeout(() => {
-          Node.prototype.dispatchEvent.call(this, events.trusted(new Event("close")));
+          fireEvent(this, events.trusted(new Event("close")));
         });
       } finally {
         dialogTransitions.delete(node);
@@ -15774,7 +15773,7 @@ function buildWindow(
       this.#queueChange("ratechange");
     }
     #queueChange(type: "ratechange" | "volumechange"): void {
-      timers.setTimeout(() => this.dispatchEvent(events.trusted(new Event(type))));
+      timers.setTimeout(() => fireEvent(this, events.trusted(new Event(type))));
     }
     #unsupported(method: string): void {
       options.reportUnsupported?.(`HTMLMediaElement's ${method}() method`);
@@ -16190,8 +16189,7 @@ function buildWindow(
           resolve();
         });
       });
-    const fire = (type: "load" | "error") =>
-      EventTarget.prototype.dispatchEvent.call(handle, events.trusted(new Event(type)));
+    const fire = (type: "load" | "error") => fireEvent(handle, events.trusted(new Event(type)));
     if (target === undefined) {
       // A later write in the same task supersedes the empty source.
       await Promise.resolve();
@@ -19820,8 +19818,7 @@ function buildWindow(
     error.error = cause;
     reportingError = true;
     try {
-      if (window.dispatchEvent(events.trusted(error)))
-        options.reportScriptError(cause, description);
+      if (fireEvent(window, events.trusted(error))) options.reportScriptError(cause, description);
     } finally {
       reportingError = false;
     }
@@ -19854,13 +19851,14 @@ function buildWindow(
 
   function dispatchHistoryEvents(state: unknown, previous: URL, next: URL): void {
     if (closed) return;
-    window.dispatchEvent(events.trusted(new PopStateEvent("popstate", { state })));
+    fireEvent(window, events.trusted(new PopStateEvent("popstate", { state })));
     const previousHash = previous.href.indexOf("#");
     const nextHash = next.href.indexOf("#");
     const previousFragment = previousHash === -1 ? "" : previous.href.slice(previousHash);
     const nextFragment = nextHash === -1 ? "" : next.href.slice(nextHash);
     if (previousFragment !== nextFragment)
-      window.dispatchEvent(
+      fireEvent(
+        window,
         events.trusted(
           new HashChangeEvent("hashchange", { oldURL: previous.href, newURL: next.href }),
         ),
@@ -19937,10 +19935,7 @@ function buildWindow(
         continue;
       }
       if (!hiddenUntilFound(ancestor)) return;
-      Node.prototype.dispatchEvent.call(
-        handle,
-        events.trusted(new Event("beforematch", { bubbles: true })),
-      );
+      fireEvent(handle, events.trusted(new Event("beforematch", { bubbles: true })));
       if (!connected(ancestor) || !hiddenUntilFound(ancestor)) return;
       Element.prototype.removeAttribute.call(handle, "hidden");
     }
@@ -20273,7 +20268,7 @@ function buildWindow(
       }
 
       #dispatch(event: InstanceType<typeof Event>): void {
-        EventTarget.prototype.dispatchEvent.call(this, events.trusted(event));
+        fireEvent(this, events.trusted(event));
       }
 
       declare readonly CONNECTING: number;
@@ -20528,7 +20523,7 @@ function buildWindow(
     const previous = reportedViewport;
     const { width, height } = (reportedViewport = nativeViewport());
     if (previous.width !== width || previous.height !== height)
-      EventTarget.prototype.dispatchEvent.call(window, events.trusted(new Event("resize")));
+      fireEvent(window, events.trusted(new Event("resize")));
   }
 
   let frameId = 0;
@@ -20640,7 +20635,8 @@ function buildWindow(
         notify(change) {
           timers.setTimeout(() => {
             if (closed) return;
-            window.dispatchEvent(
+            fireEvent(
+              window,
               events.trusted(
                 new StorageEvent("storage", { ...change, storageArea: storage().get(change.kind) }),
               ),
@@ -20869,10 +20865,7 @@ function buildWindow(
         const pendingBefore = entries.length - index;
         if ((resourceTimings?.length ?? 0) >= resourceTimingLimit) {
           const target = (windowPerformance ??= new Performance(performanceKey));
-          EventTarget.prototype.dispatchEvent.call(
-            target,
-            events.trusted(new Event("resourcetimingbufferfull")),
-          );
+          fireEvent(target, events.trusted(new Event("resourcetimingbufferfull")));
         }
         if (closed) return;
         const room = resourceTimingLimit - (resourceTimings?.length ?? 0);
@@ -21081,7 +21074,7 @@ function buildWindow(
       if (parsed.origin !== documentOrigin()) return;
     }
     timers.setTimeout(() => {
-      window.dispatchEvent(events.createPostedMessage(message));
+      fireEvent(window, events.createPostedMessage(message));
     });
   }
 
@@ -21208,7 +21201,7 @@ function buildWindow(
       const matches = state.matches(viewport);
       if (state.previous === matches) continue;
       state.previous = matches;
-      EventTarget.prototype.dispatchEvent.call(
+      fireEvent(
         query,
         events.trusted(new MediaQueryListEvent("change", { media: state.media, matches })),
       );
@@ -21368,7 +21361,7 @@ function buildWindow(
 
   function changeReadyState(state: "interactive" | "complete"): void {
     readyState = state;
-    document.dispatchEvent(events.trusted(new Event("readystatechange")));
+    fireEvent(document, events.trusted(new Event("readystatechange")));
   }
 
   function stopWindow(): void {
@@ -22599,7 +22592,7 @@ function buildWindow(
     const execute = async () => {
       if (closed || ownerRecord(script) !== source) return;
       if (!response) {
-        handle.dispatchEvent(events.trusted(new Event("error")));
+        fireEvent(handle, events.trusted(new Event("error")));
         return;
       }
       ignoredDestructiveWrites++;
@@ -22611,7 +22604,7 @@ function buildWindow(
       // Resource completion follows evaluation's promise continuation. Once
       // execution started, document destruction does not cancel its load event.
       await Promise.resolve();
-      handle.dispatchEvent(events.trusted(new Event("load")));
+      fireEvent(handle, events.trusted(new Event("load")));
     };
     await (withInsertion ? withInsertion(execute) : execute());
   }
@@ -22656,7 +22649,7 @@ function buildWindow(
     if (src !== null) {
       const target = src && parseElementURL(script, src);
       if (!target) {
-        queueTask(() => wrapElement(script).dispatchEvent(events.trusted(new Event("error"))));
+        queueTask(() => fireEvent(wrapElement(script), events.trusted(new Event("error"))));
         return;
       }
       const load = options.loadTextResource;
@@ -22835,13 +22828,13 @@ function buildWindow(
           await imports;
           if (!active()) return;
         }
-        handle.dispatchEvent(events.trusted(new Event("load")));
+        fireEvent(handle, events.trusted(new Event("load")));
       },
       (cause: unknown) => {
         const report = active();
         if (signal.aborted && requests.get(node) === request) requests.delete(node);
         if (!report) return;
-        handle.dispatchEvent(events.trusted(new Event("error")));
+        fireEvent(handle, events.trusted(new Event("error")));
         options.reportResourceError?.("stylesheet", target.href, cause);
       },
     );
@@ -23037,7 +23030,7 @@ function buildWindow(
         if (!mute && (!hasNavigation || loader)) {
           dispatchingLoad = true;
           try {
-            handle.dispatchEvent(events.trusted(new Event("load")));
+            fireEvent(handle, events.trusted(new Event("load")));
           } finally {
             dispatchingLoad = false;
           }
@@ -23121,7 +23114,7 @@ function buildWindow(
     function frameFailed(cause: unknown): void {
       try {
         if (!signal.aborted && !closed && frameStates.get(node) === started) {
-          handle.dispatchEvent(events.trusted(new Event("error")));
+          fireEvent(handle, events.trusted(new Event("error")));
           options.reportResourceError?.("frame", target!.href, cause);
         }
       } finally {
@@ -23487,18 +23480,18 @@ function buildWindow(
       changeReadyState("complete");
       if (!current()) return;
       // Dispatch at Window with the legacy Document target.
-      window.dispatchEvent(events.trusted(new Event("load"), document));
+      fireEvent(window, events.trusted(new Event("load"), document));
       if (current() && !pageShowing && !options.detachedDocument) {
         pageShowing = true;
         const event = new PageTransitionEvent("pageshow", { bubbles: true, cancelable: true });
-        window.dispatchEvent(events.trusted(event, document));
+        fireEvent(window, events.trusted(event, document));
       }
       if (current()) options.frameLoaded?.();
     }
 
     function contentLoaded(): void {
       if (!current()) return;
-      document.dispatchEvent(events.trusted(new Event("DOMContentLoaded", { bubbles: true })));
+      fireEvent(document, events.trusted(new Event("DOMContentLoaded", { bubbles: true })));
       if (current()) completeLoad();
     }
 

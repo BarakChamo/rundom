@@ -101,15 +101,21 @@ function work() {
     process.send({ titles: [...tests.keys()] }, () => process.exit(0));
     return;
   }
-  process.on("uncaughtException", (error) => console.error(error));
+  // As in CI, an uncaught error fails the test that is running and an unhandled rejection does not.
+  let uncaught;
+  process.on("uncaughtException", (error, origin) => {
+    if (origin === "uncaughtException") uncaught ??= String(error?.message ?? error);
+  });
   process.on("message", async (title) => {
     const start = performance.now();
     let message;
+    uncaught = undefined;
     try {
       await tests.get(title)();
     } catch (error) {
       message = String(error?.message ?? error);
     }
+    message ??= uncaught;
     process.send({ title, duration: Math.round(performance.now() - start), message });
   });
   process.send({ ready: true });
