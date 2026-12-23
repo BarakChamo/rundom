@@ -502,6 +502,13 @@ const navigationCases: readonly Case[] = [
      document.body.append(xml.createCDATASection("a<b&"), xml.createProcessingInstruction("t", "d"), new Comment("c"));
      log(document.body.innerHTML); try { document.contains(); } catch (error) { log(error.name); }`,
   ],
+  [
+    "parses and serializes noscript content by whether the page runs scripts",
+    `const page = document.createElement("div"); page.innerHTML = "<noscript><p>&amp;</p></noscript>";
+     page.append(Object.assign(document.createElement("noscript"), { textContent: "a<b" }));
+     const inert = new DOMParser().parseFromString("<noscript><p>&amp;</p></noscript>", "text/html");
+     log(page.innerHTML, page.firstChild.firstChild.nodeType, inert.head.innerHTML, inert.body.innerHTML);`,
+  ],
 ];
 
 const groups = {

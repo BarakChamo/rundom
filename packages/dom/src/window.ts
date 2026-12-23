@@ -186,6 +186,7 @@ const requestBlobs = new WeakMap<
   ReturnType<ReturnType<typeof createBlobURLs>["resolve"]>
 >();
 const inertParsing = { scriptingEnabled: false };
+const liveParsing = { scriptingEnabled: true };
 const blankURL = new URL("about:blank");
 const classicScriptTypes = new Set([
   "application/ecmascript",
@@ -1901,8 +1902,10 @@ const htmlWithXMLData = {
       "data" in node ? node.data : node.value,
   },
 };
-function htmlSerialization() {
-  return hasXMLData() ? htmlWithXMLData : customIsValues && customElementSerialization;
+// Without scripting, `noscript` holds elements and escaped text rather than raw text.
+function htmlSerialization(scriptingEnabled: boolean) {
+  const adapted = hasXMLData() ? htmlWithXMLData : customIsValues && customElementSerialization;
+  return scriptingEnabled ? adapted : { ...adapted, scriptingEnabled };
 }
 const referrerPolicyKeywords = new Set([
   "no-referrer",
@@ -2427,10 +2430,6 @@ function cloneRawNode(node: Raw.Node): Raw.Node {
       const value = controlValues.get(node);
       if (value !== undefined) controlValues.set(copy, value);
     }
-    if (tag.endsWith("option")) {
-      const option = optionStates.get(node);
-      if (option) optionStates.set(copy, { ...option });
-    }
     return copy;
   }
   if (tree.isTextNode(node)) return createRawText(node.value);
@@ -2876,6 +2875,7 @@ function buildWindow(
 ) {
   const skipPackedText = hasPackedTemplate(source);
   const sourceIsXML = options.isXML === true;
+  const scriptingEnabled = options.runScripts === "dangerously";
   let hasFormLifecycleCallbacks = false;
   let hasCustomElements = false;
   let hasAdditionalDocuments = false;
@@ -3436,7 +3436,7 @@ function buildWindow(
           const isXML = xmlDocuments.has(node);
           const markup = isXML
             ? serializeXML(node.childNodes)
-            : serialize(node, htmlSerialization());
+            : serialize(node, htmlSerialization(scriptingEnabled && ownerRecord(node) === source));
           return { markup, isXML };
         },
         parseDocument({ markup, ...settings }) {
@@ -5155,6 +5155,10 @@ function buildWindow(
     if (hasFormLifecycleCallbacks) refreshCustomFormLifecycle([target, ...removed]);
   }
 
+  /** Only the page's own document runs scripts, and so parses `noscript` content as text. */
+  const fragmentParsing = (owner: Raw.Document) =>
+    scriptingEnabled && owner === source ? liveParsing : inertParsing;
+
   function parseElementMarkup(context: Raw.Element, markup: string) {
     const owner = ownerRecord(context);
     const { fragment, effects } = xmlDocumentFor(context)
@@ -5165,7 +5169,7 @@ function buildWindow(
       : parseHTMLReplacement({
           context,
           markup,
-          options: detailsParserOptions(markup, inertParsing),
+          options: detailsParserOptions(markup, fragmentParsing(owner)),
         });
     setOwner(fragment, owner);
     const realm = documentRealms.get(owner) ?? token;
@@ -5197,7 +5201,7 @@ function buildWindow(
     const content = parseOwnedHTMLFragment({
       context,
       markup,
-      options: detailsParserOptions(markup, inertParsing),
+      options: detailsParserOptions(markup, fragmentParsing(owner)),
     });
     setOwner(content, owner);
     const realm = documentRealms.get(owner) ?? token;
@@ -5245,7 +5249,7 @@ function buildWindow(
       : parseOwnedHTMLFragment({
           context,
           markup,
-          options: detailsParserOptions(markup, inertParsing),
+          options: detailsParserOptions(markup, fragmentParsing(ownerRecord(record))),
         });
     markScriptsInert(fragment);
     const index = positionOf(target.childNodes, record);
@@ -7945,7 +7949,7 @@ function buildWindow(
             requireWellFormed: true,
             DOMException,
           })
-        : serialize(record, htmlSerialization());
+        : serialize(record, htmlSerialization(scriptingEnabled && ownerRecord(record) === source));
     }
     set innerHTML(value: string | null) {
       const record = element(this);
@@ -8011,7 +8015,7 @@ function buildWindow(
         : parseOwnedHTMLFragment({
             context,
             markup,
-            options: detailsParserOptions(markup, inertParsing),
+            options: detailsParserOptions(markup, fragmentParsing(ownerRecord(target))),
           });
       markScriptsInert(fragment);
       const realm = owningRealm(target);
@@ -8023,7 +8027,7 @@ function buildWindow(
       const record = element(this);
       return xmlDocumentFor(record)
         ? serializeXML([record], { requireWellFormed: true, DOMException })
-        : serializeOuter(record, htmlSerialization());
+        : serializeOuter(record, htmlSerialization(scriptingEnabled && ownerRecord(record) === source));
     }
     set outerHTML(value: string | null) {
       replaceMarkup(element(this), value === null ? "" : domString(value));
@@ -16341,11 +16345,12 @@ function buildWindow(
       }
     }
     if (!includeSerializable && !roots.size)
-      return serialize(node, htmlSerialization());
+      return serialize(node, htmlSerialization(scriptingEnabled && ownerRecord(node) === source));
 
     return serialize(node, {
+      scriptingEnabled: scriptingEnabled && ownerRecord(node) === source,
       treeAdapter: {
-        ...customElementSerialization.treeAdapter,
+        ...(hasXMLData() ? htmlWithXMLData : customElementSerialization).treeAdapter,
         getChildNodes(parent) {
           const children = tree.getChildNodes(parent);
           if (!tree.isElementNode(parent)) return children;
@@ -16425,7 +16430,7 @@ function buildWindow(
       const record = raw(this) as Raw.DocumentFragment;
       return xmlDocumentFor(record)
         ? serializeXML(record.childNodes, { requireWellFormed: true, DOMException })
-        : serialize(record, htmlSerialization());
+        : serialize(record, htmlSerialization(scriptingEnabled && ownerRecord(record) === source));
     }
     set innerHTML(value: string | null) {
       const record = raw(this) as Raw.DocumentFragment;
@@ -17043,7 +17048,7 @@ function buildWindow(
         : parseOwnedHTMLFragment({
             context,
             markup: text,
-            options: detailsParserOptions(text, inertParsing),
+            options: detailsParserOptions(text, fragmentParsing(ownerRecord(node))),
           });
       return initializeCopiedTree(fragment, ownerRecord(node)) as DocumentFragment;
     }
@@ -22987,12 +22992,11 @@ function buildWindow(
         deferred?.start();
         return;
       }
-      if (readyState !== "loading") return;
       if (pendingResources?.size) {
         void Promise.allSettled(pendingResources).then(enterInteractive);
         return;
       }
-      changeReadyState("interactive");
+      if (readyState === "loading") changeReadyState("interactive");
       if (!current()) return;
       if (!deferred) {
         contentLoaded();
@@ -23013,6 +23017,9 @@ function buildWindow(
       frameLoadSlot = schedule;
       schedule.run = enterInteractive;
     } else {
+      // The parser is done, so a caller that just constructed the Window reads "interactive".
+      if (readyState === "loading") changeReadyState("interactive");
+      if (!current()) return;
       const tasks = (loadImmediates ??= new Set());
       const task = setImmediate(() => {
         tasks.delete(task);
@@ -23564,7 +23571,7 @@ function buildWindow(
     serialize: () =>
       options.isXML
         ? serializeXML(source.childNodes)
-        : serialize(source, htmlSerialization()),
+        : serialize(source, htmlSerialization(scriptingEnabled)),
     reconfigure(settings: { url?: string | undefined; windowTop?: unknown }): void {
       if ("windowTop" in settings) top = settings.windowTop;
       if ("url" in settings) {
