@@ -1,6 +1,9 @@
 // Exercises live NodeIterator cursors and callback behavior.
+import { createRequire } from "node:module";
 import { JSDOM } from "@run-dom/jsdom";
 import { describe, expect, it } from "vitest";
+
+const reference: { JSDOM: typeof JSDOM } = createRequire(import.meta.url)("jsdom");
 
 describe("NodeIterator", () => {
   it("keeps the cursor in tree order when its reference subtree is removed", () => {
@@ -139,5 +142,38 @@ describe("TreeWalker", () => {
       owner.window.close();
       foreign.window.close();
     }
+  });
+
+  it("shows the same nodes as jsdom for every whatToShow bit, from tree and attribute roots", () => {
+    // Given: a document holding every node type a parser makes
+    const visits = [JSDOM, reference.JSDOM].map((Implementation) => {
+      const { window } = new Implementation(
+        '<!DOCTYPE r [<!ENTITY e "v">]><r a="1">t<!--c--><![CDATA[d]]><?p i?><b><i/>u</b></r>',
+        { contentType: "application/xml" },
+      );
+      const { document } = window;
+      const element = document.documentElement;
+      const attribute = element?.getAttributeNode("a");
+      if (!element || !attribute) throw new Error("Expected the element and its attribute");
+      const visited: string[] = [];
+      // When: each mask walks with and without a callback
+      for (const root of [document, element, attribute])
+        for (let bit = 0; bit <= 32; bit++)
+          for (const filter of [null, () => 1]) {
+            const mask = bit === 32 ? 0xffffffff : (1 << bit) >>> 0;
+            for (const cursor of [
+              document.createTreeWalker(root, mask, filter),
+              document.createNodeIterator(root, mask, filter),
+            ])
+              for (let node = cursor.nextNode(); node; node = cursor.nextNode())
+                visited.push(`${root.nodeType} ${bit} ${node.nodeType} ${node.nodeName}`);
+          }
+      window.close();
+      return visited;
+    });
+
+    // Then
+    expect(visits[0]).toEqual(visits[1]);
+    expect(visits[0]?.length).toBeGreaterThan(100);
   });
 });
