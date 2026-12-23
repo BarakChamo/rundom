@@ -1441,7 +1441,16 @@ it("recognizes details content pseudo-element selectors in CSSOM and feature que
     const rule = window.document.styleSheets[0]?.cssRules[0];
     const target = window.document.querySelector("details");
     if (rule?.type !== 1 || !target) throw new Error("Expected a details element and rule");
-    for (const suffix of ["", "::before", "::first-line", ":hover", ":lang(en)"]) {
+    for (const suffix of [
+      "",
+      "::before",
+      "::first-line",
+      ":hover",
+      ":lang(en)",
+      ":nth-of-type(2)",
+      ":has(a)",
+      "::part(a)",
+    ]) {
       const selector = `details::details-content${suffix}`;
       expect(window.CSS.supports(`selector(${selector})`)).toBe(true);
       rule.selectorText = selector;

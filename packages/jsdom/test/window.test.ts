@@ -4062,29 +4062,6 @@ it("reflects the legacy marquee interface with jsdom's unsigned defaults", () =>
   }
 });
 
-it("exposes the legacy XPathException error factory and constants", () => {
-  // Given a Window using the legacy XPath exception factory directly.
-  const { window } = new JSDOM();
-  try {
-    const Exception = window.XPathException;
-    const error = new Exception(Exception.INVALID_EXPRESSION_ERR, "Bad expression");
-
-    // Then it returns an ordinary Error with the legacy name and code.
-    expect(error).toBeInstanceOf(Error);
-    expect(error).not.toBeInstanceOf(Exception);
-    expect(error).toMatchObject({ name: "XPathException", message: "Bad expression", code: 51 });
-    expect(Exception(Exception.TYPE_ERR, "Bad type").code).toBe(52);
-    expect(Object.getOwnPropertyDescriptor(window, "XPathException")).toMatchObject({
-      value: Exception,
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
-  } finally {
-    window.close();
-  }
-});
-
 it("replaces innerText with text and line-break nodes and updates attached styles", () => {
   // Given a regular HTML element and an attached stylesheet.
   const { window } = new JSDOM("<div><em>old</em></div><style></style>");

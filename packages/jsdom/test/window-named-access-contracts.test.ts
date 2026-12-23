@@ -244,4 +244,19 @@ describe("Window named properties scaling", () => {
     },
     ({ window }) => window.close(),
   );
+  // Given n rows, when each of n insertions is followed by a read of one unique ID, then time
+  // grows linearly, which holds only while the hit costs no document walk.
+  expectLinear(
+    "appends an element, then reads an ID as a Window key",
+    page,
+    ({ window, size }) => {
+      const text = byId(window.document, "t");
+      for (let index = 0; index < size; index++) {
+        text.append(window.document.createElement("i"));
+        if (Reflect.get(window, "r7") === undefined) throw new Error("Expected #r7");
+      }
+      text.replaceChildren();
+    },
+    ({ window }) => window.close(),
+  );
 });

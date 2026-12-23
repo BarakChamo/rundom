@@ -53,9 +53,6 @@ module.exports = {
     prepareGrammarRegistries();
     return require("css-tree");
   },
-  get cssSelect(): typeof import("css-select") {
-    return require("css-select");
-  },
   get cssColor(): typeof import("@asamuzakjp/css-color") {
     return require("@asamuzakjp/css-color");
   },

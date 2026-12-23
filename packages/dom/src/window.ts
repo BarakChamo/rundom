@@ -87,7 +87,8 @@ import { performance as monotonicClock } from "node:perf_hooks";
 import { markAsUncloneable } from "node:worker_threads";
 import { blobResource, createBlobURLs } from "./blob-url.js";
 import { createNavigatorPlugins } from "./navigator-plugins.js";
-import { createXPath } from "./xpath.js";
+import type { XPathTree } from "./xpath-engine.js";
+import { createXPath, type XPathNSResolver } from "./xpath.js";
 import { createFileReader } from "./file-reader.js";
 import { createFileLists } from "./file-list.js";
 import {
@@ -96,14 +97,9 @@ import {
   type XHRTransport,
   type SynchronousXHRTransport,
 } from "./xhr.js";
-import { validPseudoSelectorList } from "./css-reference.js";
-import { parseDirectSelector } from "./selector-parser.js";
-import {
-  compileSelector,
-  hasClass,
-  simpleSubjectAttribute,
-  simpleTypeMatcher,
-} from "./selectors.js";
+import { hasClass, simpleSubjectAttribute, simpleTypeMatcher } from "./selectors.js";
+import { compileSelector } from "./selector-matcher.js";
+import { shadowHosts, shadowRoots } from "./shadow-trees.js";
 import { forgetSelectorSignature } from "./selector-signature.js";
 import { parseLiteralDocument } from "./inactive-parser.js";
 import { firstStrongDirection } from "./text-direction.js";
@@ -380,22 +376,6 @@ function validElementName(name: string): boolean {
     name,
   );
 }
-
-type LegacyXPathError = Error & { code: unknown };
-type LegacyXPathException = {
-  (code?: unknown, message?: string): LegacyXPathError;
-  new (code?: unknown, message?: string): LegacyXPathError;
-  INVALID_EXPRESSION_ERR: 51;
-  TYPE_ERR: 52;
-};
-
-// Pinned jsdom exposes a callable factory that returns an ordinary Error.
-const XPathException = Object.assign(
-  function XPathException(code?: unknown, message?: string): LegacyXPathError {
-    return Object.assign(new Error(message), { name: "XPathException", code });
-  },
-  { INVALID_EXPRESSION_ERR: 51, TYPE_ERR: 52 } as const,
-) as LegacyXPathException;
 
 function validAttributeName(name: string): boolean {
   return name.length > 0 && !/[\0\t\n\f\r /=>]/u.test(name);
@@ -1611,8 +1591,6 @@ for (const property of ariaStringProperties) {
     },
   };
 }
-const shadowHosts = new WeakMap<Raw.Node, Raw.Element>();
-const shadowRoots = new WeakMap<Raw.Element, Raw.DocumentFragment>();
 type ShadowSettings = {
   mode: "open" | "closed";
   delegatesFocus: boolean;
@@ -2568,8 +2546,7 @@ function finalizeWindowInterfaces(window: object, nodePrototype: object, vm: boo
   const hidden: string[] = [];
   const tagged: string[] = [];
   for (const name of Object.getOwnPropertyNames(window)) {
-    // The historical XPath error factory is enumerable in pinned jsdom.
-    if (name === "XPathException" || !/^[A-Z]/.test(name)) continue;
+    if (!/^[A-Z]/.test(name)) continue;
     const descriptor = Object.getOwnPropertyDescriptor(window, name);
     if (descriptor?.enumerable) {
       hidden.push(name);
@@ -3013,6 +2990,29 @@ function buildWindow(
       if (select) selectMembers(select);
       return optionSelected(node);
     },
+    unchecked: (node: Raw.Element) =>
+      (isInput(node) && /^(?:checkbox|radio)$/.test(inputType(node)) && !checkedness(node)) ||
+      (node.namespaceURI === html.NS.HTML &&
+        elementLocalName(node) === "option" &&
+        !statePseudos.checked(node)),
+    muted: (node: Raw.Element) => isMedia(node) && (wrapElement(node) as HTMLMediaElement).muted,
+    blank: (node: Raw.Element) => {
+      if (isInput(node)) {
+        const type = inputType(node);
+        if (/^(?:button|image|reset|submit)$/.test(type)) return false;
+        return /^(?:checkbox|radio)$/.test(type) ? !checkedness(node) : inputValue(node) === "";
+      }
+      if (node.namespaceURI !== html.NS.HTML) return false;
+      if (node.tagName === "textarea") return textareaValue(node) === "";
+      return (
+        node.tagName === "select" && (wrapElement(node) as HTMLSelectElement).selectedIndex === -1
+      );
+    },
+    // Media never plays, so every media element stays paused.
+    paused: isMedia,
+    "has-slotted": (node: Raw.Element) => isSlot(node) && flattenedSlotMembers(node).length > 0,
+    "user-valid": (node: Raw.Element) => userValidated.has(node) && matchesValidity(node, true),
+    "user-invalid": (node: Raw.Element) => userValidated.has(node) && matchesValidity(node, false),
     "run-dom-direction-ltr": (node: Raw.Element) => directionality(node) === "ltr",
     "run-dom-direction-rtl": (node: Raw.Element) => directionality(node) === "rtl",
     "run-dom-heading": (node: Raw.Element) => headingLevel(node) !== 0,
@@ -4298,12 +4298,6 @@ function buildWindow(
         ...(kind === "quirks" ? { quirks: true } : {}),
       });
     // Untrusted selectors cannot grow retained strings without a fixed bound.
-    if (
-      /(?:^|[^\\]):(?:host|state|not|constructor|has)\b|::(?:slotted|part)\b/i.test(query) &&
-      !parseDirectSelector(selector) &&
-      !validPseudoSelectorList(query)
-    )
-      throw new DOMException("Invalid selector", "SyntaxError");
     if (selector.length <= 4096 && (!dependsOnScope || scope)) {
       if (cache.size >= 256) cache.clear();
       cache.set(selector, compiled);
@@ -5336,7 +5330,6 @@ function buildWindow(
       DOCUMENT_POSITION_FOLLOWING: following,
       DOCUMENT_POSITION_CONTAINS: contains,
       DOCUMENT_POSITION_CONTAINED_BY: contained,
-      DOCUMENT_POSITION_DISCONNECTED: disconnected,
       DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: specific,
     } = Node;
     const leftAttr = attrRecords?.get(reference);
@@ -5353,8 +5346,28 @@ function buildWindow(
       );
     }
 
-    const leftPath = positionPath(leftOwner ?? left);
-    const rightPath = positionPath(rightOwner ?? right);
+    const leftNode = leftOwner ?? left;
+    const rightNode = rightOwner ?? right;
+    if (leftNode === rightNode) return leftAttr ? contains | preceding : contained | following;
+    // An attribute contains nothing, so its element's containment does not carry over.
+    return (
+      compareRecordPosition(leftNode, rightNode) &
+      ~((leftAttr ? contained : 0) | (rightAttr ? contains : 0))
+    );
+  }
+
+  /** `compareDocumentPosition` for two different records, neither of them an attribute's. */
+  function compareRecordPosition(left: Raw.Node, right: Raw.Node): number {
+    const {
+      DOCUMENT_POSITION_PRECEDING: preceding,
+      DOCUMENT_POSITION_FOLLOWING: following,
+      DOCUMENT_POSITION_CONTAINS: contains,
+      DOCUMENT_POSITION_CONTAINED_BY: contained,
+      DOCUMENT_POSITION_DISCONNECTED: disconnected,
+      DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: specific,
+    } = Node;
+    const leftPath = positionPath(left);
+    const rightPath = positionPath(right);
     const leftRoot = leftPath.at(-1) ?? left;
     const rightRoot = rightPath.at(-1) ?? right;
     if (leftRoot !== rightRoot) {
@@ -5362,24 +5375,24 @@ function buildWindow(
       return disconnected | specific | (earlier ? following : preceding);
     }
 
-    while (leftPath.length && rightPath.length && leftPath.at(-1) === rightPath.at(-1)) {
-      leftPath.pop();
-      rightPath.pop();
+    let leftDepth = leftPath.length - 1;
+    let rightDepth = rightPath.length - 1;
+    while (leftDepth >= 0 && rightDepth >= 0 && leftPath[leftDepth] === rightPath[rightDepth]) {
+      leftDepth--;
+      rightDepth--;
     }
-    if (!leftPath.length && !rightPath.length)
-      return leftAttr ? contains | preceding : contained | following;
-    if (!leftPath.length) return leftAttr ? following : contained | following;
-    if (!rightPath.length) return rightAttr ? preceding : contains | preceding;
+    if (leftDepth < 0) return contained | following;
+    if (rightDepth < 0) return contains | preceding;
 
-    const leftBranch = leftPath.at(-1);
-    const rightBranch = rightPath.at(-1);
-    const owner = leftBranch && treeParent(leftBranch, false);
-    if (!owner) throw new Error("Diverging branches must have a shared parent");
-    for (const child of owner.childNodes) {
-      if (child === leftBranch) return following;
-      if (child === rightBranch) return preceding;
-    }
-    throw new Error("Parent must contain a diverging branch");
+    const leftBranch = leftPath[leftDepth];
+    const rightBranch = rightPath[rightDepth];
+    const siblings = leftPath[leftDepth + 1];
+    if (!leftBranch || !rightBranch || !siblings || !("childNodes" in siblings))
+      throw new Error("Diverging branches must have a shared parent");
+    return positionOf(siblings.childNodes, leftBranch as Raw.ChildNode) <
+      positionOf(siblings.childNodes, rightBranch as Raw.ChildNode)
+      ? following
+      : preceding;
   }
 
   function namespaceContext(handle: Node): Raw.Element | null {
@@ -10726,6 +10739,9 @@ function buildWindow(
     return ownedFormControls(form, validationElements, true);
   }
 
+  /** Controls whose user validity is on: a form submission turns it on and a reset off. */
+  const userValidated = new WeakSet<Raw.Element>();
+
   function matchesValidity(node: Raw.Element, valid: boolean): boolean {
     if (node.namespaceURI !== html.NS.HTML) return false;
     if (node.tagName === "form") {
@@ -11198,6 +11214,10 @@ function buildWindow(
         : undefined;
   }
 
+  function isMedia(node: Raw.Element): boolean {
+    return node.namespaceURI === html.NS.HTML && /^(?:audio|video)$/.test(elementLocalName(node));
+  }
+
   function containedTextDirection(node: Raw.Element, assigned = false): "ltr" | "rtl" | null {
     const pending: Raw.Node[] = [
       ...(assigned ? slotMembers(node, true) : node.childNodes),
@@ -11213,10 +11233,10 @@ function buildWindow(
       } else if (tree.isElementNode(child)) {
         const name = elementLocalName(child);
         const htmlChild = child.namespaceURI === html.NS.HTML;
-        const dir = asciiLower(attribute(child, "dir") ?? "");
         if (
-          (htmlChild && /^(?:bdi|script|style|textarea)$/.test(name)) ||
-          /^(?:ltr|rtl|auto)$/.test(dir)
+          htmlChild &&
+          (/^(?:bdi|script|style|textarea)$/.test(name) ||
+            /^(?:ltr|rtl|auto)$/i.test(attribute(child, "dir") ?? ""))
         )
           continue;
         if (isSlot(child) && shadowHosts.has(treeRoot(child))) {
@@ -16118,6 +16138,31 @@ function buildWindow(
     const match = documentElementWithID(id);
     return match ? wrapElement(match) : null;
   }
+  function createDocumentIdIndex(): Map<string, Raw.Element | null> {
+    const index = new Map<string, Raw.Element | null>();
+    const pending = documentIdStack;
+    pushElementChildren(pending, source.childNodes);
+    // Bulk index construction shares the lookup's ordinary tree order without per-node yields.
+    while (pending.length) {
+      const node = pending.pop();
+      if (!node) continue;
+      const key = ownIdAttribute(node);
+      if (key) {
+        if (index.has(key)) (sharedDocumentIds ??= new Set()).add(key);
+        else index.set(key, node);
+      }
+      if (skipPackedText && packedLeafText(node) !== undefined) continue;
+      pushElementChildren(pending, node.childNodes);
+    }
+    return index;
+  }
+  /** The only holder of `id` in the document, null without one, undefined when it may be shared. */
+  function soleDocumentElementWithID(id: string): Raw.Element | null | undefined {
+    const holder = documentElementWithID(id);
+    if (!holder) return null;
+    documentIdIndex ??= createDocumentIdIndex();
+    return sharedDocumentIds?.has(id) ? undefined : holder;
+  }
   /** The first element in the Window's own document with `id`, in tree order, through the id index. */
   function documentElementWithID(id: string): Raw.Element | null {
     if (!id) return null;
@@ -16140,22 +16185,7 @@ function buildWindow(
         return early;
       }
       earlyDocumentId = undefined;
-      const index = new Map<string, Raw.Element | null>();
-      const pending = documentIdStack;
-      pushElementChildren(pending, source.childNodes);
-      // Bulk index construction shares the lookup's ordinary tree order without per-node yields.
-      while (pending.length) {
-        const node = pending.pop();
-        if (!node) continue;
-        const key = ownIdAttribute(node);
-        if (key) {
-          if (index.has(key)) (sharedDocumentIds ??= new Set()).add(key);
-          else index.set(key, node);
-        }
-        if (skipPackedText && packedLeafText(node) !== undefined) continue;
-        pushElementChildren(pending, node.childNodes);
-      }
-      documentIdIndex = index;
+      documentIdIndex = createDocumentIdIndex();
     }
     if (dirtyDocumentIds?.delete(id)) {
       const match = firstAttributeInOrdinaryTree({ root: source, name: id, skipPackedText });
@@ -18187,61 +18217,106 @@ function buildWindow(
     return () => state.value;
   }
 
-  function xpathXMLLanguage(node: Node): string | null {
-    const owner = attrOwners?.get(node);
-    let current: Raw.Node | null = owner ?? raw(node);
-    // Parent links are acyclic and stop at the document or fragment boundary.
-    while (current) {
-      if (tree.isElementNode(current)) {
-        const language = findAttributeNS(current, html.NS.XML, "lang");
-        if (language) return language.value;
-      }
-      current = "parentNode" in current ? current.parentNode : null;
-    }
-    return null;
+  // An attribute's record is the placeholder comment its Attr wrapper owns, so every operation
+  // that can meet an attribute asks for its Attr first.
+  function xpathAttribute(node: Raw.Node): AttributeRecord | undefined {
+    const handle = attrRecords && tree.isCommentNode(node) ? wrappers.get(node) : undefined;
+    return handle && attrRecords?.get(handle as Node);
   }
 
-  let xpathBinding: ReturnType<typeof createXPath<Node>> | undefined;
+  function* reverseInclusiveDescendants(node: Raw.Node): Generator<Raw.Node> {
+    if ("childNodes" in node) {
+      for (let index = node.childNodes.length - 1; index >= 0; index--) {
+        const child = node.childNodes[index];
+        if (child) yield* reverseInclusiveDescendants(child);
+      }
+    }
+    yield node;
+  }
+
+  function xpathSibling(node: Raw.Node, offset: 1 | -1): Raw.Node | null {
+    if (!("parentNode" in node) || !node.parentNode) return null;
+    return siblingAt(node.parentNode.childNodes, node, offset) ?? null;
+  }
+
+  const xpathTree: XPathTree<Raw.Node> = {
+    nodeType(node) {
+      if (tree.isElementNode(node)) return 1;
+      if (tree.isTextNode(node)) return 3;
+      if (tree.isCommentNode(node)) {
+        const special = xmlSpecial(node);
+        if (special) return special.kind === "cdata" ? 4 : 7;
+        return xpathAttribute(node) ? 2 : 8;
+      }
+      if (tree.isDocumentTypeNode(node)) return 10;
+      return isDocumentRecord(node) ? 9 : 11;
+    },
+    nodeValue: (node) =>
+      tree.isTextNode(node)
+        ? node.value
+        : tree.isCommentNode(node)
+          ? (xpathAttribute(node)?.value ?? node.data)
+          : "",
+    localName: (node) =>
+      tree.isElementNode(node) ? elementLocalName(node) : (xpathAttribute(node)?.name ?? ""),
+    namespaceURI: (node) =>
+      (tree.isElementNode(node) ? node.namespaceURI : xpathAttribute(node)?.namespace) || null,
+    prefix(node) {
+      if (!tree.isElementNode(node)) return xpathAttribute(node)?.prefix || null;
+      return rawElementPrefix(node);
+    },
+    target(node) {
+      const special = tree.isCommentNode(node) ? xmlSpecial(node) : undefined;
+      return special?.kind === "instruction" ? special.target : "";
+    },
+    parentNode: (node) => ("parentNode" in node ? node.parentNode : null),
+    firstChild: (node) => ("childNodes" in node ? (node.childNodes[0] ?? null) : null),
+    nextSibling: (node) => xpathSibling(node, 1),
+    previousSibling: (node) => xpathSibling(node, -1),
+    descendants: (node) => ("childNodes" in node ? descendants(node) : []),
+    reverseInclusiveDescendants,
+    getRootNode: (node) => treeRoot(node),
+    compareTreePosition: compareRecordPosition,
+    attributes(node) {
+      if (!tree.isElementNode(node)) return [];
+      const owner = wrapElement(node);
+      return node.attrs.map((attr) => raw(wrapAttribute(attr, owner)));
+    },
+    ownerElement(node) {
+      const handle = wrappers.get(node);
+      return (handle && attrOwners?.get(handle as Node)) ?? null;
+    },
+    isHTMLDocument: (node) => !xmlDocumentFor(xpathTree.ownerElement(node) ?? node),
+    getElementById(node, id) {
+      const start = xpathTree.ownerElement(node) ?? node;
+      const root = treeRoot(start);
+      const scope = shadowHosts.has(root) && "childNodes" in root ? root : actualOwnerRecord(start);
+      const found = scope === source ? findDocumentElementById(id) : findElementById(scope, id);
+      return found && raw(found);
+    },
+  };
+
+  let xpathBinding: ReturnType<typeof createXPath<Node, Raw.Node>> | undefined;
   function xpath() {
-    return (xpathBinding ??= exposeInterfaces(
-      createXPath<Node>({
-        Exception: DOMException,
-        isNode: (node): node is Node =>
-          typeof node === "object" && node !== null && records.has(node),
-        isHTML: (node) => !xmlDocumentFor(raw(node)),
-        reportResolverError: (resolver, error) =>
-          reportCallbackException(resolver, error, reportRuntimeError),
-        makeTypeError(message) {
-          const Exception: TypeErrorConstructor = Reflect.get(window, "TypeError") ?? TypeError;
-          return new Exception(message);
-        },
-        nodeName(node) {
-          const attr = attrRecords?.get(node);
-          if (attr) {
-            return {
-              namespace: attr.namespace || null,
-              localName: attr.name,
-              attribute: true,
-              htmlOwner: attrOwners?.get(node)?.namespaceURI === html.NS.HTML,
-            };
-          }
-          const record = nodeRecord(node)?.node;
-          if (!record || !tree.isElementNode(record)) return undefined;
-          return {
-            namespace: record.namespaceURI || null,
-            localName: elementLocalName(record),
-            attribute: false,
-            htmlOwner: record.namespaceURI === html.NS.HTML,
-          };
-        },
-        shadowRoot(node) {
-          const root = treeRoot(attrOwners?.get(node) ?? raw(node));
-          return shadowHosts.has(root) ? wrap(root) : undefined;
-        },
-        xmlLanguage: xpathXMLLanguage,
-        observeVersion: (node) => observeXPathVersion(actualOwnerRecord(raw(node))),
-      }),
-    ));
+    if (xpathBinding) return xpathBinding;
+    xpathBinding = createXPath<Node, Raw.Node>({
+      Exception: DOMException,
+      tree: xpathTree,
+      record: raw,
+      wrap,
+      isNode: (node): node is Node =>
+        typeof node === "object" && node !== null && records.has(node),
+      reportResolverError: (resolver, error) =>
+        reportCallbackException(resolver, error, reportRuntimeError),
+      makeTypeError(message) {
+        const Exception: TypeErrorConstructor = Reflect.get(window, "TypeError") ?? TypeError;
+        return new Exception(message);
+      },
+      observeVersion: (node) => observeXPathVersion(actualOwnerRecord(raw(node))),
+    });
+    const { XPathEvaluator, XPathExpression, XPathResult } = xpathBinding;
+    exposeInterfaces({ XPathEvaluator, XPathExpression, XPathResult });
+    return xpathBinding;
   }
 
   function documentNamedWrapper(target: Node, owner: Raw.Document): Node {
@@ -18378,23 +18453,37 @@ function buildWindow(
         if (root) updateFocus(wrapElement(root), true);
       }
     }
-    createExpression(
-      ...args: Parameters<
-        InstanceType<ReturnType<typeof xpath>["XPathEvaluator"]>["createExpression"]
-      >
-    ) {
+    // Defaulted parameters keep each operation's `length` at its required argument count.
+    createExpression(expression: string, resolver: XPathNSResolver | null = null) {
       raw(this);
-      return new (xpath().XPathEvaluator)().createExpression(...args);
+      return xpath().operations.createExpression(
+        "Document",
+        arguments.length,
+        expression,
+        resolver,
+      );
     }
     createNSResolver(node: Node): Node {
       raw(this);
-      return new (xpath().XPathEvaluator)().createNSResolver(node);
+      return xpath().operations.createNSResolver("Document", arguments.length, node);
     }
     evaluate(
-      ...args: Parameters<InstanceType<ReturnType<typeof xpath>["XPathEvaluator"]>["evaluate"]>
+      expression: string,
+      contextNode: Node,
+      resolver: XPathNSResolver | null = null,
+      type = 0,
+      result: InstanceType<ReturnType<typeof xpath>["XPathResult"]> | null = null,
     ) {
       raw(this);
-      return new (xpath().XPathEvaluator)().evaluate(...args);
+      return xpath().operations.evaluate(
+        "Document",
+        arguments.length,
+        expression,
+        contextNode,
+        resolver,
+        type,
+        result,
+      );
     }
     #detachedMarkup: string | undefined;
 
@@ -21064,7 +21153,6 @@ function buildWindow(
     get XPathResult() {
       return xpath().XPathResult;
     }
-    readonly XPathException = XPathException;
     get Plugin() {
       return navigatorPlugins().Plugin;
     }
@@ -21462,13 +21550,13 @@ function buildWindow(
     let walkedNames: Set<string> | undefined;
     function named(name: string): WeakRef<Raw.Element>[] | undefined {
       if (indexedRevision !== revision) {
-        // A text or unnamed structure edit leaves misses provable without walking the document.
-        if (
-          indexedNamedRevision === namedRevision &&
-          !walkedNames?.has(name) &&
-          documentElementWithID(name) === null
-        )
-          return undefined;
+        // A text or unnamed structure edit leaves an id's only holder, or its absence, provable
+        // without walking the document.
+        if (indexedNamedRevision === namedRevision && !walkedNames?.has(name)) {
+          const holder = soleDocumentElementWithID(name);
+          if (holder === null) return undefined;
+          if (holder?.namespaceURI === html.NS.HTML) return [new WeakRef(holder)];
+        }
         index = undefined;
         walkedNames = undefined;
         for (const node of descendants(source)) {
@@ -21623,7 +21711,7 @@ function buildWindow(
     const descriptor = Object.getOwnPropertyDescriptor(windowMembers, name);
     if (!descriptor) continue;
     const isInterface = /^[A-Z]/.test(name);
-    descriptor.enumerable = name === "XPathException" || !isInterface;
+    descriptor.enumerable = !isInterface;
     // jsdom's interface objects are writable data properties, and test setups
     // replace them; a lazily created one becomes that on its first assignment.
     if (isInterface && descriptor.get && !descriptor.set) {

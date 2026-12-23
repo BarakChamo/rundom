@@ -33,7 +33,6 @@
     "@exodus/bytes": "1.16.0",
     "bidi-js": "1.1.0",
     "character-entities": "2.0.2",
-    "css-select": "7.0.0",
     "css-tree": "3.2.1",
     "cssstyle": "6.2.0",
     "html-encoding-sniffer": "7.0.0",
@@ -41,8 +40,7 @@
     "rundom-css-reference": "npm:jsdom@31.3.0",
     "saxes": "6.0.0",
     "w3c-xmlserializer": "6.0.0",
-    "whatwg-url": "17.3.2",
-    "xpath": "0.0.35"
+    "whatwg-url": "17.3.2"
   },
   "devDependencies": {
     "@types/css-tree": "2.3.11",

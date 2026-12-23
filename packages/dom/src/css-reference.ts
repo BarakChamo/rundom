@@ -8,7 +8,7 @@ import {
   directShorthand,
   directSpecifiedValue,
 } from "./css-direct-values.js";
-import { canonicalDirectSelector } from "./selector-parser.js";
+import type { ComplexSelector } from "./selector-matcher.js";
 
 const require = createRequire(import.meta.url);
 type Property = { initial?: string | null; inherited?: boolean };
@@ -481,33 +481,78 @@ export function parseContainerConditions(
 }
 
 /**
- * Returns the reference serialization of a selector list, or undefined when it is invalid.
- * Lists in the direct grammar are serialized without loading the reference engine.
+ * Whether a selector list is invalid for a -moz-, -ms- or -o- pseudo, which the reference grammar
+ * never defines. False when a forgiving list, escape, string or comment needs the full grammar.
  */
-// A -moz-, -ms- or -o- pseudo, which the reference grammar never defines; outside forgiving
-// lists (and escapes, strings and comments) it makes the whole list invalid.
-const undefinedVendorPseudo = /:(?:-moz-|-ms-|-o-)/i;
-
-export function canonicalSelectorList(
-  text: string,
-  namespaces?: ReadonlyMap<string, string>,
-): string | undefined {
-  if (undefinedVendorPseudo.test(text) && !/[(\\"'/]/.test(text)) return undefined;
-  return (
-    (namespaces?.size ? undefined : canonicalDirectSelector(text)) ??
-    referenceSelectorList(text, namespaces)
-  );
+export function hasUndefinedVendorPseudo(text: string): boolean {
+  return /:(?:-moz-|-ms-|-o-)/i.test(text) && !/[(\\"'/]/.test(text);
 }
 
-const canonicalSelectors = new Map<string, string | null>();
-/** Serializes a selector list through the pinned reference grammar. */
-export function referenceSelectorList(
+const parsedSelectors = new Map<string, readonly ComplexSelector[] | null>();
+/** Parses selectors with the reference grammar into its syntax tree; undefined when invalid. */
+export function parseReferenceSelectors(
   text: string,
   namespaces?: ReadonlyMap<string, string>,
-): string | undefined {
-  const shared = !namespaces?.size && text.length <= 1024;
-  const cached = shared ? canonicalSelectors.get(text) : undefined;
-  if (cached !== undefined) return cached ?? undefined;
+  relative = false,
+): readonly ComplexSelector[] | undefined {
+  // A query asks for its candidates, its dependencies and its predicate in turn.
+  const shared = !relative && !namespaces?.size && text.length <= 1024;
+  const known = shared ? parsedSelectors.get(text) : undefined;
+  if (known !== undefined) return known ?? undefined;
+  const parsed = parseSelectorGrammar(
+    text,
+    relative ? "<relative-selector-list>" : "<selector-list>",
+    ["@style"],
+    namespaces,
+  );
+  const selectors = Array.isArray(parsed) ? (parsed as readonly ComplexSelector[]) : undefined;
+  if (shared) {
+    if (parsedSelectors.size >= 128) parsedSelectors.clear();
+    parsedSelectors.set(text, selectors ?? null);
+  }
+  return selectors;
+}
+
+/** The parsed selectors of `@scope (start) to (end)` or of `@import`'s `scope()`. */
+export type ScopeSelectors = {
+  readonly start?: readonly ComplexSelector[];
+  readonly end?: readonly ComplexSelector[];
+};
+
+/**
+ * Parses the prelude of an `@scope` rule, or returns undefined when it is invalid. Inside a style
+ * or scope rule, `nesting`, its start is relative to that rule.
+ */
+export function parseScopeBoundaries(
+  text: string,
+  namespaces?: ReadonlyMap<string, string>,
+  nesting?: "style" | "scope",
+): ScopeSelectors | undefined {
+  type Block = { readonly value: readonly ComplexSelector[] };
+  const rules = nesting ? [`@${nesting}`, "@scope"] : ["@scope"];
+  const parsed = parseSelectorGrammar(text, "<scope-boundaries>?", rules, namespaces);
+  const {
+    isFailure,
+    isOmitted,
+  }: {
+    isFailure(value: unknown): boolean;
+    isOmitted(value: unknown): boolean;
+  } = require("rundom-css-reference/lib/jsdom/living/css/values/value.js");
+  if (isFailure(parsed)) return undefined;
+  if (isOmitted(parsed)) return {};
+  const [start, end] = parsed as readonly [Block, readonly [unknown, Block]];
+  return {
+    ...(!isOmitted(start) && { start: start.value }),
+    ...(!isOmitted(end) && { end: end[1].value }),
+  };
+}
+
+function parseSelectorGrammar(
+  text: string,
+  grammar: string,
+  rules: readonly string[],
+  namespaces: ReadonlyMap<string, string> | undefined,
+): unknown {
   const {
     parseGrammar,
   }: {
@@ -516,31 +561,28 @@ export function referenceSelectorList(
   const {
     createVirtualContext,
   }: {
-    createVirtualContext(global: object, name: string): { namespaces: Map<string, string> };
+    createVirtualContext(
+      global: object,
+      names: readonly string[],
+    ): { namespaces: Map<string, string> };
   } = require("rundom-css-reference/lib/jsdom/living/css/parse/context.js");
-  const context = createVirtualContext(globalThis, "@style");
+  const context = createVirtualContext(globalThis, rules);
   if (namespaces) for (const [prefix, uri] of namespaces) context.namespaces.set(prefix, uri);
-  const parsed = parseGrammar(text, "<selector-list>", context);
+  return parseGrammar(text, grammar, context);
+}
+
+/** Serializes parsed selectors as CSSOM does. */
+export function serializeReferenceSelectors(
+  selectors: readonly ComplexSelector[],
+  namespaces?: ReadonlyMap<string, string>,
+): string {
   const {
     serializeNativeSelector,
   }: {
-    serializeNativeSelector(value: unknown, context: object): string;
+    serializeNativeSelector(value: ComplexSelector, context: object): string;
   } = require("rundom-css-reference/lib/jsdom/living/css/utils/serialize-selectors.js");
-  const result = Array.isArray(parsed)
-    ? serializeNativeSelector(parsed, { selectorNamespaces: context.namespaces })
-    : undefined;
-  if (shared) {
-    if (canonicalSelectors.size >= 256) canonicalSelectors.clear();
-    canonicalSelectors.set(text, result ?? null);
-  }
-  return result;
-}
-
-export function validPseudoSelectorList(
-  text: string,
-  namespaces?: ReadonlyMap<string, string>,
-): boolean {
-  return canonicalSelectorList(text, namespaces) !== undefined;
+  const context = { selectorNamespaces: namespaces ?? new Map<string, string>() };
+  return selectors.map((selector) => serializeNativeSelector(selector, context)).join(", ");
 }
 
 /** Position-area resolves axes without element or layout inputs. */

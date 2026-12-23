@@ -13,7 +13,6 @@ window [[Prototype]]=Window.prototype
   StorageEvent: data -cw fn("StorageEvent",1,own)
   ErrorEvent: data -cw fn("ErrorEvent",2,own)
   postMessage: data ecw fn("postMessage",2,own)
-  XPathException: data ecw fn("",2,shared)
   Navigator: data -cw fn("Navigator",1,own)
   queueMicrotask: data ecw fn("queueMicrotask",1,own)
   setTimeout: data ecw fn("setTimeout",1,own)
@@ -2777,9 +2776,9 @@ Document [[Prototype]]=Node
 Document.prototype [[Prototype]]=Node.prototype
   constructor: data -cw fn("Document",1,own)
   designMode: accessor ec get=fn("get designMode",0,own) set=fn("set designMode",1,own)
-  createExpression: data ecw fn("createExpression",0,own)
+  createExpression: data ecw fn("createExpression",1,own)
   createNSResolver: data ecw fn("createNSResolver",1,own)
-  evaluate: data ecw fn("evaluate",0,own)
+  evaluate: data ecw fn("evaluate",2,own)
   images: accessor ec get=fn("get images",0,own) set=-
   scripts: accessor ec get=fn("get scripts",0,own) set=-
   embeds: accessor ec get=fn("get embeds",0,own) set=-

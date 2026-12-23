@@ -127,19 +127,21 @@ const canonicalPseudoElements = new Set([
   "file-selector-button",
 ]);
 const legacyPseudoElements = new Set(["before", "after", "first-line", "first-letter"]);
-const canonicalCache = new Map<string, string | null>();
+type CanonicalSelector = { readonly selector: DirectSelector; readonly text: string };
+const canonicalCache = new Map<string, CanonicalSelector | null>();
 
 /**
- * Serializes a selector list exactly as the pinned reference grammar does, or returns undefined
- * when the list is outside the direct grammar (extended with user-action pseudo-classes and
- * trailing pseudo-elements). Any list this accepts is valid in the reference grammar.
+ * Parses a selector list in the direct grammar extended with user-action pseudo-classes and
+ * trailing pseudo-elements (whose names keep a leading colon), and serializes it exactly as the
+ * pinned reference grammar does. Any list this accepts is valid in the reference grammar.
  */
-export function canonicalDirectSelector(text: string): string | undefined {
+export function parseCanonicalSelector(text: string): CanonicalSelector | undefined {
   if (text.length > 4096) return undefined;
   const known = canonicalCache.get(text);
   if (known !== undefined) return known ?? undefined;
-  const parsed = outsideGrammar.test(text) ? undefined : parseText(text, true);
-  const result = parsed && serializeList(parsed.list);
+  const selector = outsideGrammar.test(text) ? undefined : parseText(text, true);
+  const serialized = selector && serializeList(selector.list);
+  const result = selector && serialized !== undefined ? { selector, text: serialized } : undefined;
   if (canonicalCache.size >= 256) canonicalCache.clear();
   canonicalCache.set(text, result ?? null);
   return result;

@@ -70,6 +70,8 @@ const modules: Record<string, () => unknown> = {
     require("rundom-css-reference/lib/jsdom/living/css/match/support.js"),
   "lib/jsdom/living/css/parse/context.js": () =>
     require("rundom-css-reference/lib/jsdom/living/css/parse/context.js"),
+  "lib/jsdom/living/css/parse/language.js": () =>
+    require("rundom-css-reference/lib/jsdom/living/css/parse/language.js"),
   "lib/jsdom/living/css/parse/parser.js": () =>
     require("rundom-css-reference/lib/jsdom/living/css/parse/parser.js"),
   "lib/jsdom/living/css/parse/registration.js": () =>
@@ -90,6 +92,8 @@ const modules: Record<string, () => unknown> = {
     require("rundom-css-reference/lib/jsdom/living/css/utils/resolve-color.js"),
   "lib/jsdom/living/css/utils/selector-specificity.js": () =>
     require("rundom-css-reference/lib/jsdom/living/css/utils/selector-specificity.js"),
+  "lib/jsdom/living/css/utils/selector-syntax.js": () =>
+    require("rundom-css-reference/lib/jsdom/living/css/utils/selector-syntax.js"),
   "lib/jsdom/living/css/utils/serialize-selectors.js": () =>
     require("rundom-css-reference/lib/jsdom/living/css/utils/serialize-selectors.js"),
   "lib/jsdom/living/css/utils/style.js": () =>

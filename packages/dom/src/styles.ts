@@ -5,11 +5,14 @@ import {
   createDescriptorRuleParser,
   type PositionTry,
   bindCSSWrapper,
-  canonicalSelectorList,
+  hasUndefinedVendorPseudo,
+  parseReferenceSelectors,
+  parseScopeBoundaries,
+  serializeReferenceSelectors,
+  type ScopeSelectors,
   grammarLonghands,
   importResource,
   parseContainerConditions,
-  validPseudoSelectorList,
   type FunctionRuleData,
   type BoundRule,
   type FontFaceData,
@@ -65,13 +68,9 @@ import {
   type StyleProperty,
 } from "./css-declaration-view.js";
 type PublicDeclaration = ReturnType<ReturnType<typeof createDeclarationViews>["expose"]>;
-import {
-  hasOnlyDeclarations,
-  parseNestingStyleSheet,
-  normalizeNestingSelector,
-} from "./css-nesting.js";
+import { hasOnlyDeclarations, parseNestingStyleSheet } from "./css-nesting.js";
 import { defaultTreeAdapter as tree, html, type DefaultTreeAdapterTypes as Raw } from "parse5";
-import type { CssNode, Selector, Value, WalkOptionsNoVisit } from "css-tree";
+import type { CssNode, Value, WalkOptionsNoVisit } from "css-tree";
 import { createCSSNamespace, readSupportsCondition } from "./css-supports.js";
 import {
   functionalColorValue,
@@ -80,13 +79,22 @@ import {
   systemColor,
 } from "./css-colors.js";
 import {
-  parseSelectorList,
-  customStateIdentifier,
-  validSelectorCompounds,
-  purePseudoSelector,
-} from "./selector-syntax.js";
-import { compileSelector, compileSimpleSubject, compileTreeSelector } from "./selectors.js";
-import { queryDependsOnTreeOrFocus, queryDependsOnlyOnTree } from "./query-index.js";
+  absoluteSelectors,
+  compileDirectSelectors,
+  compileReferenceSelectors,
+  impliesAnchor,
+  neverMatchesElement,
+  referencePseudos,
+  scopeRootEntries,
+  specificityScore,
+  type ComplexSelector,
+  type SelectorEntry,
+  type SelectorEnvironment,
+} from "./selector-matcher.js";
+import { parseCanonicalSelector } from "./selector-parser.js";
+import { asciiFold, compileSimpleSubject, type StatePseudos } from "./selectors.js";
+import { focusPseudos, treePseudos } from "./query-index.js";
+import { shadowHosts } from "./shadow-trees.js";
 import { elementLocalName, xmlSpecial } from "./xml.js";
 import { createSlotTable } from "./slot-table.js";
 import { missingAliases } from "./css-aliases.js";
@@ -96,13 +104,28 @@ import { parseMediaQuery, sameMediaEnvironment, type MediaEnvironment } from "./
 import { iterateAsArray } from "./interface-members.js";
 
 const require = createRequire(import.meta.url);
-// State pseudo-classes whose answer changes only when a revision does, so frames may certify past
+// Pseudo-classes whose answer changes only when a revision does, so frames may certify past
 // them: pointer and history states never match, and these read only attributes (any write to
 // `disabled`, `href`, `lang`, `readonly`, `required`, `type` or `contenteditable` advances the
 // style revision), the tree, and `designMode`, which advances it too. Checkedness, values,
 // validity, `:defined`, `:target`, `:dir()`, `:open` and `:state()` change without one.
-const revisionedPseudos =
-  /:(?:hover|active|visited|link|any-link|enabled|disabled|required|optional|read-only|read-write|lang\([^()]*\))(?![\w-])/gi;
+const revisionedPseudos = new Set([
+  ...treePseudos,
+  "hover",
+  "active",
+  "visited",
+  "link",
+  "any-link",
+  "enabled",
+  "disabled",
+  "required",
+  "optional",
+  "read-only",
+  "read-write",
+  "lang",
+  "host",
+  "host-context",
+]);
 const arrayValues = Array.prototype.values;
 const setParsedDeclaration = Symbol();
 const storedPropertyValue = Symbol();
@@ -130,24 +153,20 @@ type DeclarationFields = {
 
 const stylesheetInstances = new WeakSet<object>();
 
-type SelectorEntry = {
-  part?: { names: string[]; local: boolean; origin: (node: Raw.Element) => boolean };
-  slot?: (node: Raw.Element, root?: Raw.ParentNode) => boolean;
-  pseudo?: { text: string; match: (node: Raw.Element, root?: Raw.ParentNode) => boolean };
-  match: (node: Raw.Element, root?: Raw.ParentNode) => boolean;
-  specificity: number;
-  hostOnly: boolean;
-  subjectKey?: string;
-  subjectType?: string;
-};
 type RuleSelection = {
   text: string;
-  entries: SelectorEntry[];
+  entries: readonly SelectorEntry[];
+  /** Parsed selectors, kept when the entries depend on more than the text. */
+  syntax?: {
+    readonly selectors: readonly ComplexSelector[];
+    readonly namespaces?: ReadonlyMap<string, string> | undefined;
+  };
+  /** A rule nested in a style rule: its entries exist only once bound to its parent's. */
   containsNesting?: boolean;
-  treeDependent?: boolean;
-  focusDependent?: boolean;
+  /** Matching changes only with a style revision, or, for `focusDependent`, with focus as well. */
+  treeDependent: boolean;
+  focusDependent: boolean;
 };
-type ParsedRuleSelection = { selection: RuleSelection; allMatchable: boolean };
 type DeclarationRule = {
   type: 1 | 5;
   selectorText?: string;
@@ -168,6 +187,7 @@ type ImportCondition = {
   resourceText?: string;
   layerName: string | null;
   supportsText: string | null;
+  scopeText?: string;
   media: string;
 };
 type GroupingRuleView = {
@@ -316,7 +336,8 @@ const unitlessLineHeights = new WeakMap<object, string>();
 const publicLineHeights = new WeakMap<object, string>();
 type QualifiedRule = DeclarationRule &
   GroupingRuleView & { readonly type: 1; selectorText: string };
-type NestingMode = "style" | "scope";
+/** What a nested rule is relative to; `scope-in-style` keeps the at-rule limits of style rules. */
+type NestingMode = "style" | "scope" | "scope-in-style";
 type StyleRule = (
   | MarginData
   | StartingStyleRule
@@ -358,7 +379,12 @@ type Rule =
     }
   | { kind: "nested-declarations"; view: NestedDeclarationsRule & RuleParents }
   | { kind: "declaration"; view: DeclarationRule & RuleParents; selectors: SelectorEntry[] }
-  | { kind: "import"; view: ImportRule & RuleParents; imported?: SheetRecord }
+  | {
+      kind: "import";
+      view: ImportRule & RuleParents;
+      imported?: SheetRecord;
+      scope?: ScopeSource;
+    }
   | { kind: "namespace"; view: NamespaceRule & RuleParents }
   | { kind: "keyframe"; view: KeyframeRule & RuleParents }
   | { kind: "keyframes"; view: KeyframesRule & RuleParents; rules: KeyframeEntry[] }
@@ -386,7 +412,7 @@ type Rule =
       kind: "scope";
       view: ScopeRule & RuleParents;
       rules: Rule[];
-      boundaries?: { parent: RuleSelection | undefined; value: ScopeBoundaries | null };
+      scope: ScopeSource;
     }
   | { kind: "container"; view: ContainerRule & RuleParents; rules: Rule[] }
   | { kind: "supports"; view: SupportsRule & RuleParents; rules: Rule[] };
@@ -501,7 +527,24 @@ function indexedSubjects<T>(index: SubjectIndex<T>, keys: ReadonlySet<string>): 
     .sort((a, b) => a.index - b.index)
     .map(({ value }) => value);
 }
-type ScopeBoundaries = { root: RuleSelection | undefined; limit: RuleSelection | undefined };
+/** The compiled boundaries of an `@scope` rule or a scoped `@import`; a missing start is implicit. */
+type ScopeBoundaries = {
+  start: readonly SelectorEntry[] | undefined;
+  end: readonly SelectorEntry[] | undefined;
+  treeDependent: boolean;
+};
+type ScopeSource = {
+  readonly selectors: ScopeSelectors;
+  readonly namespaces: ReadonlyMap<string, string> | undefined;
+  compiled?: {
+    parent: RuleSelection | undefined;
+    scoped: boolean;
+    quirks: boolean;
+    value: ScopeBoundaries;
+  };
+};
+/** A matched scoping root and its distance above the styled element. */
+type ScopedRoot = { root: Raw.ParentNode; proximity: number };
 type GroupOwner = {
   parse: (
     text: string,
@@ -682,6 +725,27 @@ function outranks(candidate: CascadePriority, incumbent: CascadePriority): boole
   if (candidateDistance !== incumbentDistance) return candidateDistance < incumbentDistance;
   if (candidate.block !== incumbent.block) return (candidate.block ?? 0) > (incumbent.block ?? 0);
   return (candidate.order ?? 0) > (incumbent.order ?? 0);
+}
+
+/** Whether the `revert`, `revert-layer` or `revert-rule` winner takes `candidate` out of the cascade. */
+function rollbackRemoves(
+  rollback: CascadePriority & { value: string },
+  candidate: CascadePriority,
+): boolean {
+  if (candidate === rollback) return true;
+  const keyword = rollback.value.toLowerCase();
+  if (keyword === "revert") return candidate.context > -1;
+  if (keyword === "revert-rule")
+    return rollback.block !== undefined && candidate.block === rollback.block;
+  if (candidate.context < 0) return false;
+  const sameContext =
+    (candidate.context === 0 || candidate.context === 3) ===
+    (rollback.context === 0 || rollback.context === 3);
+  if (!sameContext) return false;
+  if (rollback.layerIndex === Infinity) return candidate.layerIndex === Infinity;
+  // Important rollback removes the current layer and every normal/important
+  // declaration between its two levels in the cascade, including inline normals.
+  return (candidate.layerIndex ?? Infinity) >= (rollback.layerIndex ?? Infinity);
 }
 
 function physicalBorderSides(writingMode: string, rtl: boolean): readonly string[] {
@@ -3780,6 +3844,7 @@ function createRuleInterfaces(
       ];
       if (this.layerName !== null)
         parts.push(this.layerName ? `layer(${this.layerName})` : "layer");
+      if (this.#condition.scopeText !== undefined) parts.push(this.#condition.scopeText);
       if (this.supportsText !== null) parts.push(`supports(${this.supportsText})`);
       if (this.media.mediaText) parts.push(this.media.mediaText);
       return parts.join(" ") + ";";
@@ -3819,18 +3884,23 @@ function createRuleInterfaces(
         if (
           ordinary.rules.length === 1 &&
           entry &&
-          !["media", "supports", "container", "scope", "layer-block"].includes(entry.kind)
+          (mode === "scope"
+            ? ["import", "namespace"].includes(entry.kind)
+            : ![
+                "media",
+                "supports",
+                "container",
+                "scope",
+                "starting-style",
+                "layer-block",
+              ].includes(entry.kind))
         )
           throw new Exception(
             "This at-rule is not allowed inside a style rule",
             "HierarchyRequestError",
           );
       }
-      const parsed = group.owner.parse(
-        text,
-        group.owner.namespaces(sheet),
-        group.owner.nesting(this),
-      );
+      const parsed = group.owner.parse(text, group.owner.namespaces(sheet), mode);
       const { rules } = parsed;
       const errors = parsed.errors.filter((message) => message !== "Colon is expected");
       const entry = rules[0];
@@ -3873,16 +3943,17 @@ function createRuleInterfaces(
   }
 
   function nestingMode(rule: object): NestingMode | undefined {
+    let isScoped = false;
     // Every parent step leaves a node in the finite, acyclic CSSOM rule tree.
     for (
       let current: object | null = rule;
       current;
       current = ruleRecord(current).parentRule ?? null
     ) {
-      if (current instanceof CSSStyleRule) return "style";
-      if (current instanceof CSSScopeRule) return "scope";
+      if (current instanceof CSSStyleRule) return isScoped ? "scope-in-style" : "style";
+      if (current instanceof CSSScopeRule) isScoped = true;
     }
-    return undefined;
+    return isScoped ? "scope" : undefined;
   }
   class CSSStyleRule extends CSSGroupingRule<1> implements DeclarationRule {
     constructor(
@@ -4416,86 +4487,6 @@ function refreshInlineStyle(node: Raw.Element, entry: InlineStyle): void {
   }
 }
 
-type Specificity = { readonly ids: number; readonly classes: number; readonly types: number };
-const zeroSpecificity: Specificity = { ids: 0, classes: 0, types: 0 };
-const specificityBase = 131_072;
-
-function specificityScore(value: Specificity): number {
-  // Three clamped 17-bit components fit exactly in a Number without carrying between columns.
-  return (value.ids * specificityBase + value.classes) * specificityBase + value.types;
-}
-
-function selectorSpecificity(selector: Selector, nesting = zeroSpecificity): Specificity {
-  const result = { ids: 0, classes: 0, types: 0 };
-  // Recursive calls enter proper AST descendants; depth is bounded by the parsed token count.
-  selector.children.forEach((node) => {
-    const part = partSpecificity(node, nesting);
-    result.ids = Math.min(specificityBase - 1, result.ids + part.ids);
-    result.classes = Math.min(specificityBase - 1, result.classes + part.classes);
-    result.types = Math.min(specificityBase - 1, result.types + part.types);
-  });
-  return result;
-}
-
-function argumentSpecificity(
-  node: CssNode | null | undefined,
-  nesting = zeroSpecificity,
-): Specificity {
-  if (node?.type === "Selector") return selectorSpecificity(node, nesting);
-  if (node?.type === "Nth") return argumentSpecificity(node.selector ?? undefined, nesting);
-  if (node?.type !== "SelectorList") return zeroSpecificity;
-  let result = zeroSpecificity;
-  node.children.forEach((selector) => {
-    const candidate = argumentSpecificity(selector, nesting);
-    if (specificityScore(candidate) > specificityScore(result)) result = candidate;
-  });
-  return result;
-}
-
-const wildcardPseudo =
-  /^::(?:highlight|view-transition-(?:group(?:-children)?|image-pair|old|new))\(\*\)$/i;
-
-function partSpecificity(node: CssNode, nesting = zeroSpecificity): Specificity {
-  if (node.type === "NestingSelector") return nesting;
-  if (node.type === "IdSelector") return { ids: 1, classes: 0, types: 0 };
-  if (node.type === "ClassSelector" || node.type === "AttributeSelector")
-    return { ids: 0, classes: 1, types: 0 };
-  if (node.type === "TypeSelector")
-    return { ids: 0, classes: 0, types: node.name === "*" || node.name.endsWith("|*") ? 0 : 1 };
-  if (node.type !== "PseudoClassSelector" && node.type !== "PseudoElementSelector")
-    return zeroSpecificity;
-  const name = node.name.toLowerCase();
-  if (name === "where") return zeroSpecificity;
-  if (name === "is" || name === "not" || name === "has")
-    return argumentSpecificity(node.children?.first, nesting);
-  const hasSelectorArgument =
-    name === "host" ||
-    name === "host-context" ||
-    name === "nth-child" ||
-    name === "nth-last-child" ||
-    name === "slotted";
-  const argument = hasSelectorArgument
-    ? argumentSpecificity(node.children?.first, nesting)
-    : zeroSpecificity;
-  const isElement = node.type === "PseudoElementSelector";
-  if (
-    isElement &&
-    node.children?.first?.type === "Raw" &&
-    node.children.first.value.trim() === "*" &&
-    wildcardPseudo.test(`::${name}(*)`)
-  )
-    return zeroSpecificity;
-  return {
-    ids: argument.ids,
-    classes: Math.min(specificityBase - 1, argument.classes + (isElement ? 0 : 1)),
-    types: Math.min(specificityBase - 1, argument.types + (isElement ? 1 : 0)),
-  };
-}
-
-function specificity(selector: Selector, nesting = zeroSpecificity): number {
-  return specificityScore(selectorSpecificity(selector, nesting));
-}
-
 const maximumCachedSyntaxLength = 4096;
 const maximumCachedSyntaxEntries = 32;
 const stylesheetSyntax = new Map<string, CssNode>();
@@ -4571,17 +4562,11 @@ function userAgentAttributeNames(): readonly string[] {
   return (userAgentNames = [...names]);
 }
 
-const statelessSelections = new Map<string, ParsedRuleSelection>();
-const windowSelections = new WeakMap<
-  Parameters<typeof compileSelector>[0]["statePseudos"],
-  Map<string, ParsedRuleSelection>
->();
+const statelessSelections = new Map<string, RuleSelection>();
+const windowSelections = new WeakMap<StatePseudos, Map<string, RuleSelection>>();
 // Each Window's structure counter, keyed like its selection cache, so stepped `:nth-*(An+B)` in
 // stylesheet matching reads cached sibling positions.
-const windowStructures = new WeakMap<
-  Parameters<typeof compileSelector>[0]["statePseudos"],
-  NonNullable<Parameters<typeof compileSelector>[0]["structure"]>
->();
+const windowStructures = new WeakMap<StatePseudos, NonNullable<SelectorEnvironment["structure"]>>();
 
 function rememberSyntax<T>(
   cache: Map<string, T>,
@@ -4635,626 +4620,99 @@ type CSSTokenizer = {
   tokenize: (text: string, token: (type: number, start: number, end: number) => void) => void;
 };
 
-const legacyPseudoElements = new Set(["after", "before", "first-letter", "first-line"]);
-const simplePseudoElements = new Set([
-  ...legacyPseudoElements,
-  "file-selector-button",
-  "marker",
-  "placeholder",
-  "selection",
-  "target-text",
-  "grammar-error",
-  "spelling-error",
-  "highlight",
-]);
-const detailsContentStates = new Set(["active", "dir", "focus", "focus-within", "hover", "lang"]);
-
-function pseudoElementName(node: CssNode | undefined): string | undefined {
-  if (node?.type !== "PseudoClassSelector" && node?.type !== "PseudoElementSelector") return;
-  if (node.children !== null) return;
-  const name = node.name.toLowerCase();
-  if (legacyPseudoElements.has(name)) return name;
-  if (node.type === "PseudoElementSelector" && simplePseudoElements.has(name)) return name;
+function selectorDependencies(names: ReadonlySet<string>): {
+  treeDependent: boolean;
+  focusDependent: boolean;
+} {
+  const live = [...names].filter((name) => !name.startsWith(":") && !revisionedPseudos.has(name));
+  return {
+    treeDependent: live.length === 0,
+    focusDependent: live.every((name) => focusPseudos.has(name)),
+  };
 }
 
-function detailsContentIndex(parts: CssNode[]): number {
-  return parts.findIndex(
-    (part) =>
-      part.type === "PseudoElementSelector" &&
-      part.children === null &&
-      part.name.toLowerCase() === "details-content",
-  );
-}
-
-const neverMatchesElement = () => false;
-
-function serializeSelectorPart(part: CssNode, relationalDepth = 0): string {
-  const { generate, ident, walk }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
-  return generate(part, {
-    decorator: (handlers) => ({
-      ...handlers,
-      node(node) {
-        if (node.type === "PseudoClassSelector") {
-          const name = ident.decode(node.name).toLowerCase();
-          if (name === "has") {
-            relationalDepth++;
-            handlers.node(node);
-            relationalDepth--;
-            return;
-          }
-          const list = node.children?.first;
-          if (
-            relationalDepth &&
-            (name === "is" || name === "where") &&
-            list?.type === "SelectorList"
-          ) {
-            const branches = list.children.toArray().map((branch) => {
-              let invalid = false;
-              walk(branch, (part) => {
-                if (
-                  part.type === "PseudoClassSelector" &&
-                  ident.decode(part.name).toLowerCase() === "has"
-                )
-                  invalid = true;
-              });
-              // Invalid forgiving branches remain raw tokens in CSSOM. They never
-              // acquire the canonical combinator spacing of a valid selector.
-              return invalid ? generate(branch) : serializeSelectorPart(branch, relationalDepth);
-            });
-            handlers.node({ type: "Raw", value: `:${node.name}(${branches.join(", ")})` });
-            return;
-          }
-        }
-        if (node.type === "SelectorList") {
-          handlers.node({
-            type: "Raw",
-            value: node.children
-              .toArray()
-              .map((child) => serializeSelectorPart(child, relationalDepth))
-              .join(", "),
-          });
-          return;
-        }
-        if (node.type === "Combinator" && node.name !== " ") {
-          handlers.node({ type: "Raw", value: ` ${node.name} ` });
-          return;
-        }
-        if (
-          node.type === "PseudoClassSelector" &&
-          ident.decode(node.name).toLowerCase() === "state"
-        ) {
-          let name: string;
-          try {
-            name = customStateIdentifier(node);
-          } catch (error) {
-            if (!(error instanceof SyntaxError)) throw error;
-            // Keep invalid syntax for the selector validator, which owns rule/forgiving-branch rejection.
-            handlers.node(node);
-            return;
-          }
-          handlers.node({ type: "Raw", value: `:state(${ident.encode(name)})` });
-          return;
-        }
-        if (node.type === "AttributeSelector" && node.flags) {
-          const text = generate({ ...node, flags: null });
-          handlers.node({
-            type: "Raw",
-            value: `${text.slice(0, -1)} ${ident.decode(node.flags).toLowerCase()}]`,
-          });
-        } else handlers.node(node);
-      },
-    }),
-  });
-}
-
+/** Parses a style rule's selectors, or returns undefined when they make the rule invalid. */
 function parseRuleSelection({
   text,
   isXML,
   statePseudos,
-  requireMatchable,
-  featureQuery = false,
   namespaces,
   nesting,
-  parentSelection,
-  quirks = false,
 }: {
   text: string;
   isXML: boolean;
-  /** Match ids and classes ASCII case-insensitively, as in a quirks-mode document. */
-  quirks?: boolean;
-  statePseudos: Parameters<typeof compileSelector>[0]["statePseudos"];
-  requireMatchable: boolean;
+  statePseudos: StatePseudos;
   nesting?: NestingMode | undefined;
-  parentSelection?: RuleSelection | undefined;
-  featureQuery?: boolean;
   namespaces?: ReadonlyMap<string, string> | undefined;
 }): RuleSelection | undefined {
-  const { parse, generate, walk, ident }: typeof import("css-tree") =
-    require("./css-runtime.cjs").cssTree;
-  const selectorText = normalizeNestingSelector(cssInput(text, false).trim(), nesting);
-  if (!selectorText) return;
-  if (
-    !nesting &&
-    /::(?:highlight|selection|grammar-error|spelling-error|target-text)\b/i.test(selectorText) &&
-    !validPseudoSelectorList(selectorText, namespaces)
-  )
-    return;
-  let canonicalText: string | undefined;
-  if (!nesting && (selectorText.includes(":") || selectorText.includes("\\"))) {
-    canonicalText = canonicalSelectorList(selectorText, namespaces);
-    if (canonicalText === undefined) return;
-  }
-  // State-independent functional selectors and pseudo-elements can share the
-  // same compiled matchers across Windows. Unknown or escaped pseudos stay local.
-  if (!nesting && !namespaces?.size) {
-    const pure = /::(?:slotted|part)\(/i.test(selectorText)
-      ? undefined
-      : purePseudoSelector(selectorText);
-    if (pure === null) return;
-    if (pure) {
-      const [ids, classes, types] = pure.specificity;
-      return {
-        text: canonicalText ?? pure.text,
-        entries: [
-          {
-            match: neverMatchesElement,
-            pseudo: { text: pure.text, match: () => true },
-            hostOnly: false,
-            specificity: specificityScore({ ids, classes, types }),
-          },
-        ],
-      };
-    }
-  }
-  let selections: Map<string, ParsedRuleSelection> | undefined;
-  if (
-    !featureQuery &&
-    !namespaces?.size &&
-    selectorText.length <= maximumCachedSyntaxLength &&
-    !selectorText.includes("&")
-  ) {
-    const stateless =
-      !selectorText.includes("\\") &&
-      !/:(?!:|(?:where|is|not|has|before|after)(?![\w-]))/i.test(selectorText);
-    if (stateless) {
-      selections = statelessSelections;
-    } else {
-      selections = windowSelections.get(statePseudos);
-      if (!selections) {
-        selections = new Map();
-        windowSelections.set(statePseudos, selections);
-      }
-    }
-  }
-  const cacheKey = `${isXML}:${quirks}:${selectorText}`;
-  const cached = selections?.get(cacheKey);
-  if (cached) return !requireMatchable || cached.allMatchable ? cached.selection : undefined;
+  const source = cssInput(text, false).trim();
+  if (!source) return;
+  const isPlain = !nesting && !namespaces?.size;
   // A single unescaped class or ID is already in CSSOM serialization form.
-  const simple = !namespaces?.size && !quirks && compileSimpleSubject(selectorText);
-  if (simple) {
-    const selection = {
-      text: selectorText,
+  const simple = isPlain && compileSimpleSubject(source);
+  if (simple)
+    return {
+      text: source,
       treeDependent: true,
+      focusDependent: true,
       entries: [
         {
           match: simple,
-          hostOnly: false,
-          subjectKey: selectorText,
-          specificity: selectorText.startsWith("#") ? specificityBase ** 2 : specificityBase,
+          host: false,
+          subjectKey: asciiFold(source),
+          specificity: specificityScore(source.startsWith("#") ? [1, 0, 0] : [0, 1, 0]),
         },
       ],
     };
-    return selection;
+  // Selectors that read no Window state share their compiled matchers across Windows.
+  const isStateless =
+    !source.includes("\\") && !/:(?!:|(?:where|is|not|has|before|after)(?![\w-]))/i.test(source);
+  let selections: Map<string, RuleSelection> | undefined;
+  if (!namespaces?.size && source.length <= maximumCachedSyntaxLength) {
+    selections = isStateless ? statelessSelections : windowSelections.get(statePseudos);
+    if (!selections) windowSelections.set(statePseudos, (selections = new Map()));
   }
-  let prelude: CssNode;
-  try {
-    prelude = featureQuery
-      ? parse(selectorText, { context: "selectorList" })
-      : parseSelectorList(selectorText);
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return;
-  }
-  if (prelude.type !== "SelectorList" || (featureQuery && prelude.children.size !== 1)) return;
-  let invalidCompound = false;
-  walk(prelude, {
-    visit: "Selector",
-    enter(selector) {
-      if (!validSelectorCompounds(selector)) invalidCompound = true;
-    },
-  });
-  if (invalidCompound) return;
-  if (featureQuery) {
-    let logicalDepth = 0;
-    let invalid = false;
-    const logical = (node: CssNode) =>
-      node.type === "PseudoClassSelector" &&
-      /^(?:is|where|has|not)$/.test(ident.decode(node.name).toLowerCase());
-    walk(prelude, {
-      enter(node: CssNode) {
-        if (logical(node)) logicalDepth++;
-        if (
-          logicalDepth &&
-          (node.type === "PseudoElementSelector" ||
-            (node.type === "PseudoClassSelector" &&
-              legacyPseudoElements.has(ident.decode(node.name).toLowerCase())))
-        )
-          invalid = true;
-      },
-      leave(node: CssNode) {
-        if (logical(node)) logicalDepth--;
-      },
-    });
-    if (invalid) return;
-  }
-  let containsNesting = false;
-  walk(prelude, {
-    enter(node: CssNode) {
-      if (node.type === "NestingSelector") containsNesting = true;
-    },
-  });
-  let nestingScore = 0;
-  for (const entry of parentSelection?.entries ?? [])
-    nestingScore = Math.max(nestingScore, entry.specificity);
-  const nestingSpecificity = {
-    ids: Math.floor(nestingScore / specificityBase / specificityBase),
-    classes: Math.floor(nestingScore / specificityBase) % specificityBase,
-    types: nestingScore % specificityBase,
-  };
-  let alias = "run-dom-css-nesting";
-  const decodedSelector = ident.decode(selectorText).toLowerCase();
-  // Each collision adds a character, bounded by the finite authored selector's length.
-  while (decodedSelector.includes(alias) || Object.hasOwn(statePseudos, alias)) alias += "-";
-  function matcherSource(selector: CssNode): string {
-    if (!containsNesting) return generate(selector);
-    return generate(selector, {
-      decorator: (handlers) => ({
-        ...handlers,
-        node(node) {
-          if (node.type === "NestingSelector")
-            handlers.node({ type: "Raw", value: parentSelection ? `:${alias}` : ":where(:scope)" });
-          else handlers.node(node);
-        },
-      }),
-    });
-  }
-  const structure =
-    selections === statelessSelections ? undefined : windowStructures.get(statePseudos);
-  const compileOptions = {
+  const cacheKey = `${isXML}:${nesting ?? ""}:${source}`;
+  const cached = selections?.get(cacheKey);
+  if (cached) return cached;
+  const environment: SelectorEnvironment = {
     isXML,
-    statePseudos: selections === statelessSelections ? {} : statePseudos,
-    strictSyntax: featureQuery,
     namespaces,
-    quirks,
-    ...(structure && { structure }),
+    statePseudos: isStateless ? {} : statePseudos,
+    structure: isStateless ? undefined : windowStructures.get(statePseudos),
   };
-  const selectors: SelectorEntry[] = [];
-  const serializedSelectors: string[] = [];
-  let treeOnly = true;
-  prelude.children.forEach((selector) => {
-    if (selector.type !== "Selector") return;
-    const parts = selector.children.toArray();
-    const partIndex = parts.findIndex(
-      (n) => n.type === "PseudoElementSelector" && n.name.toLowerCase() === "part",
-    );
-    if (partIndex !== -1) {
-      const part = parts[partIndex];
-      if (part?.type !== "PseudoElementSelector" || !part.children?.first) return;
-      const syntax = parse(generate(part.children.first), { context: "value" });
-      if (
-        syntax.type !== "Value" ||
-        syntax.children.isEmpty ||
-        syntax.children.some((n) => n.type !== "Identifier")
-      )
-        return;
-      const names = syntax.children
-        .toArray()
-        .map((n) => ident.decode((n as { name: string }).name));
-      const head = parts.slice(0, partIndex);
-      if (head.some((n) => n.type === "PseudoElementSelector")) return;
-      const single = head.length === 1 ? head[0] : undefined;
-      const host =
-        single?.type === "PseudoClassSelector" && single.name.toLowerCase() === "host"
-          ? single
-          : undefined;
-      const nested =
-        single?.type === "NestingSelector" && parentSelection?.entries.some((e) => e.hostOnly);
-      const from = host
-        ? host.children?.first
-          ? generate(host.children.first)
-          : "*"
-        : head.map((n) => generate(n)).join("") || "*";
-      const origin = nested
-        ? (node: Raw.Element) => parentSelection!.entries.some((e) => e.hostOnly && e.match(node))
-        : compileSelector({ selector: from, ...compileOptions });
-      const suffix = parts.slice(partIndex + 1);
-      const last = suffix.at(-1);
-      const pseudo =
-        last?.type === "PseudoElementSelector" ? computedPseudoTarget(generate(last)) : undefined;
-      if (pseudo) suffix.pop();
-      if (suffix.some((n) => n.type !== "PseudoClassSelector")) return;
-      const match = compileSelector({
-        selector:
-          "*" +
-          suffix
-            .map((n) =>
-              generate(n, {
-                decorator: (handlers) => ({
-                  ...handlers,
-                  node(child) {
-                    if (
-                      child.type === "PseudoClassSelector" &&
-                      /^(?:empty|root|scope|has|host|host-context|(?:first|last|only|nth|nth-last)-(?:child|of-type))$/i.test(
-                        ident.decode(child.name),
-                      )
-                    )
-                      handlers.node({ type: "Raw", value: ":not(*)" });
-                    else handlers.node(child);
-                  },
-                }),
-              }),
-            )
-            .join(""),
-        ...compileOptions,
-      });
-      selectors.push({
-        part: { names, local: !!host || !!nested, origin },
-        match: pseudo ? neverMatchesElement : match,
-        ...(pseudo && { pseudo: { text: pseudo, match } }),
-        specificity: specificity(selector, nestingSpecificity),
-        hostOnly: false,
-      });
-      serializedSelectors.push(serializeSelectorPart(selector));
-      treeOnly = false;
-      return;
-    }
-    const slotIndex = parts.findIndex(
-      (n) => n.type === "PseudoElementSelector" && n.name.toLowerCase() === "slotted",
-    );
-    const slotted = parts[slotIndex];
-    if (slotted?.type === "PseudoElementSelector") {
-      const suffix = parts.slice(slotIndex + 1);
-      const pseudo =
-        suffix.length === 1 && suffix[0]?.type === "PseudoElementSelector"
-          ? computedPseudoTarget(generate(suffix[0]))
-          : undefined;
-      if (suffix.length && !pseudo) return;
-      const argument = slotted.children?.first;
-      if (
-        argument?.type !== "Selector" ||
-        slotted.children?.size !== 1 ||
-        argument.children.some(
-          (part) => part.type === "Combinator" || part.type === "PseudoElementSelector",
-        )
-      )
-        return;
-      try {
-        const origin = parts
-          .slice(0, slotIndex)
-          .map((part) => generate(part))
-          .join("");
-        const match = compileSelector({ selector: generate(argument), ...compileOptions });
-        const slot = compileSelector({ selector: origin || "*", ...compileOptions });
-        selectors.push({
-          match: pseudo ? neverMatchesElement : match,
-          ...(pseudo && { pseudo: { text: pseudo, match } }),
-          slot,
-          hostOnly: true,
-          specificity: specificity(selector, nestingSpecificity),
-        });
-        serializedSelectors.push(serializeSelectorPart(selector));
-        treeOnly = false;
-      } catch (error) {
-        if (!(error instanceof SyntaxError)) throw error;
-      }
-      return;
-    }
-    const detailsIndex = detailsContentIndex(parts);
-    const tail = parts.at(-1);
-    const trailingPseudo =
-      pseudoElementName(tail) ??
-      (tail?.type === "PseudoElementSelector"
-        ? (wildcardPseudo.test(generate(tail))
-            ? generate(tail).toLowerCase()
-            : computedPseudoTarget(generate(tail))
-          )?.slice(2)
-        : undefined);
-    let pseudoText = "";
-    let detailsStates = "";
-    let validPseudo = true;
-    if (detailsIndex !== -1) {
-      const suffix = parts.splice(detailsIndex).slice(1);
-      pseudoText = "::details-content";
-      for (const [index, part] of suffix.entries()) {
-        const child = pseudoElementName(part);
-        if (child && legacyPseudoElements.has(child) && index === suffix.length - 1) {
-          pseudoText += `::${child}`;
-        } else if (
-          part.type === "PseudoClassSelector" &&
-          detailsContentStates.has(part.name.toLowerCase())
-        ) {
-          const state = generate(part);
-          pseudoText += state;
-          detailsStates += state;
-        } else {
-          pseudoText += generate(part);
-          validPseudo = false;
-        }
-      }
-    } else if (trailingPseudo) {
-      parts.pop();
-      pseudoText = `::${trailingPseudo}`;
-      if (trailingPseudo === "marker") {
-        const parent = pseudoElementName(parts.at(-1));
-        if (parent === "before" || parent === "after") {
-          parts.pop();
-          pseudoText = `::${parent}::marker`;
-        }
-      }
-    }
-    let serialized = parts
-      .map((part, index) => {
-        if (part.type === "TypeSelector") {
-          const separator = part.name.indexOf("|");
-          const prefix = separator < 0 ? undefined : part.name.slice(0, separator);
-          const local = part.name.slice(separator + 1);
-          const hasDefault = namespaces?.has("") === true;
-          const redundant =
-            prefix === undefined ||
-            (prefix === "*"
-              ? !hasDefault
-              : !!prefix &&
-                namespaces?.has(prefix) &&
-                namespaces.get(prefix) === namespaces.get(""));
-          if (redundant) {
-            const next = parts[index + 1];
-            if (local === "*" && (next ? next.type !== "Combinator" : !!pseudoText)) return "";
-            return generate({ ...part, name: local });
-          }
-        }
-        if (part.type === "AttributeSelector" && part.name.name.startsWith("|"))
-          return generate({ ...part, name: { ...part.name, name: part.name.name.slice(1) } });
-        const text = serializeSelectorPart(part);
-        return text;
-      })
-      .join("");
-    serializedSelectors.push((serialized + pseudoText).trim());
-    if (!validPseudo) return;
-    try {
-      if (pseudoText) {
-        // Validate the originating selector while keeping pseudo-elements out of element matching.
-        const origin = parts.map((part) => generate(part)).join("");
-        const subject = parts.at(-1)?.type === "Combinator" ? `${origin}*` : origin || "*";
-        const originMatches = compileSelector({ selector: subject, ...compileOptions });
-        if (detailsStates) compileSelector({ selector: `*${detailsStates}`, ...compileOptions });
-        selectors.push({
-          match: neverMatchesElement,
-          pseudo: { text: pseudoText, match: originMatches },
-          specificity: specificity(selector, nestingSpecificity),
-          hostOnly: false,
-        });
-        return;
-      }
-      const host = selector.children.first;
-      if (host?.type === "PseudoClassSelector" && host.name.toLowerCase() === "host") {
-        treeOnly = false;
-        if (selector.children.size !== 1) return;
-        const argument = host.children?.first;
-        if (
-          host.children &&
-          (host.children.size !== 1 ||
-            argument?.type !== "Selector" ||
-            argument.children.some((part) => part.type === "Combinator"))
-        )
-          return;
-        const match =
-          argument?.type === "Selector"
-            ? compileSelector({ selector: generate(argument), ...compileOptions })
-            : () => true;
-        selectors.push({
-          match,
-          hostOnly: true,
-          specificity: specificity(selector, nestingSpecificity),
-        });
-        return;
-      }
-      const source = matcherSource(selector);
-      function compile(root?: Raw.ParentNode) {
-        const state =
-          parentSelection && containsNesting
-            ? {
-                ...compileOptions.statePseudos,
-                [alias]: (node: Raw.Element) =>
-                  parentSelection.entries.some((entry) => entry.match(node, root)),
-              }
-            : compileOptions.statePseudos;
-        return compileSelector({
-          ...compileOptions,
-          selector: source,
-          statePseudos: state,
-          ...(root ? { scope: root } : {}),
-        });
-      }
-      const treeMatcher =
-        !namespaces?.size && !featureQuery && !quirks && !/[\\&]/.test(source)
-          ? compileTreeSelector(parts, isXML, compileOptions.statePseudos)
-          : undefined;
-      treeOnly &&= treeMatcher !== undefined && !source.includes(":");
-      const unscoped = treeMatcher ?? compile();
-      let scoped: WeakMap<Raw.ParentNode, (node: Raw.Element) => boolean> | undefined;
-      const match: SelectorEntry["match"] =
-        /:scope\b/i.test(source) || (containsNesting && parentSelection !== undefined)
-          ? (node, root) => {
-              if (!root) return unscoped(node);
-              const cache = (scoped ??= new WeakMap());
-              let matcher = cache.get(root);
-              if (!matcher) {
-                matcher = compile(root);
-                cache.set(root, matcher);
-              }
-              return matcher(node);
-            }
-          : unscoped;
-      // Only direct, positive tests in the subject compound constrain candidates.
-      let subjectKey: string | undefined;
-      let subjectType: string | undefined;
-      for (const part of selector.children) {
-        if (part.type === "Combinator") {
-          subjectKey = undefined;
-          subjectType = undefined;
-        } else if (part.type === "TypeSelector" && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(part.name)) {
-          subjectType = part.name.toLowerCase();
-          // Quirks-mode keys would need case folding on both sides; such entries are not indexed.
-        } else if (part.type === "IdSelector" && !quirks)
-          subjectKey = `#${ident.decode(part.name.toWellFormed())}`;
-        else if (part.type === "ClassSelector" && subjectKey === undefined && !quirks)
-          subjectKey = `.${ident.decode(part.name.toWellFormed())}`;
-      }
-      selectors.push({
-        match,
-        specificity: specificity(selector, nestingSpecificity),
-        hostOnly: false,
-        ...(subjectKey === undefined ? {} : { subjectKey }),
-        ...(subjectType === undefined ? {} : { subjectType }),
-      });
-    } catch (error) {
-      if (!(error instanceof DOMException) || error.name !== "SyntaxError") throw error;
-    }
-  });
-  let serializedText = serializedSelectors.join(", ");
-  if (/:(?:is|where)\(/i.test(selectorText)) {
-    try {
-      parse(selectorText, { context: "selectorList" });
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      serializedText = selectorText;
-      // Native grammar has already validated the surviving forgiving branches.
-      const css: typeof import("css-tree") & {
-        tokenTypes: { Comma: number };
-        tokenize: (text: string, visit: (type: number, start: number, end: number) => void) => void;
-      } = require("./css-runtime.cjs").cssTree;
-      let cursor = 0,
-        formatted = "";
-      css.tokenize(selectorText, (type, start, end) => {
-        if (type !== css.tokenTypes.Comma) return;
-        formatted += selectorText.slice(cursor, start).trimEnd() + ", ";
-        cursor = end;
-        while (cursor < selectorText.length && /[\t\n\f\r ]/.test(selectorText[cursor] ?? ""))
-          cursor++;
-      });
-      serializedText = formatted + selectorText.slice(cursor);
-    }
+  let selection: RuleSelection | undefined;
+  const direct = isPlain ? parseCanonicalSelector(source) : undefined;
+  const entries = direct && compileDirectSelectors(direct.selector.list, environment);
+  if (entries) {
+    selection = {
+      text: direct.text,
+      entries,
+      ...selectorDependencies(direct.selector.pseudos),
+    };
+  } else {
+    if (hasUndefinedVendorPseudo(source)) return;
+    const parsed = parseReferenceSelectors(source, namespaces, nesting !== undefined);
+    if (!parsed) return;
+    const isNested = nesting === "style";
+    const selectors = nesting && !isNested ? absoluteSelectors(parsed, true) : parsed;
+    selection = {
+      text: isNested
+        ? parsed
+            .map((selector) => {
+              const text = serializeReferenceSelectors([selector], namespaces);
+              return impliesAnchor(selector, false) ? `& ${text}` : text;
+            })
+            .join(", ")
+        : serializeReferenceSelectors(parsed, namespaces),
+      entries: isNested ? [] : compileReferenceSelectors(selectors, environment),
+      syntax: { selectors, namespaces },
+      ...(isNested && { containsNesting: true }),
+      ...selectorDependencies(referencePseudos(selectors)),
+    };
   }
-  const selection = {
-    text: canonicalText ?? serializedText,
-    entries: selectors,
-    containsNesting,
-    ...(treeOnly && !containsNesting && { treeDependent: true }),
-  };
-  const allMatchable = selectors.length === prelude.children.size;
-  if (!containsNesting && selections)
-    rememberSyntax(selections, cacheKey, { selection, allMatchable }, 128);
-  return !requireMatchable || allMatchable ? selection : undefined;
+  if (selections) rememberSyntax(selections, cacheKey, selection, 128);
+  return selection;
 }
 
 type StylesheetDeclaration = Declaration & {
@@ -5651,7 +5109,7 @@ function prepareFlatRules(input: {
   generate: (typeof import("css-tree"))["generate"];
   declaration: () => StylesheetDeclaration;
   isXML: boolean;
-  statePseudos: Parameters<typeof compileSelector>[0]["statePseudos"];
+  statePseudos: StatePseudos;
 }): readonly FlatStyleRule[] | null {
   const { ast, generate, declaration, isXML, statePseudos } = input;
   if (
@@ -5666,7 +5124,6 @@ function prepareFlatRules(input: {
       text: preludeText(node.prelude, generate),
       isXML,
       statePseudos,
-      requireMatchable: false,
     });
     if (selection)
       plan.push({
@@ -5677,11 +5134,68 @@ function prepareFlatRules(input: {
   return plan;
 }
 
+/** Splits `scope` or `scope(...)` from the modifiers of an `@import` prelude, which css-tree rejects. */
+function importScope(prelude: string): { argument: string | undefined; rest: string } | undefined {
+  if (!/scope/i.test(prelude)) return;
+  const {
+    tokenize,
+    tokenTypes,
+    ident,
+  }: typeof import("css-tree") & {
+    tokenTypes: Record<string, number>;
+    tokenize: (source: string, visit: (type: number, start: number, end: number) => void) => void;
+  } = require("./css-runtime.cjs").cssTree;
+  let depth = 0;
+  let isModifier = true;
+  let found: { start: number; content?: number; end?: number } | undefined;
+  tokenize(prelude, (type, start, end) => {
+    if (type === tokenTypes.WhiteSpace || type === tokenTypes.Comment) return;
+    const isFunction = type === tokenTypes.Function;
+    if (depth === 0 && isModifier && start > 0) {
+      const name = ident.decode(prelude.slice(start, isFunction ? end - 1 : end)).toLowerCase();
+      const isWord = isFunction || type === tokenTypes.Ident;
+      if (isWord && name === "scope" && !found)
+        found = isFunction ? { start, content: end } : { start, end };
+      else if (!isWord || (name !== "layer" && (name !== "supports" || !isFunction)))
+        isModifier = false;
+    }
+    if (isFunction || type === tokenTypes.LeftParenthesis) depth++;
+    else if (type === tokenTypes.RightParenthesis && --depth === 0 && found) found.end ??= end;
+  });
+  if (!found) return;
+  const { start, content, end = prelude.length } = found;
+  return {
+    argument: content === undefined ? undefined : prelude.slice(content, end - 1).trim(),
+    rest: `${prelude.slice(0, start)} ${prelude.slice(end)}`,
+  };
+}
+
+/** Parses the argument of `@import`'s `scope()`: boundaries, or a bare selector list as the start. */
+function parseImportScope(
+  argument: string | undefined,
+  namespaces: ReadonlyMap<string, string> | undefined,
+): { text: string; selectors: ScopeSelectors } | undefined {
+  if (!argument) return { text: argument === undefined ? "scope" : "scope()", selectors: {} };
+  const start = parseReferenceSelectors(argument, namespaces);
+  if (start && ![...referencePseudos(start)].some((name) => name.startsWith(":")))
+    return {
+      text: `scope(${serializeReferenceSelectors(start, namespaces)})`,
+      selectors: { start },
+    };
+  const selectors = parseScopeBoundaries(argument, namespaces);
+  if (!selectors) return;
+  const parts = [
+    ...(selectors.start ? [`(${serializeReferenceSelectors(selectors.start, namespaces)})`] : []),
+    ...(selectors.end ? [`to (${serializeReferenceSelectors(selectors.end, namespaces)})`] : []),
+  ];
+  return { text: `scope(${parts.join(" ")})`, selectors };
+}
+
 let sheetSyntaxEngine: typeof import("css-tree") | undefined;
 function parseSheet(
   text: string,
   isXML: boolean,
-  statePseudos: Parameters<typeof compileSelector>[0]["statePseudos"],
+  statePseudos: StatePseudos,
   interfaces: ReturnType<typeof createRuleInterfaces>,
   declaration: () => StylesheetDeclaration,
   flatPlans: WeakMap<CssNode, readonly FlatStyleRule[] | null>,
@@ -5781,53 +5295,33 @@ function parseSheet(
     }
     if (
       mode &&
+      mode !== "scope" &&
       node.type === "Atrule" &&
-      !(mode === "scope" && node.name === "property") &&
       !["media", "supports", "container", "layer", "scope", "import", "namespace"].includes(
         node.name,
       )
     )
       return;
-    if (mode === "style" && node.type === "Atrule" && node.name === "layer" && !node.block) return;
+    if (mode && mode !== "scope" && node.type === "Atrule" && node.name === "layer" && !node.block)
+      return;
     if (node.type === "Atrule" && node.name === "scope" && node.block) {
-      const bounds: { start: string | null; end: string | null } = { start: null, end: null };
-      if (node.prelude) {
-        const text = generate(node.prelude).trim();
-        let prelude: CssNode;
-        try {
-          prelude = parse(text, { context: "atrulePrelude", atrule: "scope", positions: true });
-        } catch (error) {
-          if (!(error instanceof SyntaxError)) throw error;
-          return;
-        }
-        if (prelude.type !== "AtrulePrelude") return;
-        // CSS-tree supplies Scope nodes that are absent from its declaration package.
-        type ScopePrelude = { type: "Scope"; root: CssNode | null; limit: CssNode | null };
-        const parsed = prelude.children.first as CssNode | ScopePrelude | null;
-        if (parsed?.type !== "Scope") return;
-        for (const boundary of [parsed.root, parsed.limit]) {
-          if (!boundary) continue;
-          if (boundary.type !== "SelectorList" || !boundary.children.size) return;
-          const invalid = boundary.children
-            .toArray()
-            .some(
-              (selector) =>
-                selector.type !== "Selector" ||
-                !selector.children.toArray().some((part) => part.type !== "Combinator") ||
-                selector.children.toArray().some((part) => part.type === "PseudoElementSelector"),
-            );
-          if (invalid) return;
-        }
-        const root = parsed.root?.loc;
-        const limit = parsed.limit?.loc;
-        if (root) bounds.start = text.slice(root.start.offset, root.end.offset);
-        if (limit) bounds.end = text.slice(limit.start.offset, limit.end.offset);
-      }
+      const boundaries = parseScopeBoundaries(
+        node.prelude ? generate(node.prelude).trim() : "",
+        namespaces,
+        mode && (mode === "style" ? mode : "scope"),
+      );
+      if (!boundaries) return;
+      const { start, end } = boundaries;
+      const bounds = {
+        start: start ? serializeReferenceSelectors(start, namespaces) : null,
+        end: end ? serializeReferenceSelectors(end, namespaces) : null,
+      };
       const nested: Rule[] = [];
-      readContents(node.block, nested, "scope");
+      readContents(node.block, nested, mode && mode !== "scope" ? "scope-in-style" : "scope");
       target.push({
         kind: "scope",
         rules: nested,
+        scope: { selectors: boundaries, namespaces },
         view: new interfaces.CSSScopeRule(interfaces.key, bounds, nested),
       });
       return;
@@ -5857,7 +5351,11 @@ function parseSheet(
         const build = (): Declaration => {
           const style = declaration();
           for (const entry of child.block.children) {
-            if (entry.type === "Declaration" && !entry.important)
+            if (
+              entry.type === "Declaration" &&
+              !entry.important &&
+              !/^animation(?!-(?:timing-function|composition)$)/i.test(entry.property)
+            )
               style.setProperty(entry.property, generate(entry.value));
           }
           return style;
@@ -6018,6 +5516,10 @@ function parseSheet(
           source = string.encode(resource.href) + source.slice(resource.end);
         }
       }
+      const scoped = importScope(source);
+      if (scoped) source = scoped.rest;
+      const scope = scoped && parseImportScope(scoped.argument, namespaces);
+      if (scoped && !scope) return;
       let prelude: CssNode;
       try {
         prelude = parse(source, { context: "atrulePrelude", atrule: "import", positions: true });
@@ -6031,6 +5533,7 @@ function parseSheet(
       if (resource?.type !== "String" && resource?.type !== "Url") return;
       const condition: ImportCondition = { layerName: null, supportsText: null, media: "" };
       if (resourceText) condition.resourceText = resourceText;
+      if (scope) condition.scopeText = scope.text;
       // Native parsing owns modifier position and recovery. Invalid layer() remains
       // the beginning of the media tail; later functions cannot become modifiers.
       for (const item of prelude.children) {
@@ -6065,6 +5568,7 @@ function parseSheet(
       target.push({
         kind: "import",
         view: new interfaces.CSSImportRule(interfaces.key, resource.value, condition),
+        ...(scope && { scope: { selectors: scope.selectors, namespaces } }),
       });
       return;
     }
@@ -6133,7 +5637,6 @@ function parseSheet(
       text: preludeText(node.prelude, generate),
       isXML,
       statePseudos,
-      requireMatchable: false,
       namespaces,
       nesting: mode,
     });
@@ -6732,7 +6235,7 @@ export function createStyles(input: {
   isXML: boolean;
   /** Whether `node`'s document is in quirks mode (jsdom's `compatMode` "BackCompat"). */
   quirks: (node: Raw.Node) => boolean;
-  statePseudos: Parameters<typeof compileSelector>[0]["statePseudos"];
+  statePseudos: StatePseudos;
   directionality: (node: Raw.Element) => "ltr" | "rtl";
   DOMException: typeof globalThis.DOMException;
   objectPrototype: object;
@@ -6756,7 +6259,7 @@ export function createStyles(input: {
   importCompleted: (owner: Raw.Element, type: "load" | "error") => void;
   writeInlineStyle: (node: Raw.Element, text: string) => void;
   exposeInterface: <T extends Function>(name: string, real: T) => T;
-  structure: NonNullable<Parameters<typeof compileSelector>[0]["structure"]>;
+  structure: NonNullable<SelectorEnvironment["structure"]>;
 }) {
   windowStructures.set(input.statePseudos, input.structure);
   // Adopted sheets change without a DOM mutation, so computed-style frame reuse stops in this Window.
@@ -6793,7 +6296,6 @@ export function createStyles(input: {
           text,
           isXML: input.isXML,
           statePseudos: input.statePseudos,
-          requireMatchable: true,
           namespaces,
           nesting,
         }),
@@ -7373,6 +6875,7 @@ export function createStyles(input: {
       sheetState(importedSheet).encoding = resource.encoding ?? encoding;
       const imported = populateSheet(importedSheet, resource.code);
       rule.imported = imported;
+      cssomEdited();
       reportErrors(imported);
       return (
         loadImports(
@@ -7747,32 +7250,96 @@ export function createStyles(input: {
   }
 
   function scopeBoundaries(
-    rule: Extract<Rule, { kind: "scope" }>,
-    sheet: Sheet,
-    parent?: RuleSelection,
-  ): ScopeBoundaries | null {
-    if (rule.boundaries && rule.boundaries.parent === parent) return rule.boundaries.value;
-    const namespaces = namespacesForSheet(sheet);
-    const parseBoundary = (text: string | null, nestingParent?: RuleSelection) =>
-      text === null
-        ? undefined
-        : parseRuleSelection({
-            text,
-            isXML: input.isXML,
-            statePseudos: input.statePseudos,
-            requireMatchable: true,
-            namespaces,
-            parentSelection: nestingParent,
-          });
-    const root = parseBoundary(rule.view.start, parent);
-    const limit = parseBoundary(rule.view.end);
-    // Namespace rules cannot be edited while this ordinary rule belongs to the sheet.
-    const value =
-      (rule.view.start !== null && !root) || (rule.view.end !== null && !limit)
-        ? null
-        : { root, limit };
-    rule.boundaries = { parent, value };
+    source: ScopeSource,
+    parent: RuleSelection | undefined,
+    scoped: boolean,
+    quirks: boolean,
+  ): ScopeBoundaries {
+    const { compiled, namespaces, selectors } = source;
+    if (compiled?.parent === parent && compiled?.scoped === scoped && compiled?.quirks === quirks)
+      return compiled.value;
+    const environment = selectorEnvironment(namespaces, quirks);
+    const { start, end } = selectors;
+    const value = {
+      start:
+        start &&
+        compileReferenceSelectors(
+          start[0]?.relative && (scoped || parent) ? absoluteSelectors(start, scoped) : start,
+          environment,
+          parent?.entries,
+        ),
+      end: end && compileReferenceSelectors(absoluteSelectors(end, true), environment),
+      treeDependent:
+        parent?.treeDependent !== false &&
+        selectorDependencies(referencePseudos([...(start ?? []), ...(end ?? [])])).treeDependent,
+    };
+    source.compiled = { parent, scoped, quirks, value };
     return value;
+  }
+
+  /** Pairs `element` and its shadow-including ancestors with the root of the tree each is in. */
+  function composedPath(element: Raw.Element): { node: Raw.Element; root: Raw.Node }[] {
+    const path: { node: Raw.Element; root: Raw.Node }[] = [];
+    // A finite parent chain; each pass takes one tree and continues from its shadow host.
+    for (let next: Raw.Element | undefined = element; next;) {
+      const nodes: Raw.Element[] = [];
+      let root: Raw.Node = next;
+      for (let node: Raw.ParentNode | null = next; node;) {
+        root = node;
+        if (!tree.isElementNode(node)) break;
+        nodes.push(node);
+        node = node.parentNode;
+      }
+      for (const node of nodes) path.push({ node, root });
+      next = tree.isElementNode(root) ? undefined : shadowHosts.get(root);
+    }
+    return path;
+  }
+
+  /**
+   * Finds the scoping roots of `boundaries` whose scope holds `element`: ancestors in the sheet's
+   * tree (and in the `enclosing` scope) matching the start, or the implicit root without one.
+   */
+  function scopingRoots(
+    { start, end }: ScopeBoundaries,
+    element: Raw.Element,
+    sheet: Sheet,
+    treeScope: Raw.ParentNode | undefined,
+    enclosing: ScopedRoot | undefined,
+  ): ScopedRoot[] {
+    const path = composedPath(element);
+    const sheetRoot = treeScope ?? path[0]?.root;
+    const isInTree = ({ root }: (typeof path)[number]) => root === sheetRoot;
+    const roots: ScopedRoot[] = [];
+    if (start) {
+      const last = enclosing?.proximity ?? path.length - 1;
+      for (const [proximity, entry] of path.entries()) {
+        if (proximity > last) break;
+        if (isInTree(entry) && start.some(({ match }) => match(entry.node, enclosing?.root)))
+          roots.push({ root: entry.node, proximity });
+      }
+    } else {
+      const owner = sheetState(sheet).owner?.parentNode;
+      const root =
+        owner && tree.isElementNode(owner)
+          ? owner
+          : ((sheetRoot && shadowHosts.get(sheetRoot)) ?? treeScope ?? input.document);
+      const proximity = tree.isElementNode(root)
+        ? path.findIndex(({ node }) => node === root)
+        : path.findLastIndex(isInTree);
+      if (proximity >= 0) roots.push({ root, proximity });
+    }
+    // The root itself can be a limit, which leaves its scope empty.
+    return roots.filter(
+      ({ root, proximity }) =>
+        !end ||
+        !path.some(
+          (entry, index) =>
+            index <= proximity &&
+            isInTree(entry) &&
+            end.some(({ match }) => match(entry.node, root)),
+        ),
+    );
   }
 
   type Winner = CascadePriority & {
@@ -8546,56 +8113,68 @@ export function createStyles(input: {
     return { units, characters };
   }
 
-  const scopeSelections = new WeakMap<Raw.ParentNode, RuleSelection>();
-  function scopeSelection(root: Raw.ParentNode): RuleSelection {
-    const existing = scopeSelections.get(root);
-    if (existing) return existing;
-    const reference = new WeakRef(root);
-    const selection = {
-      text: ":where(:scope)",
-      entries: [
-        {
-          match: (node: Raw.Element) => node === reference.deref(),
-          specificity: 0,
-          hostOnly: false,
-        },
-      ],
+  function selectorEnvironment(
+    namespaces: ReadonlyMap<string, string> | undefined,
+    quirks: boolean,
+  ): SelectorEnvironment {
+    return {
+      isXML: input.isXML,
+      statePseudos: input.statePseudos,
+      structure: input.structure,
+      namespaces,
+      quirks,
     };
-    scopeSelections.set(root, selection);
-    return selection;
   }
 
-  const nestingSelections = new WeakMap<
-    Rule,
-    { source: RuleSelection; parent: RuleSelection | undefined; bound: RuleSelection }
-  >();
-  const quirksSelections = new WeakMap<
-    Rule,
-    { source: RuleSelection; parent: RuleSelection | undefined; bound: RuleSelection }
-  >();
+  type SelectionBinding = {
+    source: RuleSelection;
+    parent: RuleSelection | undefined;
+    scoped: boolean;
+    quirks: boolean;
+    bound: RuleSelection;
+  };
+  const selectionBindings = new WeakMap<Rule, SelectionBinding>();
+  /** The rule's selection as this cascade matches it: nested in `parent`, or in quirks mode. */
   function styleSelection(
     rule: Extract<Rule, { kind: "style" }>,
     parent: RuleSelection | undefined,
+    scoped: boolean,
     quirks: boolean,
   ): RuleSelection {
     const source = rule.selection.current;
+    const isNested = source.containsNesting === true;
+    if (!isNested && !quirks) return source;
+    const previous = selectionBindings.get(rule);
+    if (
+      previous?.source === source &&
+      previous.parent === parent &&
+      previous.scoped === scoped &&
+      previous.quirks === quirks
+    )
+      return previous.bound;
     // Only id and class selectors match differently in a quirks-mode document.
     const folded = quirks && /[#.]/.test(source.text);
-    if (!source.containsNesting && !folded) return source;
-    const bindings = folded ? quirksSelections : nestingSelections;
-    const binding = source.containsNesting ? parent : undefined;
-    const previous = bindings.get(rule);
-    if (previous?.source === source && previous.parent === binding) return previous.bound;
-    const bound = parseRuleSelection({
-      text: source.text,
-      isXML: input.isXML,
-      statePseudos: input.statePseudos,
-      requireMatchable: false,
-      parentSelection: binding,
-      namespaces: namespacesForSheet(rule.view.parentStyleSheet),
-      quirks: folded,
-    }) ?? { text: source.text, entries: [] };
-    bindings.set(rule, { source, parent: binding, bound });
+    const { selectors, namespaces } = source.syntax ?? {};
+    const environment = selectorEnvironment(namespaces, folded);
+    const bound: RuleSelection = {
+      ...source,
+      entries:
+        !isNested && !folded
+          ? source.entries
+          : selectors
+            ? compileReferenceSelectors(
+                isNested ? absoluteSelectors(selectors, scoped) : selectors,
+                environment,
+                parent?.entries,
+              )
+            : (compileDirectSelectors(
+                parseCanonicalSelector(source.text)?.selector.list ?? [],
+                environment,
+              ) ?? []),
+      treeDependent: source.treeDependent && parent?.treeDependent !== false,
+      focusDependent: source.focusDependent && parent?.focusDependent !== false,
+    };
+    selectionBindings.set(rule, { source, parent, scoped, quirks, bound });
     return bound;
   }
 
@@ -9817,7 +9396,6 @@ export function createStyles(input: {
     pseudo?: string,
   ): PublicDeclaration {
     let reusableEligible = proof !== undefined;
-    // The subject index keys ids and classes by exact case, so quirks mode matches every rule.
     const quirks = input.quirks(node);
     // Set once a focus-dependent selector is a candidate anywhere along the computed path.
     let focusRevision: number | undefined;
@@ -10002,8 +9580,15 @@ export function createStyles(input: {
         : [{ node, scope: root }];
     let inheritedFrame: ComputedFrame | undefined;
     let scope = root;
-    for (let parent = node.parentNode; parent;) {
+    for (let child = node, parent: Raw.ParentNode | null = node.parentNode; parent;) {
       if (tree.isElementNode(parent)) {
+        // A slotted element inherits from its slot.
+        const slot = input.shadowRoot(parent) && input.assignedSlot(child);
+        if (slot) {
+          parent = slot;
+          scope = input.styleScope(slot);
+        }
+        child = parent;
         if (proof && scope === root) {
           const known = computedFrames.get(parent)?.ancestor;
           if (completedFrame(known, parent, proof.tree)) {
@@ -10040,15 +9625,16 @@ export function createStyles(input: {
         const keys = new Set([`|${(subjectTypeName ??= elementLocalName(element).toLowerCase())}`]);
         for (const attr of element.attrs) {
           if (attr.namespace) continue;
-          if (attr.name === "id") keys.add(`#${attr.value}`);
+          if (attr.name === "id") keys.add(`#${asciiFold(attr.value)}`);
           if (attr.name === "class")
-            for (const name of attr.value.split(/[\t\n\f\r ]+/)) if (name) keys.add(`.${name}`);
+            for (const name of asciiFold(attr.value).split(/[\t\n\f\r ]+/))
+              if (name) keys.add(`.${name}`);
         }
         subjectKeys = keys;
         return keys;
       }
       function candidates(rules: Rule[], sheet: Sheet): Rule[] {
-        if (activePseudo || quirks || !privateSheet(sheet)) return rules;
+        if (activePseudo || !privateSheet(sheet)) return rules;
         const index = cascadeSubjectIndex(rules, cascadeRuleIndexes, identityRule);
         return index ? indexedSubjects(index, elementSubjectKeys()) : rules;
       }
@@ -10133,10 +9719,13 @@ export function createStyles(input: {
       if (reusableEligible && (userAgent?.direction || input.shadowRoot(element)))
         reusableEligible = false;
       let borderColorBlock = 0;
-      let collectLosers = false,
-        hasHistory = false,
+      let hasHistory = false,
         hasRollback = false;
-      let outerPart: { host: Raw.Element; names: Set<string>; depth: number } | undefined;
+      // Hosts exposing this element's parts to the tree being applied; `local` marks the host of
+      // that tree itself, which `:host::part()` names.
+      type PartExposure = { host: Raw.Element; names: ReadonlySet<string>; local: boolean };
+      let partExposures: readonly PartExposure[] = [];
+      let outerPart: { depth: number } | undefined;
       function take(
         style: DeclarationImplementation,
         weight: number,
@@ -10240,11 +9829,22 @@ export function createStyles(input: {
       }
       let sheetRegistrations: Map<string, RegisteredProperty> | undefined;
       let activeSlot: Raw.Element | undefined;
+      function activeScopes(
+        source: ScopeSource,
+        sheet: Sheet,
+        parentSelection: RuleSelection | undefined,
+        scoped: ScopedRoot | undefined,
+        targetScope: Raw.ParentNode | undefined,
+      ): ScopedRoot[] {
+        const boundaries = scopeBoundaries(source, parentSelection, scoped !== undefined, quirks);
+        if (!boundaries.treeDependent) reusableEligible = false;
+        return scopingRoots(boundaries, element, sheet, targetScope, scoped);
+      }
       function apply(
         sheet: Sheet,
         rules: Rule[],
         hostContext: boolean,
-        scoped?: { root: Raw.ParentNode; proximity: number },
+        scoped?: ScopedRoot,
         parentSelection?: RuleSelection,
         layerIndex?: number,
         targetScope: Raw.ParentNode | undefined = scope,
@@ -10282,7 +9882,6 @@ export function createStyles(input: {
             continue;
           }
           if (rule.kind === "supports") {
-            reusableEligible = false;
             if (rule.view.matches)
               apply(
                 sheet,
@@ -10296,28 +9895,25 @@ export function createStyles(input: {
             continue;
           }
           if (rule.kind === "import") {
-            reusableEligible = false;
             if (rule.imported) {
               let importedLayer = layerIndex;
-              if (rule.view.layerName !== null) {
-                collectLosers = true;
-                importedLayer = layerOrder(targetScope).get(rule);
-              }
-              apply(
-                rule.imported.sheet,
-                rule.imported.rules,
-                hostContext,
-                scoped,
-                parentSelection,
-                importedLayer,
-                targetScope,
-              );
+              if (rule.view.layerName !== null) importedLayer = layerOrder(targetScope).get(rule);
+              for (const scopedRoot of rule.scope
+                ? activeScopes(rule.scope, sheet, parentSelection, scoped, targetScope)
+                : [scoped])
+                apply(
+                  rule.imported.sheet,
+                  rule.imported.rules,
+                  hostContext,
+                  scopedRoot,
+                  parentSelection,
+                  importedLayer,
+                  targetScope,
+                );
             }
             continue;
           }
           if (rule.kind === "layer-block") {
-            reusableEligible = false;
-            collectLosers = true;
             apply(
               sheet,
               rule.rules,
@@ -10330,47 +9926,14 @@ export function createStyles(input: {
             continue;
           }
           if (rule.kind === "scope") {
-            reusableEligible = false;
-            const boundaries = scopeBoundaries(rule, sheet, parentSelection);
-            if (!boundaries) continue;
-            const { root: rootSelectors, limit: limitSelectors } = boundaries;
-            const ownerParent = sheetState(sheet).owner?.parentNode;
-            const implicitRoot =
-              ownerParent && tree.isElementNode(ownerParent)
-                ? ownerParent
-                : (scope ?? input.document);
-            const path: Raw.Element[] = [];
-            for (
-              let candidate: Raw.ParentNode | null = element;
-              candidate;
-              candidate = tree.isElementNode(candidate) ? candidate.parentNode : null
-            ) {
-              const root = candidate;
-              const isRoot = rootSelectors
-                ? tree.isElementNode(root) &&
-                  rootSelectors.entries.some(({ match }) => match(root, scoped?.root))
-                : root === (scoped?.root ?? implicitRoot);
-              if (isRoot) {
-                const limited =
-                  limitSelectors &&
-                  path.some((node) =>
-                    limitSelectors.entries.some(({ match }) => match(node, root)),
-                  );
-                // Different roots can make different :scope selectors match.
-                if (!limited)
-                  apply(
-                    sheet,
-                    rule.rules,
-                    hostContext,
-                    { root, proximity: path.length },
-                    scopeSelection(root),
-                    layerIndex,
-                    targetScope,
-                  );
-              }
-              if (candidate === scoped?.root) break;
-              if (tree.isElementNode(candidate)) path.push(candidate);
-            }
+            for (const scopedRoot of activeScopes(
+              rule.scope,
+              sheet,
+              parentSelection,
+              scoped,
+              targetScope,
+            ))
+              apply(sheet, rule.rules, hostContext, scopedRoot, undefined, layerIndex, targetScope);
             continue;
           }
           if (
@@ -10390,31 +9953,30 @@ export function createStyles(input: {
           )
             continue;
           const selection =
-            rule.kind === "style" ? styleSelection(rule, parentSelection, quirks) : undefined;
+            rule.kind === "style"
+              ? styleSelection(rule, parentSelection, scoped !== undefined, quirks)
+              : undefined;
           const selectors =
             rule.kind === "nested-declarations"
-              ? (parentSelection?.entries ?? [])
+              ? (parentSelection?.entries ?? (scoped ? scopeRootEntries : []))
               : rule.kind === "declaration"
                 ? rule.selectors
                 : (selection?.entries ?? []);
           let score = -1;
           for (const entry of selectors) {
-            if (entry.part) {
-              if (hostContext || entry.part.local === !!outerPart) continue;
-              const host = outerPart?.host ?? (scope && input.shadowHost(scope));
-              if (!host || !entry.part.origin(host)) continue;
-              const names =
-                outerPart?.names ??
-                new Set(
-                  (
-                    element.attrs.find((attr) => !attr.namespace && attr.name === "part")?.value ??
-                    ""
-                  ).split(/[\t\n\f\r ]+/),
-                );
-              if (!entry.part.names.every((name) => names.has(name))) continue;
+            const { part, specificity, host, subjectKey, subjectType } = entry;
+            if (part) {
+              if (
+                hostContext ||
+                !partExposures.some(
+                  (exposure) =>
+                    part.names.every((name) => exposure.names.has(name)) &&
+                    part.origin(exposure.host, scoped?.root, exposure.local),
+                )
+              )
+                continue;
               reusableEligible = false;
             } else if (outerPart) continue;
-            const { specificity, hostOnly, subjectKey, subjectType } = entry;
             const match = activePseudo
               ? entry.pseudo &&
                 (entry.pseudo.text === activePseudo || entry.pseudo.text === pseudoFamily)
@@ -10423,8 +9985,9 @@ export function createStyles(input: {
               : entry.match;
             if (
               match === neverMatchesElement ||
-              hostOnly !== hostContext ||
-              (entry.slot ? !activeSlot || !entry.slot(activeSlot, scoped?.root) : !!activeSlot) ||
+              (entry.slot
+                ? !activeSlot || !entry.slot(activeSlot, scoped?.root)
+                : activeSlot || (hostContext && !host)) ||
               (subjectType !== undefined &&
                 subjectType !== (subjectTypeName ??= elementLocalName(element).toLowerCase())) ||
               (subjectKey !== undefined && !elementSubjectKeys().has(subjectKey))
@@ -10432,24 +9995,17 @@ export function createStyles(input: {
               continue;
             // A stateful selector can only affect this frame if its subject is a candidate.
             if (reusableEligible) {
-              if (!selection) reusableEligible = false;
-              else if (
-                !(selection.treeDependent ??= queryDependsOnlyOnTree(
-                  selection.text.replace(revisionedPseudos, ":is(*)"),
-                ))
-              ) {
-                if (
-                  (selection.focusDependent ??= queryDependsOnTreeOrFocus(
-                    selection.text.replace(revisionedPseudos, ":is(*)"),
-                  ))
-                ) {
+              const read = selection ?? parentSelection;
+              if (read && !read.treeDependent) {
+                if (read.focusDependent) {
                   const revision = input.focusRevision();
                   reusableEligible = focusRevision === undefined || focusRevision === revision;
                   focusRevision = revision;
                 } else reusableEligible = false;
               }
             }
-            if (match(element, scoped?.root)) score = Math.max(score, specificity);
+            if (match(element, scoped?.root, hostContext && !activeSlot))
+              score = Math.max(score, specificity);
           }
           if (score >= 0) {
             const immutable = privateSheet(sheet);
@@ -10459,10 +10015,8 @@ export function createStyles(input: {
                 : ruleDeclaration(rule.view);
             take(style, score, hostContext, base ?? href, scoped?.proximity, layerIndex, immutable);
           }
-          if (rule.kind === "style" && rule.rules.length) {
-            reusableEligible = false;
+          if (rule.kind === "style" && rule.rules.length)
             apply(sheet, rule.rules, hostContext, scoped, selection, layerIndex, targetScope);
-          }
         }
       }
       function applyScope(target: Raw.ParentNode | undefined, hostContext: boolean): void {
@@ -10471,7 +10025,7 @@ export function createStyles(input: {
         // Only private, individually anchored sheets can be omitted; unindexed
         // groups keep their exact place in document order.
         const index =
-          !activePseudo && !hostContext && !outerPart && !didAdoptStylesheets && !quirks
+          !activePseudo && !hostContext && !outerPart && !didAdoptStylesheets
             ? cascadeSubjectIndex(
                 records,
                 cascadeSheetIndexes,
@@ -10494,21 +10048,20 @@ export function createStyles(input: {
             );
         }
       }
-      if (!matched) applyScope(scope, false);
+      const partHost = !matched && scope ? input.shadowHost(scope) : undefined;
       const exposed =
-        !matched &&
-        scope &&
-        input.shadowHost(scope) &&
-        element.attrs.find((attr) => !attr.namespace && attr.name === "part")?.value;
-      if (exposed && scope) {
-        let host = input.shadowHost(scope);
-        let names = new Set(exposed.split(/[\t\n\f\r ]+/).filter(Boolean));
+        partHost && element.attrs.find((attr) => !attr.namespace && attr.name === "part")?.value;
+      const exposedNames = new Set(exposed?.split(/[\t\n\f\r ]+/).filter(Boolean));
+      if (partHost && exposedNames.size)
+        partExposures = [{ host: partHost, names: exposedNames, local: true }];
+      if (!matched) applyScope(scope, false);
+      if (partHost && exposedNames.size) {
+        let host: Raw.Element | undefined = partHost;
+        let names = exposedNames;
         let depth = 0;
         while (host && names.size) {
           const outer = input.styleScope(host);
           if (!outer) break;
-          outerPart = { host, names, depth: ++depth };
-          applyScope(outer, false);
           const forwarded = new Set<string>();
           for (const mapping of (
             host.attrs.find((attr) => !attr.namespace && attr.name === "exportparts")?.value ?? ""
@@ -10519,10 +10072,18 @@ export function createStyles(input: {
               );
             if (match && names.has(match[1]!)) forwarded.add(match[2] ?? match[1]!);
           }
+          const outerHost: Raw.Element | undefined = input.shadowHost(outer);
+          partExposures = [
+            { host, names, local: false },
+            ...(outerHost ? [{ host: outerHost, names: forwarded, local: true }] : []),
+          ];
+          outerPart = { depth: ++depth };
+          applyScope(outer, false);
           names = forwarded;
-          host = input.shadowHost(outer);
+          host = outerHost;
         }
         outerPart = undefined;
+        partExposures = [];
       }
       const shadow = !matched && input.shadowRoot(element);
       if (shadow) applyScope(shadow, true);
@@ -10642,6 +10203,10 @@ export function createStyles(input: {
         let variableCustomProperty = false;
         let tokenReaders: string[] | undefined;
 
+        // `revert-layer` can bring back a declaration that lost to one in the layer it removes.
+        let collectLosers = inputs.some(({ layerIndex }) => layerIndex !== undefined);
+        // `revert-rule` on one side of a flow-relative pair also removes its rule's other side.
+        let revertsPairedRule = false;
         // Cached frames return above without allocating winner-expansion closures.
         const consider = (name: string, candidate: Winner): void => {
           const previous = winners.get(name);
@@ -10705,7 +10270,11 @@ export function createStyles(input: {
                       ? 0.25
                       : 0
                     : 1 + offset;
-            if (value.length === 11 && value.toLowerCase() === "revert-rule") continue;
+            if (value.length === 11 && value.toLowerCase() === "revert-rule") {
+              // Without a pair, a rule holds one declaration per name, so skipping it suffices.
+              if (!logicalCounterparts.has(name)) continue;
+              hasRollback = revertsPairedRule = true;
+            }
             if (
               (value.length === 6 || value.length === 12) &&
               /^(?:revert|revert-layer)$/i.test(value)
@@ -10817,9 +10386,6 @@ export function createStyles(input: {
             consider(name, winner);
           }
         };
-        if (activePseudo === "::before" || activePseudo === "::after")
-          winners.set("content", { context: -1, weight: 0, value: "none" });
-        if (pseudoDisplay) winners.set("display", { context: -1, weight: 0, value: pseudoDisplay });
         const block = themeEntries && themeBlocks.get(themeEntries);
         // Only a single contribution may own each projected name. Its first name
         // marks the original insertion position while ordinary winners are resolved.
@@ -10833,47 +10399,91 @@ export function createStyles(input: {
             ? block
             : undefined;
         const marker = theme?.names[0];
-        for (const source of inputs) {
-          if (theme && marker && source.entries === themeEntries) {
-            winners.set(marker, { context: 0, weight: 0, value: "" });
-          } else expand(source);
+        const collectWinners = (): void => {
+          if (pseudoDisplay)
+            winners.set("display", { context: -1, weight: 0, value: pseudoDisplay });
+          for (const source of inputs) {
+            if (theme && marker && source.entries === themeEntries) {
+              winners.set(marker, { context: 0, weight: 0, value: "" });
+            } else expand(source);
+          }
+        };
+        collectWinners();
+        if (revertsPairedRule && !collectLosers) {
+          // The declarations the removed rule outranked were dropped; collect them as well.
+          collectLosers = true;
+          winners.clear();
+          collectWinners();
         }
+        /** The pairs of flow-relative and physical longhands in this element's own flow. */
+        const flowPairs = (): ReadonlyMap<string, string> => {
+          const flow = (name: string, initial: string): string => {
+            const value = winners.get(name)?.value.toLowerCase() ?? "inherit";
+            // shortcut: a var() direction or writing mode counts as inherited here; substitute it first if pages rely on that
+            return value === "initial"
+              ? initial
+              : /^(?:inherit|unset)$|\(/.test(value)
+                ? prior?.getPropertyValue(name) || initial
+                : value;
+          };
+          const writingMode = flow("writing-mode", "horizontal-tb");
+          const rtl =
+            flow("direction", "ltr") === "rtl" &&
+            !(
+              writingMode.startsWith("vertical-") && flow("text-orientation", "mixed") === "upright"
+            );
+          return logicalPairs(writingMode, rtl);
+        };
         // Flat styles avoid allocating rollback exclusions or scanning untouched UA winners.
         if (hasRollback) {
-          for (const [name, winner] of winners) {
-            let current: Winner | undefined = winner;
+          const isRollback = ({ value }: Winner) => /^revert(?:-layer|-rule)?$/i.test(value);
+          /** The declaration left after every rollback among `chains`, histories headed by winners. */
+          const rolledBack = (...chains: Winner[]): Winner | undefined => {
+            const candidates: Winner[] = [];
+            // Each history is a finite list of losing declarations.
+            for (const chain of chains)
+              for (let at: Winner | undefined = chain; at; at = at.previous) candidates.push(at);
             const excluded: Winner[] = [];
-            // Each rollback excludes at least its own declaration from this finite candidate chain.
-            while (current && /^(?:revert|revert-layer)$/i.test(current.value)) {
-              excluded.push(current);
+            // Each pass excludes at least the rollback that led to it.
+            for (;;) {
               let best: Winner | undefined;
-              for (
-                let candidate: Winner | undefined = winner;
-                candidate;
-                candidate = candidate.previous
-              ) {
-                const blocked = excluded.some((rollback) => {
-                  if (rollback.value.toLowerCase() === "revert") return candidate.context > -1;
-                  if (candidate.context < 0) return false;
-                  const sameContext =
-                    (candidate.context === 0 || candidate.context === 3) ===
-                    (rollback.context === 0 || rollback.context === 3);
-                  if (!sameContext) return false;
-                  if (rollback.layerIndex === Infinity) return candidate.layerIndex === Infinity;
-                  // Important rollback removes the current layer and every normal/important
-                  // declaration between its two levels in the cascade, including inline normals.
-                  return (candidate.layerIndex ?? Infinity) >= (rollback.layerIndex ?? Infinity);
-                });
-                if (!blocked && (!best || outranks(candidate, best))) best = candidate;
-              }
-              current = best;
+              for (const candidate of candidates)
+                if (
+                  !excluded.some((rollback) => rollbackRemoves(rollback, candidate)) &&
+                  (!best || outranks(candidate, best))
+                )
+                  best = candidate;
+              if (!best || !isRollback(best)) return best;
+              excluded.push(best);
             }
+          };
+          const settle = (name: string, current: Winner | undefined): void => {
             if (!current) winners.delete(name);
-            else {
-              if (current.previous) current.previous = undefined;
-              if (current !== winner) winners.set(name, current);
+            else if (current !== winners.get(name)) winners.set(name, current);
+          };
+          const pairedRollbacks = new Set<string>();
+          for (const [name, winner] of winners) {
+            if (!isRollback(winner)) continue;
+            if (logicalCounterparts.has(name)) pairedRollbacks.add(name);
+            else settle(name, rolledBack(winner));
+          }
+          if (pairedRollbacks.size) {
+            // The two sides of a pair share one cascade, so a rollback removes both.
+            for (const [logical, physical] of flowPairs()) {
+              if (!pairedRollbacks.has(logical) && !pairedRollbacks.has(physical)) continue;
+              const logicalWinner = winners.get(logical);
+              const physicalWinner = winners.get(physical);
+              const current = rolledBack(
+                ...[logicalWinner, physicalWinner].filter((winner) => winner !== undefined),
+              );
+              let isLogical = false;
+              for (let at = logicalWinner; at && !isLogical; at = at.previous)
+                isLogical = at === current;
+              settle(logical, isLogical ? current : undefined);
+              settle(physical, isLogical ? undefined : current);
             }
           }
+          for (const winner of winners.values()) if (winner.previous) winner.previous = undefined;
         } else if (hasHistory) {
           for (const winner of winners.values()) if (winner.previous) winner.previous = undefined;
         }
@@ -10964,9 +10574,13 @@ export function createStyles(input: {
                 placements.push({ before: name, end: customEnd });
                 placedEnd = customEnd;
               }
+              // A flow-relative longhand inherits the parent's physical one in this element's flow.
+              const source =
+                (value === "inherit" && logicalCounterparts.has(name) && flowPairs().get(name)) ||
+                name;
               winners.set(name, {
                 ...(winner ?? { context: 0, weight: 0 }),
-                value: tokens ?? prior?.getPropertyValue(name) ?? "",
+                value: tokens ?? prior?.getPropertyValue(source) ?? "",
               });
             }
           }
@@ -11190,6 +10804,13 @@ export function createStyles(input: {
           return value && !/^(?:initial|unset|revert(?:-layer)?)$/.test(value) ? value : fallback;
         };
         let display = layoutValue("display", "inline");
+        if (
+          activePseudo === "::before" || activePseudo === "::after"
+            ? layoutValue("content", "normal") === "normal"
+            : activePseudo === "::marker" &&
+              !/\blist-item\b/.test(prior?.getPropertyValue("display") ?? "")
+        )
+          winners.set("content", { context: -1, weight: 0, value: "none" });
         const rootBox = documentChild && !activePseudo;
         let transformedDisplay: string | undefined;
         if (display.includes("math") && (activePseudo || element.namespaceURI !== html.NS.MATHML))
