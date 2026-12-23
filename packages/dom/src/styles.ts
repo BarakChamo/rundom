@@ -556,7 +556,7 @@ type SheetMedia = {
   appendMedium(medium: string): void;
   deleteMedium(medium: string): void;
 };
-type Sheet = {
+export type Sheet = {
   readonly type: string;
   get media(): SheetMedia;
   set media(value: string);
@@ -4207,7 +4207,9 @@ function createRuleInterfaces(
       return this.media.mediaText;
     }
     get matches(): boolean {
-      return matchesMedia(this.media);
+      let sheet = this.parentStyleSheet;
+      while (sheet?.parentStyleSheet) sheet = sheet.parentStyleSheet;
+      return !!sheet?.ownerNode && matchesMedia(this.media);
     }
     get cssText(): string {
       return groupingText(this, `@media ${this.conditionText}`);
@@ -7199,6 +7201,10 @@ export function createStyles(input: {
   queueInlineLoad: (owner: Raw.Element) => void;
   importCompleted: (owner: Raw.Element, type: "load" | "error") => void;
   writeInlineStyle: (node: Raw.Element, text: string) => void;
+  /** This Window's own intrinsic of that name. */
+  realm: <Name extends "Array" | "TypeError" | "RangeError">(
+    name: Name,
+  ) => (typeof globalThis)[Name];
   exposeInterface: <T extends Function>(name: string, real: T) => T;
   structure: NonNullable<Parameters<typeof compileSelector>[0]["structure"]>;
 }) {
@@ -7341,8 +7347,12 @@ export function createStyles(input: {
   const sheetStates = new WeakMap<object, SheetState>();
   const attachedOptions = { disabled: false };
 
+  function convertAdopted(value: unknown): Sheet {
+    if (typeof value === "object" && value && stylesheetInstances.has(value)) return value as Sheet;
+    throw new (input.realm("TypeError"))("Expected a CSSStyleSheet");
+  }
+
   function checkAdoption(root: Raw.ParentNode, sheet: Sheet): void {
-    if (!stylesheetInstances.has(sheet)) throw new TypeError("Expected a CSSStyleSheet");
     if (constructedSheetDocuments.get(sheet) !== input.ownerDocument(root))
       throw new input.DOMException(
         "Only constructed stylesheets from the same document may be adopted",
@@ -7352,39 +7362,83 @@ export function createStyles(input: {
     anyAdoptedStylesheets = true;
   }
 
+  /** Web IDL's observable array: `values` is the list, and the proxy's target holds only expandos. */
   function adoption(root: Raw.ParentNode) {
     const existing = adopted.get(root);
     if (existing) return existing;
     const values: Sheet[] = [];
-    const view = new Proxy(values, {
-      set(target, key, value: Sheet | number) {
-        declaringTrees.delete(root);
-        adoptionRevision++;
-        if (key === "length") {
-          if (Number(value) > target.length) return false;
-          return Reflect.set(target, key, value);
-        }
-        if (typeof key === "string" && /^(?:0|[1-9]\d*)$/.test(key) && Number(key) < 0xffffffff) {
-          if (Number(key) > target.length) return false;
-          checkAdoption(root, value as Sheet);
-        }
-        return Reflect.set(target, key, value);
+    function changed(): void {
+      declaringTrees.delete(root);
+      adoptionRevision++;
+    }
+    function setLength(value: unknown): boolean {
+      const length = Number(value);
+      if (length >>> 0 !== length) throw new (input.realm("RangeError"))("Invalid array length");
+      if (length > values.length) return false;
+      values.length = length;
+      changed();
+      return true;
+    }
+    function setIndex(index: number, value: unknown): boolean {
+      if (index > values.length) return false;
+      const sheet = convertAdopted(value);
+      checkAdoption(root, sheet);
+      values.splice(index, 1, sheet);
+      changed();
+      return true;
+    }
+    const target: Sheet[] = Object.setPrototypeOf([], input.realm("Array").prototype);
+    const view = new Proxy(target, {
+      get(_, key, receiver) {
+        if (key === "length") return values.length;
+        const index = sheetIndex(key);
+        return index === undefined ? Reflect.get(target, key, receiver) : values[index];
       },
-      deleteProperty(target, key) {
+      set(_, key, value, receiver) {
+        if (key === "length") return setLength(value);
+        const index = sheetIndex(key);
+        return index === undefined
+          ? Reflect.set(target, key, value, receiver)
+          : setIndex(index, value);
+      },
+      has(_, key) {
+        const index = sheetIndex(key);
+        return index === undefined ? Reflect.has(target, key) : index < values.length;
+      },
+      ownKeys: () => [...values.keys()].map(String).concat(Reflect.ownKeys(target) as string[]),
+      getOwnPropertyDescriptor(_, key) {
+        if (key === "length")
+          return { value: values.length, writable: true, enumerable: false, configurable: false };
+        const index = sheetIndex(key);
+        if (index === undefined) return Reflect.getOwnPropertyDescriptor(target, key);
+        return index < values.length
+          ? { value: values[index], writable: true, enumerable: true, configurable: true }
+          : undefined;
+      },
+      defineProperty(_, key, descriptor) {
+        const index = sheetIndex(key);
+        if (key !== "length" && index === undefined)
+          return Reflect.defineProperty(target, key, descriptor);
+        // Items and the length keep their attributes; only a value can be defined.
+        const fixed = key !== "length";
         if (
-          typeof key === "string" &&
-          /^(?:0|[1-9]\d*)$/.test(key) &&
-          Number(key) < target.length
-        ) {
-          if (Number(key) !== target.length - 1) return false;
-          declaringTrees.delete(root);
-          adoptionRevision++;
-          target.length--;
-          return true;
-        }
-        return Reflect.deleteProperty(target, key);
+          Object.hasOwn(descriptor, "get") ||
+          Object.hasOwn(descriptor, "set") ||
+          descriptor.configurable === !fixed ||
+          descriptor.enumerable === !fixed ||
+          descriptor.writable === false
+        )
+          return false;
+        if (!Object.hasOwn(descriptor, "value")) return true;
+        return index === undefined
+          ? setLength(descriptor.value)
+          : setIndex(index, descriptor.value);
       },
-      defineProperty: () => false,
+      deleteProperty(_, key) {
+        const index = sheetIndex(key);
+        if (key !== "length" && index === undefined) return Reflect.deleteProperty(target, key);
+        return index === values.length - 1 && setLength(index);
+      },
       preventExtensions: () => false,
     });
     const entry = { values, view };
@@ -7392,14 +7446,16 @@ export function createStyles(input: {
     return entry;
   }
 
-  function setAdopted(root: Raw.ParentNode, sheets: Iterable<Sheet>): void {
-    const replacement = [...sheets];
-    for (const sheet of replacement) checkAdoption(root, sheet);
+  function setAdopted(root: Raw.ParentNode, sheets: Iterable<unknown>): void {
+    const replacement = Array.from(sheets, convertAdopted);
+    const { values } = adoption(root);
     declaringTrees.delete(root);
     adoptionRevision++;
-    const { values } = adoption(root);
     values.length = 0;
-    for (const sheet of replacement) values.push(sheet);
+    for (const sheet of replacement) {
+      checkAdoption(root, sheet);
+      values.push(sheet);
+    }
   }
 
   function sheetState(sheet: object): SheetState {
@@ -8158,7 +8214,11 @@ export function createStyles(input: {
     const { roots } = propertyTrees;
     if (!roots.length || (scope === input.document && roots.every((root) => root === scope)))
       return;
-    return roots.filter((root) => root === input.document || input.isConnected(root));
+    return roots.filter(
+      (root) =>
+        root === input.document ||
+        (input.isConnected(root) && input.ownerDocument(root) === input.document),
+    );
   }
 
   function declaresProperty(root: Raw.ParentNode): boolean {
@@ -10484,7 +10544,14 @@ export function createStyles(input: {
     const parents: { node: Raw.Element; scope: Raw.ParentNode | undefined; pseudo?: string }[] =
       pseudo
         ? [
-            { node, scope: root, pseudo },
+            // `::after::marker` inherits from `::after`, which inherits from the element.
+            ...(pseudo.match(/::[^:()]+(?:\([^)]*\))?/g) ?? [])
+              .map((_, index, chain) => ({
+                node,
+                scope: root,
+                pseudo: chain.slice(0, index + 1).join(""),
+              }))
+              .reverse(),
             { node, scope: root },
           ]
         : [{ node, scope: root }];
@@ -10542,7 +10609,7 @@ export function createStyles(input: {
       }
       let prior = result;
       const parentFrame = frame;
-      const role = element === node && (!pseudo || activePseudo) ? "target" : "ancestor";
+      const role = element === node && activePseudo === pseudo ? "target" : "ancestor";
       const documentChild = element.parentNode?.nodeName === "#document";
       let previous = activePseudo ? undefined : computedFrames.get(element)?.[role];
       let siblingAdopted = false;
@@ -11063,6 +11130,12 @@ export function createStyles(input: {
           // shares the owner's immutable values, including a deferred publisher.
           const copy: ComputedFrame = {
             ...previous,
+            // Equal inputs can come from another sheet's rules; a later edit names its own rule.
+            inputs: inputs.every(
+              ({ declaration }, index) => declaration === previous!.inputs?.[index]?.declaration,
+            )
+              ? previous.inputs
+              : inputs,
             family: previous.family ?? previous,
             reuse: undefined,
             focusRevision: undefined,

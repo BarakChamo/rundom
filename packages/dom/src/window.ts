@@ -113,6 +113,7 @@ import {
   invalidateStyleSource,
   hasAdoptedStylesheets,
   parseMediaQuery,
+  type Sheet,
   syncInlineStyle,
 } from "./styles.js";
 import { hostGlobal } from "./host-globals.js";
@@ -1287,6 +1288,7 @@ const realmTreeOperations = new WeakMap<
       root?: Raw.ParentNode,
       pseudo?: string,
     ) => ReturnType<ReturnType<typeof createStyles>["computedStyle"]>;
+    inlineSheet: (node: Raw.Element) => Sheet | null;
     templateOwner: (owner: Raw.Document) => Raw.Document;
     queueDocumentSelectionChange: (owner: Raw.Document) => void;
     frameWindow: (frame: Raw.Element) => ChildRealm["window"] | null;
@@ -3060,6 +3062,7 @@ function buildWindow(
       objectPrototype: Object.getPrototypeOf(EventTarget.prototype),
       functionPrototype: Object.getPrototypeOf(EventTarget),
       arrayValues: realmArray.prototype.values,
+      realm: (name) => (context ? Reflect.get(context, name) : globalThis[name]),
       Promise: registryPromise,
       document: source,
       ownerDocument: actualOwnerRecord,
@@ -3521,6 +3524,7 @@ function buildWindow(
       pseudo && root
         ? styles().pseudoStyle(node, root, pseudo)
         : styles().computedStyle(node, root),
+    inlineSheet,
     templateOwner,
     queueDocumentSelectionChange,
     frameWindow,
@@ -14404,17 +14408,14 @@ function buildWindow(
       this.setAttribute("media", value);
     }
     get disabled(): boolean {
-      const node = element(this);
-      return connected(node) && (styles().applyInline(node)?.disabled ?? false);
+      return inlineSheet(element(this))?.disabled ?? false;
     }
     set disabled(value: boolean) {
-      const node = element(this);
-      const sheet = connected(node) ? styles().exposeSheet(styles().applyInline(node)) : null;
+      const sheet = inlineSheet(element(this));
       if (sheet) sheet.disabled = Boolean(value);
     }
     get sheet() {
-      const node = element(this);
-      return connected(node) ? styles().exposeSheet(styles().applyInline(node)) : null;
+      return inlineSheet(element(this));
     }
   }
 
@@ -21811,6 +21812,13 @@ function buildWindow(
 
   function connected(node: Raw.Element): boolean {
     return treeRoot(node, true) === source;
+  }
+
+  /** The sheet of a connected style element, from the Window whose document holds it. */
+  function inlineSheet(node: Raw.Element): Sheet | null {
+    const realm = owningRealm(node);
+    if (realm !== token) return realmTreeOperations.get(realm)?.inlineSheet(node) ?? null;
+    return connected(node) ? styles().exposeSheet(styles().applyInline(node)) : null;
   }
 
   function startStyle(node: Raw.Element, base?: string): void {

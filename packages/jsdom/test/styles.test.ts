@@ -886,7 +886,8 @@ it("applies adopted stylesheets in order and isolates shadow scopes", () => {
     expect(() => {
       window.document.adoptedStyleSheets = [window.document.styleSheets[0]!];
     }).toThrow("Only constructed stylesheets");
-    expect(adopted).toEqual([red]);
+    // As in Web IDL, the list was emptied before the refused sheet was reached.
+    expect(adopted).toEqual([]);
   } finally {
     window.close();
   }
