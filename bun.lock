@@ -50,7 +50,7 @@
         "whatwg-mimetype": "5.0.0",
       },
       "devDependencies": {
-        "@miaskiewicz/turbo-dom": "0.8.10",
+        "@miaskiewicz/turbo-dom": "0.8.11",
         "@testing-library/dom": "10.4.2",
         "happy-dom": "21.0.4",
         "jsdom": "31.3.0",
@@ -141,7 +141,7 @@
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
 
-    "@miaskiewicz/turbo-dom": ["@miaskiewicz/turbo-dom@0.8.10", "", { "peerDependencies": { "jest-environment-node": ">=29", "vitest": ">=1" }, "optionalPeers": ["jest-environment-node", "vitest"] }, "sha512-KcmS6+6hZZhcf2HrxT3cA9v57MDsAGeGOH9LuLNP+RSrHhTz8Nik8Uly1nJAjOFmdsZvl6gQxEKWLapAcAt3lw=="],
+    "@miaskiewicz/turbo-dom": ["@miaskiewicz/turbo-dom@0.8.11", "", { "peerDependencies": { "jest-environment-node": ">=29", "vitest": ">=1" }, "optionalPeers": ["jest-environment-node", "vitest"] }, "sha512-JAkpRm0iuQs7iYR3ejfPgBliH9DH6RjClaY99JU6wXaJiEm28/DC0PLzWUpeUjtOfUX8t4NIN529YJzVA9CzAQ=="],
 
     "@oxc-project/types": ["@oxc-project/types@0.156.0", "", {}, "sha512-1Duyg48TdJNdyhEB8Xn1L36bT9Pv6GUtlKjHxOys8xkaF/rQq3XJE+bAurSK/AgIz5mGFsb77cn9Pb20+WCScw=="],
 

@@ -52,7 +52,7 @@
     "whatwg-mimetype": "5.0.0"
   },
   "devDependencies": {
-    "@miaskiewicz/turbo-dom": "0.8.10",
+    "@miaskiewicz/turbo-dom": "0.8.11",
     "@testing-library/dom": "10.4.2",
     "happy-dom": "21.0.4",
     "jsdom": "31.3.0",

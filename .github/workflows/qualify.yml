@@ -1,9 +1,9 @@
 name: jsdom 31 qualification
 on:
   push:
-    branches: [qualification/jsdom-31-0-1, plan/jsdom-parity-and-scaling]
+    branches: [main, "qualification/**"]
   pull_request:
-    branches: [qualification/jsdom-31-0-1]
+    branches: [main]
 permissions:
   contents: read
 jobs:
