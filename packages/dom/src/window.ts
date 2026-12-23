@@ -15902,6 +15902,31 @@ function buildWindow(
     const match = documentElementWithID(id);
     return match ? wrapElement(match) : null;
   }
+  function createDocumentIdIndex(): Map<string, Raw.Element | null> {
+    const index = new Map<string, Raw.Element | null>();
+    const pending = documentIdStack;
+    pushElementChildren(pending, source.childNodes);
+    // Bulk index construction shares the lookup's ordinary tree order without per-node yields.
+    while (pending.length) {
+      const node = pending.pop();
+      if (!node) continue;
+      const key = ownIdAttribute(node);
+      if (key) {
+        if (index.has(key)) (sharedDocumentIds ??= new Set()).add(key);
+        else index.set(key, node);
+      }
+      if (skipPackedText && packedLeafText(node) !== undefined) continue;
+      pushElementChildren(pending, node.childNodes);
+    }
+    return index;
+  }
+  /** The only holder of `id` in the document, null without one, undefined when it may be shared. */
+  function soleDocumentElementWithID(id: string): Raw.Element | null | undefined {
+    const holder = documentElementWithID(id);
+    if (!holder) return null;
+    documentIdIndex ??= createDocumentIdIndex();
+    return sharedDocumentIds?.has(id) ? undefined : holder;
+  }
   /** The first element in the Window's own document with `id`, in tree order, through the id index. */
   function documentElementWithID(id: string): Raw.Element | null {
     if (!id) return null;
@@ -15924,22 +15949,7 @@ function buildWindow(
         return early;
       }
       earlyDocumentId = undefined;
-      const index = new Map<string, Raw.Element | null>();
-      const pending = documentIdStack;
-      pushElementChildren(pending, source.childNodes);
-      // Bulk index construction shares the lookup's ordinary tree order without per-node yields.
-      while (pending.length) {
-        const node = pending.pop();
-        if (!node) continue;
-        const key = ownIdAttribute(node);
-        if (key) {
-          if (index.has(key)) (sharedDocumentIds ??= new Set()).add(key);
-          else index.set(key, node);
-        }
-        if (skipPackedText && packedLeafText(node) !== undefined) continue;
-        pushElementChildren(pending, node.childNodes);
-      }
-      documentIdIndex = index;
+      documentIdIndex = createDocumentIdIndex();
     }
     if (dirtyDocumentIds?.delete(id)) {
       const match = firstAttributeInOrdinaryTree({ root: source, name: id, skipPackedText });
@@ -21181,13 +21191,13 @@ function buildWindow(
     let walkedNames: Set<string> | undefined;
     function named(name: string): WeakRef<Raw.Element>[] | undefined {
       if (indexedRevision !== revision) {
-        // A text or unnamed structure edit leaves misses provable without walking the document.
-        if (
-          indexedNamedRevision === namedRevision &&
-          !walkedNames?.has(name) &&
-          documentElementWithID(name) === null
-        )
-          return undefined;
+        // A text or unnamed structure edit leaves an id's only holder, or its absence, provable
+        // without walking the document.
+        if (indexedNamedRevision === namedRevision && !walkedNames?.has(name)) {
+          const holder = soleDocumentElementWithID(name);
+          if (holder === null) return undefined;
+          if (holder?.namespaceURI === html.NS.HTML) return [new WeakRef(holder)];
+        }
         index = undefined;
         walkedNames = undefined;
         for (const node of descendants(source)) {
