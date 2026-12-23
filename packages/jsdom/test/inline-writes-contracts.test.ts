@@ -128,7 +128,7 @@ function replay(steps: readonly ((element: Styled) => void)[], reads: readonly s
     const seen: unknown[] = [];
     // Every outcome is worked out on its second appearance and remembered from the third.
     for (let round = 0; round < 3; round++) {
-      const element = window.document.createElement("div");
+      const element = window.document.createElement("div") as Styled;
       window.document.body!.append(element);
       for (const step of steps) {
         step(element);
@@ -182,7 +182,7 @@ describe("inline writes that need jsdom's own block", () => {
   it("should resolve each URL against the base it was written under", () => {
     // Given: writes and attribute texts holding URLs, directly and through a variable
     const rebase = (host: string) => (element: Styled) =>
-      element.ownerDocument.querySelector("base")!.setAttribute("href", `https://${host}.test/`);
+      element.ownerDocument!.querySelector("base")!.setAttribute("href", `https://${host}.test/`);
     // When: the document's base changes between them, before anything reads the style
     const [candidate, expected] = replay(
       [
@@ -210,9 +210,9 @@ describe("inline writes that need jsdom's own block", () => {
     const computed = window.getComputedStyle(paragraph!);
     expect(computed.color).toBe("rgb(1, 2, 3)");
     // When: the other element's style changes, then the paragraph's own
-    other!.style.width = "var(--x)";
+    other!.style.setProperty("width", "var(--x)");
     const unrelated = computed.color;
-    paragraph!.style.color = "blue";
+    paragraph!.style.setProperty("color", "blue");
     // Then: each read is current
     expect([unrelated, computed.color]).toEqual(["rgb(1, 2, 3)", "rgb(0, 0, 255)"]);
     window.close();
