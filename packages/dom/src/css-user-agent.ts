@@ -394,6 +394,27 @@ export type UserAgentSnapshot = {
 
 const noValues: ReadonlyMap<string, string> = new Map();
 
+let attributesRead: ReadonlySet<string> | undefined;
+/**
+ * The attribute names the user-agent rules read: those their selectors name, `href` for `:link`,
+ * `dir`, and the heading-level attributes.
+ */
+export function userAgentAttributes(): ReadonlySet<string> {
+  if (attributesRead) return attributesRead;
+  const names = new Set(["href", "dir", "headingoffset", "headingreset"]);
+  // The table's :is()/:not() nesting is finite.
+  const visit = (selectors: readonly UserAgentSelector[]): void => {
+    for (const { compounds } of selectors)
+      for (const { attributes, pseudos } of compounds) {
+        for (const [name] of attributes ?? []) names.add(name);
+        for (const pseudo of pseudos ?? [])
+          if (pseudo[0] === "is" || pseudo[0] === "not") visit(pseudo[1]);
+      }
+  };
+  for (const rule of userAgentTable().rules) visit(rule.selectors);
+  return (attributesRead = names);
+}
+
 /**
  * A key under which an element's matches equal those of its siblings with the same key, when the
  * matches read neither sibling position nor directionality; undefined for a focused element.
@@ -403,10 +424,14 @@ export function userAgentSiblingKey(
   context: UserAgentContext,
 ): string | undefined {
   if (context.statePseudos["focus-visible"]?.(element) === true) return;
-  let key = `${element.namespaceURI}\0${element.tagName}`;
-  // No user-agent selector reads `style`, so inline writes leave the key, and the matches, alone.
+  // The tag name alone is a string whose hash the engine already knows.
+  let key =
+    element.namespaceURI === html.NS.HTML
+      ? element.tagName
+      : `${element.namespaceURI}\0${element.tagName}`;
+  const read = userAgentAttributes();
   for (const attr of element.attrs)
-    if (attr.namespace || attr.name !== "style")
+    if (attr.namespace || read.has(attr.name))
       key += `\0${attr.namespace ?? ""}\0${attr.name}\0${attr.value}`;
   return key;
 }

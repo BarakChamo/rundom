@@ -3135,6 +3135,7 @@ function buildWindow(
       quirks: (node) => selectorKind(node) === "quirks",
       statePseudos,
       structure: selectorStructure,
+      changes: changeEpochs.dependency,
       directionality,
       report: (text, error) => options.reportStyleError?.(text, error),
       reportInvalidImport: (url, base) =>

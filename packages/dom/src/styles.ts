@@ -43,14 +43,14 @@ import { inheritedProperties as inherited } from "./css-inherited.js";
 import {
   matchUserAgentRules,
   userAgentEntries,
+  userAgentAttributes,
   userAgentSiblingKey,
   type UserAgentMatches,
   isUserAgentLonghand,
   userAgentSnapshot,
-  type UserAgentSelector,
   type UserAgentSnapshot,
 } from "./css-user-agent.js";
-import { userAgentTable } from "./css-user-agent-rules.js";
+import type { ChangeDependency, ChangeEpochs } from "./change-epochs.js";
 import { logicalCounterparts, logicalGroups, logicalPairs } from "./css-logical.js";
 import { acceptsAnchors, anchorComponents } from "./css-anchor.js";
 import { hasContextlessPercentage, serializeCSSMath } from "./css-numeric.js";
@@ -4541,27 +4541,6 @@ function sourceReads(record: SheetRecord): SourceReads {
   return reads;
 }
 
-let userAgentNames: readonly string[] | undefined;
-/**
- * The attribute names jsdom's default stylesheet's selectors read, lowercased. Its `:link` and
- * `:dir()` also read `href` and `dir`, which scoped style invalidation never skips anyway.
- */
-function userAgentAttributeNames(): readonly string[] {
-  if (userAgentNames) return userAgentNames;
-  const names = new Set<string>();
-  // The table's :is()/:not() nesting is finite.
-  const visit = (selectors: readonly UserAgentSelector[]): void => {
-    for (const { compounds } of selectors)
-      for (const { attributes, pseudos } of compounds) {
-        for (const [name] of attributes ?? []) names.add(name.toLowerCase());
-        for (const pseudo of pseudos ?? [])
-          if (pseudo[0] === "is" || pseudo[0] === "not") visit(pseudo[1]);
-      }
-  };
-  for (const rule of userAgentTable().rules) visit(rule.selectors);
-  return (userAgentNames = [...names]);
-}
-
 const statelessSelections = new Map<string, RuleSelection>();
 const windowSelections = new WeakMap<StatePseudos, Map<string, RuleSelection>>();
 // Each Window's structure counter, keyed like its selection cache, so stepped `:nth-*(An+B)` in
@@ -6260,6 +6239,7 @@ export function createStyles(input: {
   writeInlineStyle: (node: Raw.Element, text: string) => void;
   exposeInterface: <T extends Function>(name: string, real: T) => T;
   structure: NonNullable<SelectorEnvironment["structure"]>;
+  changes: ChangeEpochs["dependency"];
 }) {
   windowStructures.set(input.statePseudos, input.structure);
   // Adopted sheets change without a DOM mutation, so computed-style frame reuse stops in this Window.
@@ -8195,22 +8175,26 @@ export function createStyles(input: {
     return known;
   }
 
-  let userAgentMatchRevision: number | undefined;
+  let userAgentReads: ChangeDependency | undefined;
+  let userAgentMatchStamp: number | undefined;
   let userAgentMatchSiblings: WeakMap<Raw.ParentNode, Map<string, UserAgentMatches>> | undefined;
 
-  /** The user-agent matches of `element`, shared with its like siblings within one document revision. */
+  /**
+   * The user-agent matches of `element`, shared with its like siblings until the structure or an
+   * attribute those rules read changes.
+   */
   function sharedUserAgentMatches(
     element: Raw.Element,
     root: Raw.ParentNode | undefined,
   ): UserAgentMatches {
-    const revision = root === input.document ? input.styleRevision(root) : undefined;
     const parent = element.parentNode;
-    const key = revision === undefined || !parent ? undefined : userAgentSiblingKey(element, input);
+    const key = root === input.document && parent ? userAgentSiblingKey(element, input) : undefined;
     if (key === undefined || !parent) return matchUserAgentRules(element, input);
-    if (userAgentMatchRevision !== revision) {
-      // User-agent rules never read inline style, so matches outlive revisions that only it advanced.
-      if (!onlyInlineSteps(userAgentMatchRevision, revision)) userAgentMatchSiblings = undefined;
-      userAgentMatchRevision = revision;
+    userAgentReads ??= input.changes(["structure"], [...userAgentAttributes()]);
+    const stamp = userAgentReads.stamp();
+    if (userAgentMatchStamp !== stamp) {
+      userAgentMatchSiblings = undefined;
+      userAgentMatchStamp = stamp;
     }
     const siblings = (userAgentMatchSiblings ??= new WeakMap());
     let known = siblings.get(parent);
@@ -8338,7 +8322,7 @@ export function createStyles(input: {
   function readsOf(entries: SheetRecord[]): NonNullable<typeof sheetReads> {
     if (sheetReads?.entries === entries) return sheetReads;
     let text = false;
-    let names: Set<string> | undefined = new Set(userAgentAttributeNames());
+    let names: Set<string> | undefined = new Set(userAgentAttributes());
     let selectorOnly = [...names].some(isSelectorOnlyName);
     for (const record of entries) {
       const source = sourceReads(record);
@@ -8375,19 +8359,6 @@ export function createStyles(input: {
   /** True when no document rule's selector can read a `style` attribute (conservatively). */
   function selectorsIgnoreStyleAttribute(): boolean {
     return readsOf(collect(input.document)).names?.has("style") === false;
-  }
-
-  /** Whether every revision after `from` up to `to` was advanced by one CSSOM inline write. */
-  function onlyInlineSteps(from: number | undefined, to: number | undefined): boolean {
-    const steps = inlineSteps;
-    return (
-      steps !== undefined &&
-      from !== undefined &&
-      to !== undefined &&
-      from >= steps.base &&
-      from < to &&
-      to === steps.base + steps.count
-    );
   }
 
   /** Whether every revision after `proven` up to `current` was an inline write that `node` cannot see. */
