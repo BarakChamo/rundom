@@ -8,7 +8,7 @@ import {
   directShorthand,
   directSpecifiedValue,
 } from "./css-direct-values.js";
-import { canonicalDirectSelector } from "./selector-parser.js";
+import type { ComplexSelector } from "./selector-matcher.js";
 
 const require = createRequire(import.meta.url);
 type Property = { initial?: string | null; inherited?: boolean };
@@ -117,6 +117,9 @@ function detachedDeclaration(declarations: readonly unknown[]) {
       setProperty(name: string, value: string, priority: string): void;
       removeProperty(name: string): string;
       getPropertyValue(property: string): string;
+      getPropertyPriority(property: string): string;
+      readonly length: number;
+      item(index: number): string;
     };
   } = require("rundom-css-reference/lib/jsdom/living/css/CSSStyleDeclaration-impl.js");
   return new Declaration(globalThis, [], { baseURL: "about:blank", declarations });
@@ -203,15 +206,6 @@ function shorthandIndex(): ReadonlyMap<string, readonly ShorthandEntry[]> {
   return shorthandsByLonghand;
 }
 
-/** jsdom's outline text for the longhands `outline: none` stores; other outlines decline. */
-function initialOutline(read: (name: string) => string): string | undefined {
-  return read("outline-width") === "medium" &&
-    read("outline-style") === "none" &&
-    read("outline-color") === "currentcolor"
-    ? "currentcolor"
-    : undefined;
-}
-
 /**
  * jsdom's declaration block serialization (serialize.js serializeDeclarationBlock) for blocks of
  * stored longhands whose completed shorthands the direct tier serializes, or undefined to decline.
@@ -267,8 +261,11 @@ function directDeclarationBlock(text: string): string | undefined {
       for (let i = index + 1; i < last; i++)
         if (!longhands.includes(declarations[i]!.name)) return undefined;
       const read = (longhand: string) => declarations[byName.get(longhand)!]!.value;
+      // An all-initial outline prints its first declared component.
       const shorthandValue =
-        shorthand.name === "outline" ? initialOutline(read) : directShorthand(shorthand.name, read);
+        shorthand.name === "outline" && name !== "outline-width"
+          ? undefined
+          : directShorthand(shorthand.name, read);
       if (shorthandValue === undefined) return undefined;
       list.push(`${shorthand.name}: ${shorthandValue}${suffix}`);
       for (const longhand of longhands) serialized.add(longhand);
@@ -462,15 +459,27 @@ interface ConditionSyntax {
   name: string;
   query: string;
 }
+const ruleContexts = new Map<string, object>();
+/** The parse context of a top-level rule such as `@container` in a detached stylesheet. */
+export function ruleContext(name: string): object {
+  const {
+    createVirtualContext,
+  }: {
+    createVirtualContext(global: object, rule: string): object;
+  } = require("rundom-css-reference/lib/jsdom/living/css/parse/context.js");
+  return remembered(ruleContexts, name, 16, () => createVirtualContext(globalThis, name));
+}
+
 export function parseContainerConditions(
   text: string,
 ): { text: string; conditions: readonly ConditionSyntax[] } | undefined {
   const {
     parseGrammar,
   }: {
-    parseGrammar(text: string, grammar: string): unknown;
+    parseGrammar(text: string, grammar: string, context: object): unknown;
   } = require("rundom-css-reference/lib/jsdom/living/css/parse/parser.js");
-  const ast = parseGrammar(text, "<container-condition>#");
+  // Without its rule, the grammar takes every feature for unknown syntax and keeps its spelling.
+  const ast = parseGrammar(text, "<container-condition>#", ruleContext("@container"));
   if (!Array.isArray(ast)) return;
   const {
     serializeComponentValue,
@@ -484,33 +493,78 @@ export function parseContainerConditions(
 }
 
 /**
- * Returns the reference serialization of a selector list, or undefined when it is invalid.
- * Lists in the direct grammar are serialized without loading the reference engine.
+ * Whether a selector list is invalid for a -moz-, -ms- or -o- pseudo, which the reference grammar
+ * never defines. False when a forgiving list, escape, string or comment needs the full grammar.
  */
-// A -moz-, -ms- or -o- pseudo, which the reference grammar never defines; outside forgiving
-// lists (and escapes, strings and comments) it makes the whole list invalid.
-const undefinedVendorPseudo = /:(?:-moz-|-ms-|-o-)/i;
-
-export function canonicalSelectorList(
-  text: string,
-  namespaces?: ReadonlyMap<string, string>,
-): string | undefined {
-  if (undefinedVendorPseudo.test(text) && !/[(\\"'/]/.test(text)) return undefined;
-  return (
-    (namespaces?.size ? undefined : canonicalDirectSelector(text)) ??
-    referenceSelectorList(text, namespaces)
-  );
+export function hasUndefinedVendorPseudo(text: string): boolean {
+  return /:(?:-moz-|-ms-|-o-)/i.test(text) && !/[(\\"'/]/.test(text);
 }
 
-const canonicalSelectors = new Map<string, string | null>();
-/** Serializes a selector list through the pinned reference grammar. */
-export function referenceSelectorList(
+const parsedSelectors = new Map<string, readonly ComplexSelector[] | null>();
+/** Parses selectors with the reference grammar into its syntax tree; undefined when invalid. */
+export function parseReferenceSelectors(
   text: string,
   namespaces?: ReadonlyMap<string, string>,
-): string | undefined {
-  const shared = !namespaces?.size && text.length <= 1024;
-  const cached = shared ? canonicalSelectors.get(text) : undefined;
-  if (cached !== undefined) return cached ?? undefined;
+  relative = false,
+): readonly ComplexSelector[] | undefined {
+  // A query asks for its candidates, its dependencies and its predicate in turn.
+  const shared = !relative && !namespaces?.size && text.length <= 1024;
+  const known = shared ? parsedSelectors.get(text) : undefined;
+  if (known !== undefined) return known ?? undefined;
+  const parsed = parseSelectorGrammar(
+    text,
+    relative ? "<relative-selector-list>" : "<selector-list>",
+    ["@style"],
+    namespaces,
+  );
+  const selectors = Array.isArray(parsed) ? (parsed as readonly ComplexSelector[]) : undefined;
+  if (shared) {
+    if (parsedSelectors.size >= 128) parsedSelectors.clear();
+    parsedSelectors.set(text, selectors ?? null);
+  }
+  return selectors;
+}
+
+/** The parsed selectors of `@scope (start) to (end)` or of `@import`'s `scope()`. */
+export type ScopeSelectors = {
+  readonly start?: readonly ComplexSelector[];
+  readonly end?: readonly ComplexSelector[];
+};
+
+/**
+ * Parses the prelude of an `@scope` rule, or returns undefined when it is invalid. Inside a style
+ * or scope rule, `nesting`, its start is relative to that rule.
+ */
+export function parseScopeBoundaries(
+  text: string,
+  namespaces?: ReadonlyMap<string, string>,
+  nesting?: "style" | "scope",
+): ScopeSelectors | undefined {
+  type Block = { readonly value: readonly ComplexSelector[] };
+  const rules = nesting ? [`@${nesting}`, "@scope"] : ["@scope"];
+  const parsed = parseSelectorGrammar(text, "<scope-boundaries>?", rules, namespaces);
+  const {
+    isFailure,
+    isOmitted,
+  }: {
+    isFailure(value: unknown): boolean;
+    isOmitted(value: unknown): boolean;
+  } = require("rundom-css-reference/lib/jsdom/living/css/values/value.js");
+  if (isFailure(parsed)) return undefined;
+  if (isOmitted(parsed)) return {};
+  const [start, end] = parsed as readonly [Block, readonly [unknown, Block]];
+  return {
+    ...(!isOmitted(start) && { start: start.value }),
+    ...(!isOmitted(end) && { end: end[1].value }),
+  };
+}
+
+function parseSelectorGrammar(
+  text: string,
+  grammar: string,
+  rules: readonly string[],
+  namespaces: ReadonlyMap<string, string> | undefined,
+): unknown {
   const {
     parseGrammar,
   }: {
@@ -519,150 +573,28 @@ export function referenceSelectorList(
   const {
     createVirtualContext,
   }: {
-    createVirtualContext(global: object, name: string): { namespaces: Map<string, string> };
+    createVirtualContext(
+      global: object,
+      names: readonly string[],
+    ): { namespaces: Map<string, string> };
   } = require("rundom-css-reference/lib/jsdom/living/css/parse/context.js");
-  const context = createVirtualContext(globalThis, "@style");
+  const context = createVirtualContext(globalThis, rules);
   if (namespaces) for (const [prefix, uri] of namespaces) context.namespaces.set(prefix, uri);
-  const parsed = parseGrammar(text, "<selector-list>", context);
+  return parseGrammar(text, grammar, context);
+}
+
+/** Serializes parsed selectors as CSSOM does. */
+export function serializeReferenceSelectors(
+  selectors: readonly ComplexSelector[],
+  namespaces?: ReadonlyMap<string, string>,
+): string {
   const {
     serializeNativeSelector,
   }: {
-    serializeNativeSelector(value: unknown, context: object): string;
+    serializeNativeSelector(value: ComplexSelector, context: object): string;
   } = require("rundom-css-reference/lib/jsdom/living/css/utils/serialize-selectors.js");
-  const result = Array.isArray(parsed)
-    ? serializeNativeSelector(parsed, { selectorNamespaces: context.namespaces })
-    : undefined;
-  if (shared) {
-    if (canonicalSelectors.size >= 256) canonicalSelectors.clear();
-    canonicalSelectors.set(text, result ?? null);
-  }
-  return result;
-}
-
-/** Evaluates selector feature support, including discarded branches in forgiving lists. */
-export function selectorFeatureSupported(selector: string): boolean {
-  const {
-    parseGrammar,
-  }: {
-    parseGrammar(text: string, grammar: string, global: object): unknown;
-  } = require("rundom-css-reference/lib/jsdom/living/css/parse/parser.js");
-  const {
-    isFailure,
-  }: {
-    isFailure(value: unknown): boolean;
-  } = require("rundom-css-reference/lib/jsdom/living/css/values/value.js");
-  const evaluate: (
-    condition: unknown,
-    global: object,
-  ) => boolean = require("rundom-css-reference/lib/jsdom/living/css/match/support.js");
-  const condition = parseGrammar(`(selector(${selector}))`, "<supports-condition>", globalThis);
-  return !isFailure(condition) && evaluate(condition, globalThis);
-}
-
-export function validPseudoSelectorList(
-  text: string,
-  namespaces?: ReadonlyMap<string, string>,
-): boolean {
-  return canonicalSelectorList(text, namespaces) !== undefined;
-}
-
-// Width and height ranges in px, as responsive CSS-in-JS writes them, serialize and match without
-// the reference engine; css-media-direct.test.ts compares every admitted shape with the grammar.
-const directFeatureSource = String.raw`\(\s*(min-|max-)?(width|height)\s*:\s*(\d{1,6}(?:\.\d{1,4})?)px\s*\)`;
-const directMedia = new RegExp(
-  String.raw`^\s*(?:(only\s+screen|screen|all)\s+and\s+)?(${directFeatureSource}(?:\s+and\s+${directFeatureSource})*)\s*$`,
-);
-const directFeature = new RegExp(directFeatureSource, "g");
-
-// Discrete features whose value the reference matches against a fixed answer: [valid values, match].
-const discreteFeatures = new Map<string, readonly [ReadonlySet<string>, string]>(
-  Object.entries({
-    hover: ["hover none", "hover"],
-    "any-hover": ["hover none", "hover"],
-    pointer: ["none coarse fine", "fine"],
-    "any-pointer": ["none coarse fine", "fine"],
-    "prefers-reduced-motion": ["no-preference reduce", "no-preference"],
-    "forced-colors": ["none active", "none"],
-  } as const).map(([name, [words, match]]) => [name, [new Set(words.split(" ")), match]]),
-);
-// A conjunction of discrete features, each with a value or in boolean context, as toast and
-// drawer libraries write them: `(hover: none) and (pointer: coarse)`, `(prefers-reduced-motion)`.
-const directDiscreteSource = String.raw`\(\s*([a-z-]+)\s*(?::\s*([a-z-]+)\s*)?\)`;
-const directDiscrete = new RegExp(
-  String.raw`^\s*${directDiscreteSource}(?:\s+and\s+${directDiscreteSource})*\s*$`,
-);
-const directDiscreteFeature = new RegExp(directDiscreteSource, "g");
-// The value each discrete feature's boolean context treats as false.
-const falseInBooleanContext = new Set(["none", "no-preference"]);
-
-/** Serializes and matches a conjunction of known discrete features, or returns undefined. */
-function directDiscreteQuery(text: string): { media: string; matches: boolean } | undefined {
-  if (!directDiscrete.test(text)) return;
-  let matches = true;
-  const features: string[] = [];
-  for (const [, name = "", value] of text.matchAll(directDiscreteFeature)) {
-    const feature = discreteFeatures.get(name);
-    if (!feature) return;
-    const [values, device] = feature;
-    if (value === undefined) {
-      features.push(`(${name})`);
-      matches &&= !falseInBooleanContext.has(device);
-    } else {
-      if (!values.has(value)) return;
-      features.push(`(${name}: ${value})`);
-      matches &&= value === device;
-    }
-  }
-  return { media: features.join(" and "), matches };
-}
-
-/** Parses a lowercase query of px width/height ranges or of discrete features for the default 1024x768 device, or returns undefined. */
-export function directMediaQuery(text: string): { media: string; matches: boolean } | undefined {
-  const discrete = directDiscreteQuery(text);
-  if (discrete) return discrete;
-  const query = directMedia.exec(text);
-  if (!query) return;
-  const type = query[1]?.replace(/\s+/, " ");
-  let matches = true;
-  const features: string[] = [];
-  for (const [, range = "", axis, number] of query[2]!.matchAll(directFeature)) {
-    const value = Number(number);
-    const size = axis === "width" ? 1024 : 768;
-    features.push(`(${range}${axis}: ${value}px)`);
-    matches &&=
-      range === "min-" ? size >= value : range === "max-" ? size <= value : size === value;
-  }
-  return {
-    media: (type && type !== "all" ? `${type} and ` : "") + features.join(" and "),
-    matches,
-  };
-}
-
-/** Parses one query and precomputes its result for the default headless device. */
-export function defaultMediaQuery(text: string): { media: string; matches?: boolean } {
-  return directMediaQuery(text) ?? referenceMediaQuery(text);
-}
-
-/** The pinned grammar's parse, serialization and default-device match of one media query. */
-export function referenceMediaQuery(text: string): { media: string; matches?: boolean } {
-  const {
-    parseGrammar,
-  }: {
-    parseGrammar(text: string, grammar: string): object[];
-  } = require("rundom-css-reference/lib/jsdom/living/css/parse/parser.js");
-  const {
-    serializeComponentValue,
-  }: {
-    serializeComponentValue(ast: object): string;
-  } = require("rundom-css-reference/lib/jsdom/living/css/serialize.js");
-  const ast = parseGrammar(text, "<media-query-list>");
-  const media = serializeComponentValue(ast);
-  // Page color scheme and scripting depend on the owning document.
-  if (/prefers-color-scheme|scripting/i.test(media)) return { media };
-  const match: (
-    ast: object,
-  ) => boolean = require("rundom-css-reference/lib/jsdom/living/css/match/media.js");
-  return { media, matches: match(ast) };
+  const context = { selectorNamespaces: namespaces ?? new Map<string, string>() };
+  return selectors.map((selector) => serializeNativeSelector(selector, context)).join(", ");
 }
 
 /** Position-area resolves axes without element or layout inputs. */
@@ -691,7 +623,7 @@ export function grammarLonghands(name: string): readonly string[] | undefined {
   if (
     name !== "all" &&
     name !== "font" &&
-    !/^(?:(?:(?:row|column)-)?rule|grid|corner|animation|font-variant|white-space|text-wrap|text-spacing|font-synthesis|size|border-(?:block|inline)(?:-(?:start|end))?|scroll-timeline|view-timeline|text-align|border-radius|border-image|contain-intrinsic-size|flex|text-emphasis|text-decoration-inset|container|flex-flow|caret|margin-block|margin-inline|padding-block|padding-inline|vertical-align|transition|gap|grid-gap|inset|scroll-padding|scroll-margin|place|list-style|text-box|overflow-clip-margin|mask|columns|column-rule|position-try|offset)(?:-|$)/.test(
+    !/^(?:(?:(?:row|column)-)?rule|grid|corner|animation|font-variant|white-space|text-wrap|text-spacing|font-synthesis|size|border-(?:block|inline)(?:-(?:start|end))?|scroll-timeline|view-timeline|text-align|border-radius|border-image|contain-intrinsic-size|flex|text-emphasis|text-decoration-inset|container|flex-flow|caret|margin-block|margin-inline|padding-block|padding-inline|vertical-align|transition|gap|grid-gap|inset|scroll-padding|scroll-margin|place|list-style|text-box|overflow-clip-margin|mask|columns|column-rule|position-try|offset|timeline-trigger|line-clamp|-webkit-line-clamp|marker|interest-delay|max-size|min-size|overscroll-behavior|-webkit-text-stroke|border-(?:top|right|bottom|left)-radius|border-clip|text-decoration-skip|color-adjust|glyph-orientation-vertical|page-break|outline)(?:-|$)/.test(
       name,
     )
   )
@@ -827,12 +759,32 @@ export type FunctionRuleData<List> = {
   deleteRule(index: number): void;
 };
 
+// The rules inside an @function body are the reference's own; scripts see them as this Window's.
+const referenceChildInterfaces = [
+  "CSSRuleList",
+  "MediaList",
+  "CSSSupportsRule",
+  "CSSMediaRule",
+  "CSSContainerRule",
+] as const;
+type ReferenceChildInterface = (typeof referenceChildInterfaces)[number] | "CSSRule";
+
+/** Copies every inherited member onto a prototype, so it can inherit from another interface. */
+function ownInheritedMembers(prototype: object): void {
+  let ancestor: object | null = Object.getPrototypeOf(prototype);
+  for (; ancestor && ancestor !== Object.prototype; ancestor = Object.getPrototypeOf(ancestor))
+    for (const key of Reflect.ownKeys(ancestor))
+      if (!Object.hasOwn(prototype, key))
+        Object.defineProperty(prototype, key, Object.getOwnPropertyDescriptor(ancestor, key)!);
+}
+
 /** Binds the descriptor grammar to the owning stylesheet's URL and invalidation callbacks. */
 export function createDescriptorRuleParser(
   baseURL: () => string,
   changed: () => void,
   declarationPrototype: () => object,
   exposeInterface: <T extends Function>(name: string, real: T) => T,
+  rulePrototype: (name: ReferenceChildInterface) => object,
 ) {
   // Interface reads must not initialize the grammar, so the parser loads with the first rule.
   function parseRule(text: string, global: object) {
@@ -855,10 +807,10 @@ export function createDescriptorRuleParser(
     Error,
     Number,
     String,
-    DOMException,
     _document: { baseURLSerialized: baseURL, _clearStyleSheetCache: changed },
   };
   for (const name of [
+    "DOMException",
     "CSSRule",
     "CSSPositionTryRule",
     "CSSFontFeatureValuesRule",
@@ -900,7 +852,11 @@ export function createDescriptorRuleParser(
   return {
     pageInterfaces,
     descriptor<T extends object>(
-      binding: "CSSCounterStyleRule" | "CSSViewTransitionRule" | "CSSPageRule",
+      binding:
+        | "CSSCounterStyleRule"
+        | "CSSFontPaletteValuesRule"
+        | "CSSViewTransitionRule"
+        | "CSSPageRule",
       text: string,
     ): BoundRule<T> | undefined {
       if (binding === "CSSPageRule") pageInterfaces();
@@ -939,6 +895,7 @@ export function createDescriptorRuleParser(
           "CSSGroupingRule",
           "CSSConditionRule",
           "CSSSupportsRule",
+          "MediaList",
           "CSSMediaRule",
           "CSSContainerRule",
           "CSSFunctionRule",
@@ -950,6 +907,14 @@ export function createDescriptorRuleParser(
           );
           idl.install(globals, ["Window"]);
         }
+        const child = (name: string): object => Reflect.get(globals, name).prototype;
+        for (const name of referenceChildInterfaces) ownInheritedMembers(child(name));
+        ownInheritedMembers(child("CSSFunctionDeclarations"));
+        for (const name of referenceChildInterfaces) {
+          Reflect.deleteProperty(child(name), "constructor");
+          Object.setPrototypeOf(child(name), rulePrototype(name));
+        }
+        Object.setPrototypeOf(child("CSSFunctionDeclarations"), rulePrototype("CSSRule"));
         exposeInterface("CSSFunctionDeclarations", Reflect.get(globals, "CSSFunctionDeclarations"));
         exposeInterface("CSSFunctionDescriptors", Reflect.get(globals, "CSSFunctionDescriptors"));
       }

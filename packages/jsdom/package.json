@@ -52,10 +52,19 @@
     "whatwg-mimetype": "5.0.0"
   },
   "devDependencies": {
-    "@miaskiewicz/turbo-dom": "0.8.10",
+    "@miaskiewicz/turbo-dom": "0.8.11",
     "@testing-library/dom": "10.4.2",
+    "canvas-backend": "npm:@napi-rs/canvas@1.0.13",
     "happy-dom": "21.0.4",
     "jsdom": "31.3.0",
     "zod": "4.6.7"
+  },
+  "peerDependencies": {
+    "@napi-rs/canvas": "^1.0.13"
+  },
+  "peerDependenciesMeta": {
+    "@napi-rs/canvas": {
+      "optional": true
+    }
   }
 }

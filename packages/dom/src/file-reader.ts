@@ -144,7 +144,8 @@ export function createFileReader(input: {
     }
 
     #fire(type: string, size?: number): void {
-      this.dispatchEvent(
+      events.fire(
+        this,
         events.trusted(
           new ProgressEvent(
             type,

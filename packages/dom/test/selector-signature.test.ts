@@ -6,7 +6,7 @@ import {
   type DefaultTreeAdapterTypes as Raw,
 } from "parse5";
 import { describe, expect, it } from "vitest";
-import { compileSelector } from "../src/selectors.js";
+import { compileSelector } from "../src/selector-matcher.js";
 import { parseDirectSelector } from "../src/selector-parser.js";
 import {
   forgetSelectorSignature,

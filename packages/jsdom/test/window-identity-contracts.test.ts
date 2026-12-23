@@ -49,7 +49,10 @@ const dataInterfaces = [
 ] as const;
 
 /** Known differences from jsdom 31.3.0; a new entry means the Window build changed what reflection sees. */
-const sharedOnlyInRunDOM = ["Blob", "File", "Headers", "URLSearchParams"];
+const sharedOnlyInRunDOM = {
+  host: ["Blob", "File", "Headers", "URLSearchParams"],
+  vm: [] as string[],
+};
 const keysOnlyInRunDOM = [
   "CustomStateSet",
   "DataTransfer",
@@ -67,8 +70,6 @@ const keysOnlyInRunDOM = [
   "TextEncoderStream",
   "TransformStream",
   "WritableStream",
-  // jsdom 31.3.0 gap, not yet ported: jsdom dropped XPathException.
-  "XPathException",
   "oncommand",
   "onpagereveal",
   "onpageswap",
@@ -76,15 +77,7 @@ const keysOnlyInRunDOM = [
   "onselectstart",
 ];
 // jsdom's underscore-prefixed implementation members are excluded before comparing.
-const keysOnlyInJsdom = [
-  "CSSFontPaletteValuesRule",
-  "CSSPseudoElement",
-  "captureEvents",
-  // jsdom 31.3.0 gap, not yet ported: matchMedia.
-  "matchMedia",
-  "releaseEvents",
-  "reportError",
-];
+const keysOnlyInJsdom = ["CSSPseudoElement"];
 // RunDOM builds these on first read, so their bindings are accessors where jsdom has data.
 const accessorOnlyInRunDOM = [
   "AbortController",
@@ -97,6 +90,7 @@ const accessorOnlyInRunDOM = [
   "CSSFontFaceDescriptors",
   "CSSFontFaceRule",
   "CSSFontFeatureValuesRule",
+  "CSSFontPaletteValuesRule",
   "CSSFunctionDeclarations",
   "CSSFunctionDescriptors",
   "CSSFunctionRule",
@@ -145,7 +139,6 @@ const accessorOnlyInRunDOM = [
   "MimeTypeArray",
   "MutationObserver",
   "MutationRecord",
-  "NodeFilter",
   "NodeIterator",
   "Plugin",
   "PluginArray",
@@ -155,6 +148,7 @@ const accessorOnlyInRunDOM = [
   "StyleSheetList",
   "TreeWalker",
   "URL",
+  "URLSearchParams",
   "WebKitCSSMatrix",
   "WebSocket",
   "XMLHttpRequest",
@@ -182,8 +176,6 @@ const prototypeTagsDifferingFromJsdom = [
   "MediaList",
   "MutationObserver",
   "StyleSheet",
-  "XPathEvaluator",
-  "XPathExpression",
 ];
 
 /** Runs `read` on two fresh Windows of one implementation and closes them. */
@@ -345,7 +337,7 @@ describe("Window identity against jsdom", () => {
       const differing = ours
         .filter(([name, facts]) => reference.has(name) && reference.get(name) !== facts)
         .map(([name]) => name);
-      expect(differing.toSorted()).toEqual(sharedOnlyInRunDOM);
+      expect(differing.toSorted()).toEqual(sharedOnlyInRunDOM[label]);
       for (const name of dataInterfaces) expect(new Map(ours).get(name), name).toBe("false false");
     });
 

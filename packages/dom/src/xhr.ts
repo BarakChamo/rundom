@@ -633,7 +633,7 @@ export function createXHR<Document>(
       this.#active = active;
       const windowSignal = context.signal();
       const signal = AbortSignal.any([active.signal, windowSignal]);
-      this.dispatchEvent(events.trusted(new ProgressEvent("loadstart")));
+      events.fire(this, events.trusted(new ProgressEvent("loadstart")));
       if (this.#active !== active) return;
       if (signal.aborted) {
         this.#active = undefined;
@@ -665,7 +665,7 @@ export function createXHR<Document>(
             this.#received += chunk.byteLength;
             this.#transition(3);
             if (this.#active === active)
-              this.dispatchEvent(this.#progress("progress", this.#received));
+              events.fire(this, this.#progress("progress", this.#received));
           },
         },
         startTime,
@@ -738,8 +738,8 @@ export function createXHR<Document>(
       this.#transition(4);
       if (this.#state !== 4 || !this.#response) return;
       const size = this.#response.bytes.byteLength;
-      this.dispatchEvent(this.#progress("load", size));
-      this.dispatchEvent(this.#progress("loadend", size));
+      events.fire(this, this.#progress("load", size));
+      events.fire(this, this.#progress("loadend", size));
     }
 
     abort(): void {
@@ -841,20 +841,21 @@ export function createXHR<Document>(
       if (this.#state < 3 && response.bytes.byteLength > 0) {
         this.#transition(3);
         if (this.#active === active)
-          this.dispatchEvent(this.#progress("progress", response.bytes.byteLength));
+          events.fire(this, this.#progress("progress", response.bytes.byteLength));
       }
-      if (response.bytes.byteLength === 0) this.dispatchEvent(this.#progress("progress", 0));
+      if (response.bytes.byteLength === 0) events.fire(this, this.#progress("progress", 0));
       if (this.#active !== active) return;
       this.#active = undefined;
       context.recordResourceTiming(request.url, startTime);
       this.#transition(4);
       if (this.#state !== 4) return;
-      this.dispatchEvent(this.#progress("load", response.bytes.byteLength));
-      this.dispatchEvent(this.#progress("loadend", response.bytes.byteLength));
+      events.fire(this, this.#progress("load", response.bytes.byteLength));
+      events.fire(this, this.#progress("loadend", response.bytes.byteLength));
     }
 
     #uploadProgress(type: string, loaded: number, total: number): void {
-      this.#upload.dispatchEvent(
+      events.fire(
+        this.#upload,
         events.trusted(new ProgressEvent(type, { loaded, total, lengthComputable: total > 0 })),
       );
     }
@@ -887,14 +888,14 @@ export function createXHR<Document>(
           this.#uploadProgress("loadend", 0, 0);
         }
       }
-      this.dispatchEvent(events.trusted(new ProgressEvent(type)));
-      this.dispatchEvent(events.trusted(new ProgressEvent("loadend")));
+      events.fire(this, events.trusted(new ProgressEvent(type)));
+      events.fire(this, events.trusted(new ProgressEvent("loadend")));
     }
 
     #transition(state: number): void {
       if (this.#state === state && state !== this.LOADING) return;
       this.#state = state;
-      this.dispatchEvent(events.trusted(new Event("readystatechange")));
+      events.fire(this, events.trusted(new Event("readystatechange")));
     }
     #mime(): string {
       return this.#mimeOverride ?? this.getResponseHeader("content-type") ?? "";

@@ -143,7 +143,45 @@ function serializeContent(value: string): string | undefined {
 const keywordValues = new Map<string, ReadonlySet<string>>([
   ["text-transform", new Set(["none", "uppercase", "lowercase", "capitalize"])],
   ["text-decoration-line", new Set(["none", "underline", "overline", "line-through"])],
+  [
+    "display",
+    new Set(
+      "-webkit-box -webkit-inline-box -webkit-flex -webkit-inline-flex -ms-inline-flexbox -ms-grid -ms-inline-grid".split(
+        " ",
+      ),
+    ),
+  ],
+  ["background-size", new Set(["auto", "cover", "contain"])],
 ]);
+
+/** A clip rectangle of lengths and `auto`, whose commas are all present or all absent. */
+function serializeClip(value: string): string | undefined {
+  const separator = value.includes(",") ? "," : " ";
+  const sides = /^rect\(([^()]*)\)$/.exec(value)?.[1]?.split(separator);
+  if (sides?.length !== 4) return undefined;
+  const served: string[] = [];
+  for (const side of sides) {
+    const text = side.trim();
+    const length = text === "auto" ? text : serializeDimension(text, negativeLength);
+    if (length === undefined) return undefined;
+    served.push(length);
+  }
+  return `rect(${served.join(separator === "," ? ", " : " ")})`;
+}
+
+const timeLists = new Map([
+  ["transition-duration", false],
+  ["transition-delay", true],
+  ["animation-duration", false],
+  ["animation-delay", true],
+]);
+function serializeList(
+  value: string,
+  serialize: (text: string) => string | undefined,
+): string | undefined {
+  const parts = value.split(",").map((part) => serialize(part.trim()));
+  return parts.includes(undefined) ? undefined : parts.join(", ");
+}
 
 /** Returns the reference's specified serialization of a declaration value, or undefined to decline. */
 export function directSpecifiedValue(name: string, value: string): string | undefined {
@@ -152,7 +190,21 @@ export function directSpecifiedValue(name: string, value: string): string | unde
   if (name === "content") return serializeContent(value);
   // Emotion's prefixer writes flex-grow under this legacy name too.
   if (name === "-webkit-box-flex") return serializeFactor(value);
-  if (name === "transition-timing-function") return directEasingList(value);
+  if (name === "transition-timing-function" || name === "animation-timing-function")
+    return directEasingList(value);
+  if (name === "clip") return serializeClip(value);
+  const negative = timeLists.get(name);
+  if (negative !== undefined) return serializeList(value, (text) => serializeTime(text, negative));
+  if (name === "transition-property")
+    return serializeList(value, (text) =>
+      text === "all" || (transitionName.test(text) && !reservedTransitionNames.has(text))
+        ? text
+        : undefined,
+    );
+  if (name === "transition-behavior")
+    return serializeList(value, (text) =>
+      text === "normal" || text === "allow-discrete" ? text : undefined,
+    );
   const accepts = dimensionProperties.get(name);
   return accepts && serializeDimension(value, accepts);
 }
@@ -381,8 +433,12 @@ const placeKeywords = new Set([
   "flex-end",
   "baseline",
 ]);
-// Values the reference grammar rejects although cssstyle's does too, so neither needs loading.
-const invalidValues = new Map([["display", new Set(["-ms-flexbox"])]]);
+// Common values the reference grammar rejects, so asking about them need not load it.
+const invalidValues = new Map([
+  ["display", new Set(["-ms-flexbox"])],
+  ["alignment-baseline", new Set(["auto"])],
+  ["zoom", new Set(["reset"])],
+]);
 
 /** Whether the reference grammar is known to reject a declaration value. */
 export function directlyInvalid(name: string, value: string): boolean {
@@ -611,11 +667,47 @@ function expandBoxShadow(value: string): DirectExpansion | undefined {
   };
 }
 
+const outlineWidths = new Set(["thin", "medium", "thick"]);
+const outlineStyles = new Set(["none", "auto", "solid", "dotted", "dashed", "double"]);
+
+/** An outline of at most one width keyword or length, one style and one rgb() color. */
+function expandOutline(value: string): DirectExpansion | undefined {
+  let width: string | undefined;
+  let style: string | undefined;
+  let color: string | undefined;
+  for (const part of value.match(/rgba?\([^)]*\)|[^ ]+/g) ?? []) {
+    const length = outlineWidths.has(part) ? part : serializeDimension(part, nonNegativeLength);
+    const rgb = part === "currentcolor" ? part : serializeRGB(part);
+    if (length !== undefined && width === undefined) width = length;
+    else if (outlineStyles.has(part) && style === undefined) style = part;
+    else if (rgb !== undefined && color === undefined) color = rgb;
+    else return undefined;
+  }
+  if (width === undefined && style === undefined && color === undefined) return undefined;
+  width ??= "medium";
+  style ??= "none";
+  color ??= "auto";
+  const shown = [
+    width === "medium" ? "" : width,
+    style === "none" ? "" : style,
+    color === "auto" ? "" : color,
+  ].filter(Boolean);
+  return {
+    text: shown.join(" ") || "medium",
+    entries: [
+      ["outline-width", width],
+      ["outline-style", style],
+      ["outline-color", color],
+    ],
+  };
+}
+
 /** Returns the reference's expansion of a shorthand value, or undefined to decline. */
 export function directExpansion(name: string, value: string): DirectExpansion | undefined {
   if (name === "border-radius") return expandBorderRadius(value);
   if (name === "transition") return expandTransition(value);
   if (name === "box-shadow") return expandBoxShadow(value);
+  if (name === "outline") return expandOutline(value);
   if (name === "flex") return expandFlex(value.split(" "));
   if (name === "gap") {
     const gaps = components(value, 2, (part) => serializeDimension(part, nonNegative));
@@ -713,6 +805,12 @@ function shorthandCandidate(name: string, read: (name: string) => string): strin
         : `${read("row-gap")} ${read("column-gap")}`;
     case "inset":
       return simplifySides(["top", "right", "bottom", "left"].map(read));
+    case "outline": {
+      const values = ["outline-width", "outline-style", "outline-color"].map(read);
+      const text = values.filter((part) => !/^(?:medium|none|currentcolor|auto)$/.test(part));
+      if (values[1] === "auto") text.splice(values[0] === "medium" ? 0 : 1, 0, "auto");
+      return text.join(" ") || "medium";
+    }
     case "flex":
       return `${read("flex-grow")} ${read("flex-shrink")} ${read("flex-basis")}`;
     case "overflow":

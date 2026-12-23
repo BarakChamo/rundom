@@ -312,11 +312,11 @@ describe("Node.cloneNode and Document.importNode", () => {
     });
   });
 
-  it("should keep three known clone differences from jsdom", () => {
+  it("should keep two known clone differences from jsdom", () => {
     // Given: an option selected through a property, and a prefixed XHTML checkbox checked through one
     // When: each is cloned
-    // Then: RunDOM copies option selectedness and jsdom resets it from the attribute; jsdom copies
-    // the prefixed checkbox's checkedness and RunDOM does not (isInput needs the unprefixed name);
+    // Then: both reset option selectedness from the attribute; jsdom copies the prefixed
+    // checkbox's checkedness and RunDOM does not (isInput needs the unprefixed name);
     // RunDOM copies a clonable shadow root and jsdom 31.3.0 does not support `clonable`
     const run = (Constructor: typeof JSDOM): unknown => {
       const { window } = new Constructor("<select><option>a</option><option>b</option></select>");
@@ -341,7 +341,7 @@ describe("Node.cloneNode and Document.importNode", () => {
         window.close();
       }
     };
-    expect(run(JSDOM)).toEqual([1, false, "<p>shadow</p>"]);
+    expect(run(JSDOM)).toEqual([0, false, "<p>shadow</p>"]);
     expect(run(reference.JSDOM)).toEqual([0, true, null]);
   });
 });

@@ -20,6 +20,8 @@ const modules: Record<string, () => unknown> = {
     require("rundom-css-reference/lib/generated/idl/CSSFontFaceRule.js"),
   "lib/generated/idl/CSSFontFeatureValuesRule.js": () =>
     require("rundom-css-reference/lib/generated/idl/CSSFontFeatureValuesRule.js"),
+  "lib/generated/idl/CSSFontPaletteValuesRule.js": () =>
+    require("rundom-css-reference/lib/generated/idl/CSSFontPaletteValuesRule.js"),
   "lib/generated/idl/CSSFunctionDeclarations.js": () =>
     require("rundom-css-reference/lib/generated/idl/CSSFunctionDeclarations.js"),
   "lib/generated/idl/CSSFunctionDescriptors.js": () =>
@@ -54,6 +56,10 @@ const modules: Record<string, () => unknown> = {
     require("rundom-css-reference/lib/generated/idl/CSSSupportsRule.js"),
   "lib/generated/idl/CSSViewTransitionRule.js": () =>
     require("rundom-css-reference/lib/generated/idl/CSSViewTransitionRule.js"),
+  "lib/generated/idl/DOMException.js": () =>
+    require("rundom-css-reference/lib/generated/idl/DOMException.js"),
+  "lib/generated/idl/MediaList.js": () =>
+    require("rundom-css-reference/lib/generated/idl/MediaList.js"),
   "lib/generated/idl/PropertyDefinition.js": () =>
     require("rundom-css-reference/lib/generated/idl/PropertyDefinition.js"),
   "lib/generated/idl/webidl2js-internals.js": () =>
@@ -70,6 +76,8 @@ const modules: Record<string, () => unknown> = {
     require("rundom-css-reference/lib/jsdom/living/css/match/support.js"),
   "lib/jsdom/living/css/parse/context.js": () =>
     require("rundom-css-reference/lib/jsdom/living/css/parse/context.js"),
+  "lib/jsdom/living/css/parse/language.js": () =>
+    require("rundom-css-reference/lib/jsdom/living/css/parse/language.js"),
   "lib/jsdom/living/css/parse/parser.js": () =>
     require("rundom-css-reference/lib/jsdom/living/css/parse/parser.js"),
   "lib/jsdom/living/css/parse/registration.js": () =>
@@ -86,10 +94,14 @@ const modules: Record<string, () => unknown> = {
     require("rundom-css-reference/lib/jsdom/living/css/serialize.js"),
   "lib/jsdom/living/css/state.js": () =>
     require("rundom-css-reference/lib/jsdom/living/css/state.js"),
+  "lib/jsdom/living/css/utils/color-scheme.js": () =>
+    require("rundom-css-reference/lib/jsdom/living/css/utils/color-scheme.js"),
   "lib/jsdom/living/css/utils/resolve-color.js": () =>
     require("rundom-css-reference/lib/jsdom/living/css/utils/resolve-color.js"),
   "lib/jsdom/living/css/utils/selector-specificity.js": () =>
     require("rundom-css-reference/lib/jsdom/living/css/utils/selector-specificity.js"),
+  "lib/jsdom/living/css/utils/selector-syntax.js": () =>
+    require("rundom-css-reference/lib/jsdom/living/css/utils/selector-syntax.js"),
   "lib/jsdom/living/css/utils/serialize-selectors.js": () =>
     require("rundom-css-reference/lib/jsdom/living/css/utils/serialize-selectors.js"),
   "lib/jsdom/living/css/utils/style.js": () =>
@@ -100,6 +112,8 @@ const modules: Record<string, () => unknown> = {
     require("rundom-css-reference/lib/jsdom/living/css/values/value.js"),
   "lib/jsdom/living/geometry/parse-transform-list.js": () =>
     require("rundom-css-reference/lib/jsdom/living/geometry/parse-transform-list.js"),
+  "lib/jsdom/living/window/environment.js": () =>
+    require("rundom-css-reference/lib/jsdom/living/window/environment.js"),
 };
 
 module.exports = {

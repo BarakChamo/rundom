@@ -57,7 +57,10 @@ type ParserConfiguration = {
     StyleSheet: { parse: Consumer };
     Block: { parse: BlockParser["Block"] };
   };
-  atrule: { scope: { parse: { block: (this: BlockParser) => Block } } };
+  atrule: Record<
+    "scope" | "layer",
+    { parse: { block: (this: BlockParser, nested?: boolean) => Block } }
+  >;
 };
 type Syntax = {
   List: new <T>() => List<T>;
@@ -87,10 +90,11 @@ function declaration(this: BlockParser): CssNode {
   if (this.tokenType === css().tokenTypes.Semicolon) this.next();
   return node;
 }
-function startsRule(parser: BlockParser): boolean {
+function startsRule(parser: BlockParser, nested: boolean): boolean {
   if (parser.isDelim(38)) return true;
   const tokens = css().tokenTypes;
   if (
+    nested &&
     parser.tokenType === tokens.Ident &&
     css().ident.decode(parser.source.slice(parser.tokenStart, parser.tokenEnd)).startsWith("--")
   )
@@ -151,7 +155,8 @@ function block(this: BlockParser, nested = false): Block {
           return this.Atrule(nested);
         }, raw),
       );
-    } else children.push((!nested || startsRule(this) ? rule : declaration).call(this));
+      // A stray declaration in a rule-only block ends at its semicolon, sparing the rule after it.
+    } else children.push((startsRule(this, nested) ? rule : declaration).call(this));
   }
   if (!this.eof) this.eat(tokens.RightCurlyBracket);
   const loc = this.getLocation(start, this.tokenStart);
@@ -228,6 +233,10 @@ function nestingParser(configuration: ParserConfiguration): ParserConfiguration 
   configuration.atrule.scope.parse.block = function () {
     return this.Block(true);
   };
+  // CSS-tree reads a layer nested in a style rule as rules only, without its declarations.
+  configuration.atrule.layer.parse.block = function (nested = false) {
+    return this.Block(nested);
+  };
   return configuration;
 }
 
@@ -276,45 +285,4 @@ export function parseNestingStyleSheet(
   if (!source.includes("@") && (first === -1 || source.indexOf("{", first + 1) === -1))
     return css().parse(source, options);
   return (extendedParse ??= css().fork(nestingParser).parse)(source, options);
-}
-
-/** Absolutizes implicit relative selector branches using the native CSS token stream. */
-export function normalizeNestingSelector(source: string, mode?: "style" | "scope"): string {
-  if (mode !== "style") return source;
-  const runtime = css(),
-    tokens = runtime.tokenTypes,
-    branches: string[] = [];
-  let depth = 0,
-    start = 0,
-    hasNesting = false,
-    leading = false,
-    first = true;
-  function take(end: number): void {
-    const branch = source.slice(start, end).trim();
-    branches.push(branch && (leading || !hasNesting) ? `& ${branch}` : branch);
-    start = end + 1;
-    hasNesting = false;
-    leading = false;
-    first = true;
-  }
-  runtime.tokenize(source, (type, from, end) => {
-    if (type === tokens.WhiteSpace || type === tokens.Comment) return;
-    const value = source.slice(from, end);
-    if (first) {
-      leading =
-        type === tokens.Delim && (/^[>+~]$/.test(value) || source.slice(from, from + 2) === "||");
-      first = false;
-    }
-    if (type === tokens.Delim && value === "&") hasNesting = true;
-    if (
-      type === tokens.Function ||
-      type === tokens.LeftParenthesis ||
-      type === tokens.LeftSquareBracket
-    )
-      depth++;
-    else if (type === tokens.RightParenthesis || type === tokens.RightSquareBracket) depth--;
-    else if (type === tokens.Comma && depth === 0) take(from);
-  });
-  take(source.length);
-  return branches.join(", ");
 }

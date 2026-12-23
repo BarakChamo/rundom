@@ -1,62 +1,14 @@
-// Adapts XPath evaluation to Window-local DOM interfaces and mutation-aware results.
-import { createRequire } from "node:module";
-
-const require = createRequire(import.meta.url);
-type NamespaceResolver =
-  | ((prefix: string) => string | null)
-  | { lookupNamespaceURI: (prefix: string) => string | null };
-type EngineResult<Node> = {
-  resultType: number;
-  numberValue?: number;
-  stringValue?: string;
-  booleanValue?: boolean;
-  singleNodeValue?: Node;
-  nodes?: Node[];
-};
-type EngineArgument<Node> = {
-  evaluate: (context: EngineContext<Node>) => { stringValue: () => string };
-};
-type NodeName = {
-  namespace: string | null;
-  localName: string;
-  attribute: boolean;
-  htmlOwner: boolean;
-};
-type NameTest<Node> = {
-  matches: (node: Node, context: EngineContext<Node>) => boolean;
-  toString: () => string;
-};
-type EngineContext<Node> = {
-  virtualRoot?: Node;
-  contextNode: Node;
-  functionResolver: {
-    addFunction: (
-      namespace: string,
-      name: string,
-      callback: (context: EngineContext<Node>, ...args: EngineArgument<Node>[]) => object,
-    ) => void;
-  };
-  expressionContextNode: Node;
-  isHtml: boolean;
-  namespaceResolver: { getNamespace: (prefix: string, node: Node) => string | null };
-};
-type EngineExpression<Node> = { evaluate: (context: EngineContext<Node>) => object };
-type Engine<Node> = {
-  XPathParser: new () => { parse: (expression: string) => EngineExpression<Node> | undefined };
-  XPathContext: new () => EngineContext<Node>;
-  Step: {
-    new (): { axis: number; nodeTest: NameTest<Node> };
-    ATTRIBUTE: number;
-    DESCENDANTORSELF: number;
-  };
-  NodeTest: {
-    nodeTest: NameTest<Node>;
-    NameTestQName: new () => NameTest<Node> & { prefix: string | null; localName: string };
-    NameTestPrefixAny: new () => NameTest<Node> & { prefix: string };
-  };
-  XBoolean: new (value: boolean) => object;
-  XPathResult: new (value: object, type: number) => EngineResult<Node>;
-};
+// Publishes one Window's XPathEvaluator, XPathExpression and XPathResult over the XPath engine.
+// Argument conversion, errors and results follow jsdom 31.3.0's bindings and lib/jsdom/living/xpath
+// (MIT License, Copyright (c) 2010 Elijah Insua and jsdom contributors).
+import {
+  compile,
+  evaluate,
+  XPathError,
+  type Expression,
+  type XPathTree,
+  type XPathValue,
+} from "./xpath-engine.js";
 
 const resultTypes = {
   ANY_TYPE: 0,
@@ -70,22 +22,116 @@ const resultTypes = {
   ANY_UNORDERED_NODE_TYPE: 8,
   FIRST_ORDERED_NODE_TYPE: 9,
 } as const;
+// Only the scalar result types request a conversion; node-set types share one node set.
+const conversions = ["any", "number", "string", "boolean"] as const;
+const naturalTypes = new Map([
+  ["number", 1],
+  ["string", 2],
+  ["boolean", 3],
+]);
 
-/** Creates the DOM XPath interfaces with the Window's node validation and mutation tracking. */
-export function createXPath<Node extends object>(input: {
+/** Web IDL `unsigned short`: modulo 2^16, with NaN and infinities as 0. */
+function unsignedShort(value: number): number {
+  // Unary plus throws for a Symbol or BigInt, as Web IDL's ToNumber does.
+  return (+value >>> 0) & 0xffff;
+}
+
+/** A callback, or an object whose `lookupNamespaceURI` maps a prefix to a namespace. */
+export type XPathNSResolver =
+  | ((prefix: string) => string | null)
+  | { lookupNamespaceURI: (prefix: string) => string | null };
+
+/**
+ * Creates the DOM XPath interfaces of one Window.
+ *
+ * @param input.tree - DOM access for the engine over private records; an attribute has one too.
+ * @param input.record - The private record of a public node.
+ * @param input.wrap - The public node of a record, called only for nodes a result hands out.
+ * @param input.observeVersion - Reads the mutation version of a node's document, which
+ * invalidates node iterators.
+ * @param input.reportResolverError - Reports an exception thrown by a namespace resolver, which
+ * then resolves to null as in jsdom.
+ * @returns The interface classes and the operations Document shares with XPathEvaluator, whose
+ * argument errors name `label`.
+ */
+export function createXPath<Node extends object, Record extends object>(input: {
   Exception: typeof DOMException;
+  tree: XPathTree<Record>;
+  record: (node: Node) => Record;
+  wrap: (record: Record) => Node;
   isNode: (value: unknown) => value is Node;
-  isHTML: (node: Node) => boolean;
-  xmlLanguage: (node: Node) => string | null;
-  nodeName: (node: Node) => NodeName | undefined;
-  shadowRoot: (node: Node) => Node | undefined;
   observeVersion: (node: Node) => () => number;
   reportResolverError: (resolver: object, error: unknown) => void;
   makeTypeError: (message: string) => TypeError;
 }) {
   const key = Symbol();
-  const isIterator = (type: number) => type === 4 || type === 5;
-  const isSnapshot = (type: number) => type === 6 || type === 7;
+  const { Exception, makeTypeError } = input;
+
+  function requireArguments(count: number, required: number, operation: string): void {
+    if (count < required)
+      throw makeTypeError(
+        `Failed to execute ${operation}: ${required} argument${required === 1 ? "" : "s"} required, but only ${count} present.`,
+      );
+  }
+  function toNode(value: unknown, context: string): Node {
+    if (!input.isNode(value)) throw makeTypeError(`${context} is not of type 'Node'.`);
+    return value;
+  }
+  function checkResult(value: unknown, context: string): void {
+    if (value != null && !(value instanceof XPathResult))
+      throw makeTypeError(`${context} is not of type 'XPathResult'.`);
+  }
+
+  function translateErrors<T>(operation: () => T): T {
+    try {
+      return operation();
+    } catch (error) {
+      if (error instanceof XPathError) throw new Exception(error.message, error.name);
+      throw error;
+    }
+  }
+
+  function checkResolver(resolver: unknown, context: string): void {
+    if (resolver != null && typeof resolver !== "object" && typeof resolver !== "function")
+      throw makeTypeError(`${context} is not an object.`);
+  }
+
+  function compileExpression(source: string, resolver: unknown, context: string): Expression {
+    checkResolver(resolver, context);
+    function resolvePrefix(prefix: string): string | null {
+      if (resolver == null) return null;
+      try {
+        const callback: unknown =
+          typeof resolver === "function" ? resolver : Reflect.get(resolver, "lookupNamespaceURI");
+        if (typeof callback !== "function")
+          throw makeTypeError(`${context} does not correctly implement XPathNSResolver.`);
+        const value: unknown = Reflect.apply(
+          callback,
+          typeof resolver === "function" ? undefined : resolver,
+          [prefix],
+        );
+        if (value == null) return null;
+        if (typeof value === "symbol")
+          throw makeTypeError(`${context} is a symbol, which cannot be converted to a string.`);
+        return String(value);
+      } catch (error) {
+        // Report exceptions from the callback separately from the resulting `NamespaceError`.
+        input.reportResolverError(resolver, error);
+        return null;
+      }
+    }
+    return translateErrors(() => compile(source, resolvePrefix));
+  }
+
+  function evaluateCompiled(compiled: Expression, node: Node, type: number): XPathResult {
+    const context = input.record(node);
+    const nodeType = input.tree.nodeType(context);
+    if (nodeType === 10 || nodeType === 11)
+      throw new Exception("Unsupported XPath context node.", "NotSupportedError");
+    const conversion = conversions[type] ?? "any";
+    const value = translateErrors(() => evaluate(compiled, context, input.tree, conversion));
+    return new XPathResult(key, type, value, node);
+  }
 
   class XPathResult {
     declare static readonly ANY_TYPE: 0;
@@ -109,61 +155,77 @@ export function createXPath<Node extends object>(input: {
     declare readonly ANY_UNORDERED_NODE_TYPE: 8;
     declare readonly FIRST_ORDERED_NODE_TYPE: 9;
 
-    #value: EngineResult<Node>;
-    #version: (() => number) | undefined;
-    #initialVersion: number | undefined;
+    readonly #type: number;
+    readonly #nodes: Record[] = [];
+    readonly #scalar: number | string | boolean = 0;
     #index = 0;
-    constructor(token: symbol, value: EngineResult<Node>, version?: () => number) {
-      if (token !== key) throw new TypeError("Illegal constructor");
-      this.#value = value;
-      this.#version = version;
-      this.#initialVersion = version?.();
+    readonly #version: (() => number) | undefined;
+    readonly #initialVersion: number | undefined;
+
+    constructor(token: symbol, type: number, value: XPathValue<Record>, node: Node) {
+      if (token !== key) throw makeTypeError("Illegal constructor");
+      if (type > 9) throw new Exception("Unsupported XPath result type.", "NotSupportedError");
+      const resultType = type === 0 ? (naturalTypes.get(typeof value) ?? 4) : type;
+      if (resultType >= 4) {
+        if (!Array.isArray(value))
+          throw makeTypeError("The XPath expression did not evaluate to a node set.");
+        this.#nodes = value;
+      } else if (!Array.isArray(value)) {
+        this.#scalar = value;
+      }
+      this.#type = resultType;
+      if (resultType === 4 || resultType === 5) {
+        this.#version = input.observeVersion(node);
+        this.#initialVersion = this.#version();
+      }
     }
+
+    #check(first: number, second = first): void {
+      if (this.#type !== first && this.#type !== second)
+        throw makeTypeError("The requested operation is incompatible with the XPath result type.");
+    }
+
+    #publicNode(index: number): Node | null {
+      const record = this.#nodes[index];
+      return record === undefined ? null : input.wrap(record);
+    }
+
     get resultType(): number {
-      return this.#value.resultType;
+      return this.#type;
     }
     get numberValue(): number {
-      const value = this.#value.numberValue;
-      if (value === undefined) throw new TypeError("Expected an XPath number result");
-      return value;
+      this.#check(1);
+      return Number(this.#scalar);
     }
     get stringValue(): string {
-      const value = this.#value.stringValue;
-      if (value === undefined) throw new TypeError("Expected an XPath string result");
-      return value;
+      this.#check(2);
+      return String(this.#scalar);
     }
     get booleanValue(): boolean {
-      const value = this.#value.booleanValue;
-      if (value === undefined) throw new TypeError("Expected an XPath boolean result");
-      return value;
+      this.#check(3);
+      return Boolean(this.#scalar);
     }
     get singleNodeValue(): Node | null {
-      if (this.resultType !== 8 && this.resultType !== 9)
-        throw new TypeError("Expected a single XPath node result");
-      return this.#value.singleNodeValue ?? null;
+      this.#check(8, 9);
+      return this.#publicNode(0);
     }
     get invalidIteratorState(): boolean {
-      return this.#version?.() !== this.#initialVersion;
+      return this.#version !== undefined && this.#version() !== this.#initialVersion;
     }
     get snapshotLength(): number {
-      if (!isSnapshot(this.resultType)) throw new TypeError("Expected an XPath snapshot");
-      return this.#value.nodes?.length ?? 0;
-    }
-    snapshotItem(index: number): Node | null {
-      if (!isSnapshot(this.resultType)) throw new TypeError("Expected an XPath snapshot");
-      return this.#value.nodes?.[+index >>> 0] ?? null;
+      this.#check(6, 7);
+      return this.#nodes.length;
     }
     iterateNext(): Node | null {
-      if (!isIterator(this.resultType)) throw new TypeError("Expected an XPath iterator");
+      this.#check(4, 5);
       if (this.invalidIteratorState)
-        throw new input.Exception(
-          "The document has been mutated since evaluation",
-          "InvalidStateError",
-        );
-      return this.#value.nodes?.[this.#index++] ?? null;
+        throw new Exception("The document has been mutated.", "InvalidStateError");
+      return this.#publicNode(this.#index++);
     }
-    get [Symbol.toStringTag](): string {
-      return "XPathResult";
+    snapshotItem(index: number): Node | null {
+      this.#check(6, 7);
+      requireArguments(arguments.length, 1, "'snapshotItem' on 'XPathResult'");
+      return this.#publicNode(+index >>> 0);
     }
   }
   for (const [name, value] of Object.entries(resultTypes)) {
@@ -172,206 +234,104 @@ export function createXPath<Node extends object>(input: {
     Object.defineProperty(XPathResult.prototype, name, descriptor);
   }
 
-  function asciiLower(value: string): string {
-    return value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-  }
-
-  const htmlNamespace = "http://www.w3.org/1999/xhtml";
-  const xmlnsNamespace = "http://www.w3.org/2000/xmlns/";
-
-  function matchesName(
-    name: NodeName,
-    context: EngineContext<Node>,
-    prefix: string | null,
-    localName?: string,
-  ): boolean {
-    const htmlName = context.isHtml && name.htmlOwner;
-    const namespace = prefix
-      ? context.namespaceResolver.getNamespace(prefix, context.expressionContextNode)
-      : context.isHtml && !name.attribute
-        ? htmlNamespace
-        : "";
-    if (namespace === null)
-      throw new input.Exception("Unresolved XPath prefix " + prefix, "NamespaceError");
-    if ((name.namespace ?? "") !== namespace) return false;
-    if (localName === undefined) return true;
-    const foldCase = htmlName && (!name.attribute || name.namespace === null);
-    return foldCase
-      ? asciiLower(localName) === asciiLower(name.localName)
-      : localName === name.localName;
-  }
-
-  function adaptSteps(expression: EngineExpression<Node>, engine: Engine<Node>): void {
-    const { Step, NodeTest } = engine;
-    const pending: unknown[] = [expression];
-    const seen = new WeakSet<object>();
-    // The engine parser produces a finite graph of steps, predicates, and function arguments.
-    while (pending.length) {
-      const item = pending.pop();
-      if (item === null || typeof item !== "object" || seen.has(item)) continue;
-      seen.add(item);
-      for (const value of Object.values(item)) pending.push(value);
-      if (!(item instanceof Step)) continue;
-      const original = item.nodeTest;
-      if (original === NodeTest.nodeTest && item.axis === Step.DESCENDANTORSELF) {
-        // The engine excludes document fragments from node(), including our virtual root.
-        item.nodeTest = {
-          toString: () => original.toString(),
-          matches: (node, context) =>
-            node === context.virtualRoot || original.matches(node, context),
-        };
-        continue;
-      }
-      const isQualified = original instanceof NodeTest.NameTestQName;
-      const prefix =
-        isQualified || original instanceof NodeTest.NameTestPrefixAny ? original.prefix : undefined;
-      if (prefix === undefined && item.axis !== Step.ATTRIBUTE) continue;
-      const localName = isQualified ? original.localName : undefined;
-      item.nodeTest = {
-        toString: () => original.toString(),
-        matches(node, context) {
-          const name = input.nodeName(node);
-          if (name?.attribute && name.namespace === xmlnsNamespace) return false;
-          return name && prefix !== undefined
-            ? matchesName(name, context, prefix, localName)
-            : original.matches(node, context);
-        },
-      };
-    }
-  }
-
-  function resolveNamespace(resolver: NamespaceResolver, prefix: string): string | null {
-    try {
-      const callback = typeof resolver === "function" ? resolver : resolver.lookupNamespaceURI;
-      if (typeof callback !== "function")
-        throw input.makeTypeError("The namespace resolver has no callable lookupNamespaceURI");
-      const value: unknown = Reflect.apply(
-        callback,
-        typeof resolver === "function" ? undefined : resolver,
-        [prefix],
-      );
-      if (value == null) return null;
-      if (typeof value === "symbol")
-        throw input.makeTypeError("Cannot convert a Symbol to a namespace string");
-      return `${value}`;
-    } catch (error) {
-      input.reportResolverError(resolver, error);
-      return null;
-    }
-  }
-
-  const parsedExpressions = new Map<string, EngineExpression<Node>>();
-  const maxCachedExpressions = 64;
-  const maxCachedSourceLength = 2048;
-  let engine: Engine<Node> | undefined;
-  let parser: InstanceType<Engine<Node>["XPathParser"]> | undefined;
-
-  function compile(source: string, implementation: Engine<Node>): EngineExpression<Node> {
-    const cached = parsedExpressions.get(source);
-    if (cached) return cached;
-    let parsed: EngineExpression<Node> | undefined;
-    try {
-      parsed = (parser ??= new implementation.XPathParser()).parse(source);
-    } catch (error) {
-      if (!(error instanceof Error)) throw error;
-      throw new input.Exception(error.message, "SyntaxError");
-    }
-    if (!parsed) throw new input.Exception("Invalid XPath expression", "SyntaxError");
-    adaptSteps(parsed, implementation);
-    if (source.length <= maxCachedSourceLength) {
-      if (parsedExpressions.size === maxCachedExpressions) {
-        const oldest = parsedExpressions.keys().next();
-        if (!oldest.done) parsedExpressions.delete(oldest.value);
-      }
-      parsedExpressions.set(source, parsed);
-    }
-    return parsed;
-  }
-
   class XPathExpression {
-    #engine: Engine<Node>;
-    #expression: EngineExpression<Node>;
-    #resolver: NamespaceResolver | null;
-    constructor(token: symbol, expression: string, resolver: NamespaceResolver | null) {
-      if (token !== key) throw new TypeError("Illegal constructor");
-      this.#engine = engine ??= require("xpath");
-      this.#expression = compile(`${expression}`, this.#engine);
-      this.#resolver = resolver;
+    readonly #compiled: Expression;
+    constructor(token: symbol, compiled: Expression) {
+      if (token !== key) throw makeTypeError("Illegal constructor");
+      this.#compiled = compiled;
     }
-    evaluate(node: Node, type = 0, _result: XPathResult | null = null): XPathResult {
-      if (!input.isNode(node)) throw new TypeError("Expected an XPath context node");
-      const resultType = +type >>> 0;
-      if (resultType > 9)
-        throw new input.Exception("Unsupported XPath result type", "NotSupportedError");
-      const context = new this.#engine.XPathContext();
-      context.expressionContextNode = node;
-      context.isHtml = input.isHTML(node);
-      const shadow = input.shadowRoot(node);
-      if (shadow) context.virtualRoot = shadow;
-      const { XBoolean } = this.#engine;
-      context.functionResolver.addFunction("", "lang", (active, ...args) => {
-        const [argument] = args;
-        if (!argument || args.length !== 1)
-          throw new TypeError("XPath lang() requires one argument");
-        const requested = asciiLower(argument.evaluate(active).stringValue());
-        const language = input.xmlLanguage(active.contextNode);
-        if (language === null) return new XBoolean(false);
-        const actual = asciiLower(language);
-        return new XBoolean(actual === requested || actual.startsWith(requested + "-"));
-      });
-      const resolver = this.#resolver;
-      if (resolver != null) {
-        // The engine's higher-level resolver replaces empty strings with a fallback lookup.
-        const namespaces = new Map<string, string | null>();
-        context.namespaceResolver = {
-          getNamespace(prefix) {
-            if (namespaces.has(prefix)) return namespaces.get(prefix) ?? null;
-            const namespace = resolveNamespace(resolver, prefix);
-            namespaces.set(prefix, namespace);
-            return namespace;
-          },
-        };
-      }
-      let value: object;
-      try {
-        value = this.#expression.evaluate(context);
-      } catch (error) {
-        if (!(error instanceof Error) || !error.message.startsWith("Cannot resolve QName "))
-          throw error;
-        throw new input.Exception(error.message, "NamespaceError");
-      }
-      try {
-        const result = new this.#engine.XPathResult(value, resultType);
-        const version = isIterator(result.resultType) ? input.observeVersion(node) : undefined;
-        return new XPathResult(key, result, version);
-      } catch (error) {
-        if (typeof error !== "object" || error === null || !("code" in error) || error.code !== 52)
-          throw error;
-        throw new TypeError("The XPath result cannot be converted to the requested type");
-      }
+    evaluate(contextNode: Node, type = 0, result: XPathResult | null = null): XPathResult {
+      const operation = "'evaluate' on 'XPathExpression'";
+      requireArguments(arguments.length, 1, operation);
+      const node = toNode(contextNode, `Failed to execute ${operation}: parameter 1`);
+      const resultType = unsignedShort(type);
+      checkResult(result, `Failed to execute ${operation}: parameter 3`);
+      return evaluateCompiled(this.#compiled, node, resultType);
     }
   }
 
-  class XPathEvaluator {
+  /**
+   * The XPathEvaluatorBase operations Document shares; `label` names the interface and `count`
+   * is the caller's argument count, for argument errors.
+   */
+  const operations = {
     createExpression(
+      label: string,
+      count: number,
       expression: string,
-      resolver: NamespaceResolver | null = null,
+      resolver: XPathNSResolver | null,
     ): XPathExpression {
-      return new XPathExpression(key, expression, resolver);
+      const operation = `'createExpression' on '${label}'`;
+      requireArguments(count, 1, operation);
+      const source = String(expression);
+      const context = `Failed to execute ${operation}: parameter 2`;
+      return new XPathExpression(key, compileExpression(source, resolver, context));
+    },
+    createNSResolver(label: string, count: number, nodeResolver: Node): Node {
+      const operation = `'createNSResolver' on '${label}'`;
+      requireArguments(count, 1, operation);
+      return toNode(nodeResolver, `Failed to execute ${operation}: parameter 1`);
+    },
+    evaluate(
+      label: string,
+      count: number,
+      expression: string,
+      contextNode: Node,
+      resolver: XPathNSResolver | null,
+      type: number,
+      result: XPathResult | null,
+    ): XPathResult {
+      const operation = `'evaluate' on '${label}'`;
+      requireArguments(count, 2, operation);
+      const source = String(expression);
+      const node = toNode(contextNode, `Failed to execute ${operation}: parameter 2`);
+      const context = `Failed to execute ${operation}: parameter 3`;
+      checkResolver(resolver, context);
+      const resultType = unsignedShort(type);
+      checkResult(result, `Failed to execute ${operation}: parameter 5`);
+      return evaluateCompiled(compileExpression(source, resolver, context), node, resultType);
+    },
+  };
+
+  // Defaulted parameters keep each operation's `length` at its required argument count.
+  class XPathEvaluator {
+    createExpression(expression: string, resolver: XPathNSResolver | null = null): XPathExpression {
+      return operations.createExpression("XPathEvaluator", arguments.length, expression, resolver);
     }
-    createNSResolver(node: Node): Node {
-      if (!input.isNode(node)) throw new TypeError("Expected an XPath namespace resolver node");
-      return node;
+    createNSResolver(nodeResolver: Node): Node {
+      return operations.createNSResolver("XPathEvaluator", arguments.length, nodeResolver);
     }
     evaluate(
       expression: string,
-      node: Node,
-      resolver: NamespaceResolver | null = null,
+      contextNode: Node,
+      resolver: XPathNSResolver | null = null,
       type = 0,
       result: XPathResult | null = null,
     ): XPathResult {
-      return this.createExpression(expression, resolver).evaluate(node, type, result);
+      const count = arguments.length;
+      return operations.evaluate(
+        "XPathEvaluator",
+        count,
+        expression,
+        contextNode,
+        resolver,
+        type,
+        result,
+      );
     }
   }
-  return { XPathEvaluator, XPathExpression, XPathResult };
+
+  // Generated jsdom interfaces have no required constructor arguments and a data toStringTag.
+  for (const [name, constructor] of [
+    ["XPathEvaluator", XPathEvaluator],
+    ["XPathExpression", XPathExpression],
+    ["XPathResult", XPathResult],
+  ] as const) {
+    Object.defineProperty(constructor, "length", { value: 0 });
+    Object.defineProperty(constructor.prototype, Symbol.toStringTag, {
+      value: name,
+      configurable: true,
+    });
+  }
+  return { XPathEvaluator, XPathExpression, XPathResult, operations };
 }

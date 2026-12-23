@@ -9,6 +9,13 @@ const require = createRequire(import.meta.url);
 type Special = { kind: "cdata" } | { kind: "instruction"; target: string };
 const specialNodes = new WeakMap<Raw.CommentNode, Special>();
 
+let createdXMLData = false;
+
+/** Whether any CDATA section or processing instruction exists, which few pages create. */
+export function hasXMLData(): boolean {
+  return createdXMLData;
+}
+
 /** Returns XML-specific metadata for raw nodes with character data. */
 export function xmlSpecial(node: Raw.Node): Special | undefined {
   return tree.isCommentNode(node) ? specialNodes.get(node) : undefined;
@@ -17,6 +24,7 @@ export function xmlSpecial(node: Raw.Node): Special | undefined {
 /** Creates character data using the raw comment representation shared with XML parsing. */
 export function createXMLData(data: string, special: Special): Raw.CommentNode {
   const node = tree.createCommentNode(data);
+  createdXMLData = true;
   specialNodes.set(node, special);
   return node;
 }
@@ -53,6 +61,15 @@ export function setRawElementPrefix(node: Raw.Element, prefix: string): void {
   elementPrefixes.set(node, prefix);
 }
 
+type XMLTreeAdapter = Pick<typeof tree, "appendChild" | "insertText" | "setDocumentType"> & {
+  createElement: (
+    name: string,
+    namespace: html.NS,
+    attrs: Raw.Element["attrs"],
+    prefix?: string,
+  ) => Raw.Element;
+};
+
 type XMLInput = {
   document: Raw.Document | Raw.DocumentFragment;
   markup: string;
@@ -60,7 +77,8 @@ type XMLInput = {
   namespaces?: Record<string, string>;
   onScript?: (script: Raw.Element) => Promise<void> | undefined;
   active?: () => boolean;
-  createElement?: typeof tree.createElement;
+  /** Tree construction that runs constructors and queues records; the plain adapter otherwise. */
+  adapter?: XMLTreeAdapter;
   DOMException?: typeof globalThis.DOMException;
 };
 
@@ -91,12 +109,13 @@ export function parseXML(input: XMLInput): Promise<void> | undefined {
       ? {}
       : { fragment: true, additionalNamespaces: input.namespaces }),
   });
+  const live = input.adapter ?? tree;
   let parent: Raw.ParentNode = input.document;
   let blocking: Promise<void> | undefined;
   const stack: Raw.ParentNode[] = [];
 
   function addData(data: string, special?: Special): void {
-    tree.appendChild(parent, special ? createXMLData(data, special) : tree.createCommentNode(data));
+    live.appendChild(parent, special ? createXMLData(data, special) : tree.createCommentNode(data));
   }
 
   parser.on("error", (error) => {
@@ -105,7 +124,7 @@ export function parseXML(input: XMLInput): Promise<void> | undefined {
   });
   parser.on("opentag", (tag) => {
     // The adapter stores namespace strings verbatim. Its enum only lists HTML parser namespaces.
-    const node = (input.createElement ?? tree.createElement)(
+    const node: Raw.Element = live.createElement(
       tag.name,
       tag.uri as html.NS,
       Object.values(tag.attributes).map((attr) => ({
@@ -114,9 +133,10 @@ export function parseXML(input: XMLInput): Promise<void> | undefined {
         ...(attr.prefix ? { prefix: attr.prefix } : {}),
         ...(attr.uri ? { namespace: attr.uri } : {}),
       })),
+      tag.prefix,
     );
     if (tag.prefix) setRawElementPrefix(node, tag.prefix);
-    tree.appendChild(parent, node);
+    live.appendChild(parent, node);
     stack.push(parent);
     if (tag.uri === html.NS.HTML && tag.local === "template") {
       const content = tree.createDocumentFragment();
@@ -137,7 +157,7 @@ export function parseXML(input: XMLInput): Promise<void> | undefined {
       blocking = input.onScript(closed);
   });
   parser.on("text", (value) => {
-    if (parent !== input.document || input.namespaces !== undefined) tree.insertText(parent, value);
+    if (parent !== input.document || input.namespaces !== undefined) live.insertText(parent, value);
   });
   parser.on("comment", (value) => addData(value));
   parser.on("cdata", (value) => addData(value, { kind: "cdata" }));
@@ -150,7 +170,7 @@ export function parseXML(input: XMLInput): Promise<void> | undefined {
         declaration,
       );
     if (parts?.[1] && input.document.nodeName === "#document")
-      tree.setDocumentType(input.document, parts[1], parts[3] ?? "", parts[5] ?? parts[7] ?? "");
+      live.setDocumentType(input.document, parts[1], parts[3] ?? "", parts[5] ?? parts[7] ?? "");
     // jsdom registers simple quoted declarations as literal, nonrecursive replacements.
     for (const [, name, value] of declaration.matchAll(
       /<!ENTITY\s+(\S+)\s+("[^"]*"|'[^']*')\s*>/g,

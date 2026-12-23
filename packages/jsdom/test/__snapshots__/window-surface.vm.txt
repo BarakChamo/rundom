@@ -11,9 +11,8 @@ window [[Prototype]]=Window.prototype
   atob: data ecw fn("atob",1,own)
   btoa: data ecw fn("btoa",1,own)
   StorageEvent: data -cw fn("StorageEvent",1,own)
-  ErrorEvent: data -cw fn("ErrorEvent",2,own)
+  ErrorEvent: data -cw fn("ErrorEvent",1,own)
   postMessage: data ecw fn("postMessage",2,own)
-  XPathException: data ecw fn("",2,shared)
   Navigator: data -cw fn("Navigator",1,own)
   queueMicrotask: data ecw fn("queueMicrotask",1,own)
   setTimeout: data ecw fn("setTimeout",1,own)
@@ -24,31 +23,30 @@ window [[Prototype]]=Window.prototype
   HashChangeEvent: data -cw fn("HashChangeEvent",1,own)
   CustomElementRegistry: data -cw fn("CustomElementRegistry",1,own)
   DOMStringMap: data -cw fn("DOMStringMap",2,own)
-  Event: data -cw fn("Event",2,own)
+  Event: data -cw fn("Event",1,own)
   BeforeUnloadEvent: data -cw fn("BeforeUnloadEvent",2,own)
-  DeviceMotionEvent: data -cw fn("DeviceMotionEvent",2,own)
+  DeviceMotionEvent: data -cw fn("DeviceMotionEvent",1,own)
   DeviceMotionEventAcceleration: data -cw fn("DeviceMotionEventAcceleration",2,own)
   DeviceMotionEventRotationRate: data -cw fn("DeviceMotionEventRotationRate",2,own)
-  DeviceOrientationEvent: data -cw fn("DeviceOrientationEvent",2,own)
-  SubmitEvent: data -cw fn("SubmitEvent",2,own)
-  ToggleEvent: data -cw fn("ToggleEvent",2,own)
+  DeviceOrientationEvent: data -cw fn("DeviceOrientationEvent",1,own)
+  SubmitEvent: data -cw fn("SubmitEvent",1,own)
+  ToggleEvent: data -cw fn("ToggleEvent",1,own)
   FormDataEvent: data -cw fn("FormDataEvent",2,own)
-  URLSearchParams: data -cw fn("URLSearchParams",0,shared)
   ValidityState: data -cw fn("ValidityState",2,own)
-  CustomEvent: data -cw fn("CustomEvent",2,own)
-  UIEvent: data -cw fn("UIEvent",2,own)
-  FocusEvent: data -cw fn("FocusEvent",2,own)
-  MouseEvent: data -cw fn("MouseEvent",2,own)
-  WheelEvent: data -cw fn("WheelEvent",2,own)
-  TouchEvent: data -cw fn("TouchEvent",2,own)
-  PointerEvent: data -cw fn("PointerEvent",2,own)
-  KeyboardEvent: data -cw fn("KeyboardEvent",2,own)
-  MessageEvent: data -cw fn("MessageEvent",3,own)
-  CompositionEvent: data -cw fn("CompositionEvent",2,own)
-  InputEvent: data -cw fn("InputEvent",2,own)
-  CloseEvent: data -cw fn("CloseEvent",2,own)
-  TransitionEvent: data -cw fn("TransitionEvent",2,own)
-  PageTransitionEvent: data -cw fn("PageTransitionEvent",2,own)
+  CustomEvent: data -cw fn("CustomEvent",1,own)
+  UIEvent: data -cw fn("UIEvent",1,own)
+  FocusEvent: data -cw fn("FocusEvent",1,own)
+  MouseEvent: data -cw fn("MouseEvent",1,own)
+  WheelEvent: data -cw fn("WheelEvent",1,own)
+  TouchEvent: data -cw fn("TouchEvent",1,own)
+  PointerEvent: data -cw fn("PointerEvent",1,own)
+  KeyboardEvent: data -cw fn("KeyboardEvent",1,own)
+  MessageEvent: data -cw fn("MessageEvent",1,own)
+  CompositionEvent: data -cw fn("CompositionEvent",1,own)
+  InputEvent: data -cw fn("InputEvent",1,own)
+  CloseEvent: data -cw fn("CloseEvent",1,own)
+  TransitionEvent: data -cw fn("TransitionEvent",1,own)
+  PageTransitionEvent: data -cw fn("PageTransitionEvent",1,own)
   BlobEvent: data -cw fn("BlobEvent",2,own)
   PromiseRejectionEvent: data -cw fn("PromiseRejectionEvent",2,own)
   EventTarget: data -cw fn("EventTarget",0,own)
@@ -145,6 +143,7 @@ window [[Prototype]]=Window.prototype
   StaticRange: data -cw fn("StaticRange",1,own)
   Range: data -cw fn("Range",1,own)
   Selection: data -cw fn("Selection",1,own)
+  NodeFilter: data -cw fn("NodeFilter",0,own)
   PopStateEvent: data -cw fn("PopStateEvent",1,own)
   CharacterData: data -cw fn("CharacterData",2,own)
   Text: data -cw fn("Text",0,own)
@@ -171,6 +170,7 @@ window [[Prototype]]=Window.prototype
   CSSPositionTryDescriptors: accessor -c get=fn("get CSSPositionTryDescriptors",0,own) set=fn("",1,own)
   CSSPositionTryRule: accessor -c get=fn("get CSSPositionTryRule",0,own) set=fn("",1,own)
   CSSViewTransitionRule: accessor -c get=fn("get CSSViewTransitionRule",0,own) set=fn("",1,own)
+  CSSFontPaletteValuesRule: accessor -c get=fn("get CSSFontPaletteValuesRule",0,own) set=fn("",1,own)
   CSSFunctionRule: accessor -c get=fn("get CSSFunctionRule",0,own) set=fn("",1,own)
   CSSFunctionDescriptors: accessor -c get=fn("get CSSFunctionDescriptors",0,own) set=fn("",1,own)
   CSSFunctionDeclarations: accessor -c get=fn("get CSSFunctionDeclarations",0,own) set=fn("",1,own)
@@ -228,6 +228,7 @@ window [[Prototype]]=Window.prototype
   DataTransferItemList: accessor -c get=fn("get DataTransferItemList",0,own) set=fn("",1,own)
   File: accessor -c get=fn("get File",0,own) set=fn("",1,own)
   URL: accessor -c get=fn("get URL",0,own) set=fn("",1,own)
+  URLSearchParams: accessor -c get=fn("get URLSearchParams",0,own) set=fn("",1,own)
   MessageChannel: accessor -c get=fn("get MessageChannel",0,own) set=fn("",1,own)
   MessagePort: accessor -c get=fn("get MessagePort",0,own) set=fn("",1,own)
   MutationObserver: accessor -c get=fn("get MutationObserver",0,own) set=fn("",1,own)
@@ -245,16 +246,19 @@ window [[Prototype]]=Window.prototype
   frames: accessor ec get=fn("",0,own) set=fn("set",1,own)
   length: accessor ec get=fn("",0,own) set=fn("set",1,own)
   parent: accessor ec get=fn("",0,own) set=fn("set",1,own)
+  matchMedia: data ecw fn("matchMedia",1,own)
   getComputedStyle: data ecw fn("getComputedStyle",1,own)
   getSelection: data ecw fn("getSelection",0,own)
   NodeIterator: accessor -c get=fn("get NodeIterator",0,own) set=fn("",1,own)
   TreeWalker: accessor -c get=fn("get TreeWalker",0,own) set=fn("",1,own)
-  NodeFilter: accessor -c get=fn("get NodeFilter",0,own) set=fn("",1,own)
   history: accessor ec get=fn("get history",0,own) set=-
   History: accessor -c get=fn("get History",0,own) set=fn("",1,own)
   window: accessor e- get=fn("get",0,own) set=-
   self: accessor ec get=fn("",0,own) set=fn("set",1,own)
   stop: data ecw fn("stop",0,own)
+  reportError: data ecw fn("reportError",1,own)
+  captureEvents: data ecw fn("captureEvents",0,own)
+  releaseEvents: data ecw fn("releaseEvents",0,own)
   close: data ecw fn("close",0,own)
   alert: data ecw fn("",0,own)
   blur: data ecw fn("",0,own)
@@ -602,11 +606,11 @@ StorageEvent.prototype [[Prototype]]=Event.prototype
   initStorageEvent: data ecw fn("initStorageEvent",1,own)
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 ErrorEvent [[Prototype]]=Event
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:ErrorEvent
   prototype: data --- obj(ErrorEvent.prototype)
 ErrorEvent.prototype [[Prototype]]=Event.prototype
-  constructor: data -cw fn("ErrorEvent",2,own)
+  constructor: data -cw fn("ErrorEvent",1,own)
 postMessage [[Prototype]]=host:Function.prototype
   length: data -c- number:2
   name: data -c- string:postMessage
@@ -679,7 +683,7 @@ DOMStringMap.prototype [[Prototype]]=host:Object.prototype
   constructor: data -cw fn("DOMStringMap",2,own)
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 Event [[Prototype]]=Function.prototype
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:Event
   prototype: data --- obj(Event.prototype)
   NONE: data e-- number:0
@@ -687,7 +691,7 @@ Event [[Prototype]]=Function.prototype
   AT_TARGET: data e-- number:2
   BUBBLING_PHASE: data e-- number:3
 Event.prototype [[Prototype]]=Object.prototype
-  constructor: data -cw fn("Event",2,own)
+  constructor: data -cw fn("Event",1,own)
   initEvent: data ecw fn("initEvent",1,own)
   type: accessor ec get=fn("get type",0,own) set=-
   bubbles: accessor ec get=fn("get bubbles",0,own) set=-
@@ -719,11 +723,11 @@ BeforeUnloadEvent.prototype [[Prototype]]=Event.prototype
   returnValue: accessor ec get=fn("get returnValue",0,own) set=fn("set returnValue",1,own)
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 DeviceMotionEvent [[Prototype]]=Event
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:DeviceMotionEvent
   prototype: data --- obj(DeviceMotionEvent.prototype)
 DeviceMotionEvent.prototype [[Prototype]]=Event.prototype
-  constructor: data -cw fn("DeviceMotionEvent",2,own)
+  constructor: data -cw fn("DeviceMotionEvent",1,own)
   acceleration: accessor ec get=fn("get acceleration",0,own) set=-
   accelerationIncludingGravity: accessor ec get=fn("get accelerationIncludingGravity",0,own) set=-
   rotationRate: accessor ec get=fn("get rotationRate",0,own) set=-
@@ -750,30 +754,30 @@ DeviceMotionEventRotationRate.prototype [[Prototype]]=host:Object.prototype
   gamma: accessor ec get=fn("get gamma",0,own) set=-
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 DeviceOrientationEvent [[Prototype]]=Event
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:DeviceOrientationEvent
   prototype: data --- obj(DeviceOrientationEvent.prototype)
 DeviceOrientationEvent.prototype [[Prototype]]=Event.prototype
-  constructor: data -cw fn("DeviceOrientationEvent",2,own)
+  constructor: data -cw fn("DeviceOrientationEvent",1,own)
   alpha: accessor ec get=fn("get alpha",0,own) set=-
   beta: accessor ec get=fn("get beta",0,own) set=-
   gamma: accessor ec get=fn("get gamma",0,own) set=-
   absolute: accessor ec get=fn("get absolute",0,own) set=-
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 SubmitEvent [[Prototype]]=Event
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:SubmitEvent
   prototype: data --- obj(SubmitEvent.prototype)
 SubmitEvent.prototype [[Prototype]]=Event.prototype
-  constructor: data -cw fn("SubmitEvent",2,own)
+  constructor: data -cw fn("SubmitEvent",1,own)
   submitter: accessor ec get=fn("get submitter",0,own) set=-
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 ToggleEvent [[Prototype]]=Event
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:ToggleEvent
   prototype: data --- obj(ToggleEvent.prototype)
 ToggleEvent.prototype [[Prototype]]=Event.prototype
-  constructor: data -cw fn("ToggleEvent",2,own)
+  constructor: data -cw fn("ToggleEvent",1,own)
   oldState: accessor ec get=fn("get oldState",0,own) set=-
   newState: accessor ec get=fn("get newState",0,own) set=-
   source: accessor ec get=fn("get source",0,own) set=-
@@ -805,39 +809,39 @@ ValidityState.prototype [[Prototype]]=host:Object.prototype
   valid: accessor ec get=fn("get valid",0,own) set=-
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 CustomEvent [[Prototype]]=Event
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:CustomEvent
   prototype: data --- obj(CustomEvent.prototype)
 CustomEvent.prototype [[Prototype]]=Event.prototype
-  constructor: data -cw fn("CustomEvent",2,own)
+  constructor: data -cw fn("CustomEvent",1,own)
   detail: accessor ec get=fn("get detail",0,own) set=-
   initCustomEvent: data ecw fn("initCustomEvent",1,own)
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 UIEvent [[Prototype]]=Event
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:UIEvent
   prototype: data --- obj(UIEvent.prototype)
 UIEvent.prototype [[Prototype]]=Event.prototype
-  constructor: data -cw fn("UIEvent",2,own)
+  constructor: data -cw fn("UIEvent",1,own)
   detail: accessor ec get=fn("get detail",0,own) set=-
   view: accessor ec get=fn("get view",0,own) set=-
   which: accessor ec get=fn("get which",0,own) set=-
   initUIEvent: data ecw fn("initUIEvent",1,own)
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 FocusEvent [[Prototype]]=UIEvent
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:FocusEvent
   prototype: data --- obj(FocusEvent.prototype)
 FocusEvent.prototype [[Prototype]]=UIEvent.prototype
-  constructor: data -cw fn("FocusEvent",2,own)
+  constructor: data -cw fn("FocusEvent",1,own)
   relatedTarget: accessor ec get=fn("get relatedTarget",0,own) set=-
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 MouseEvent [[Prototype]]=UIEvent
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:MouseEvent
   prototype: data --- obj(MouseEvent.prototype)
 MouseEvent.prototype [[Prototype]]=UIEvent.prototype
-  constructor: data -cw fn("MouseEvent",2,own)
+  constructor: data -cw fn("MouseEvent",1,own)
   screenX: accessor ec get=fn("get screenX",0,own) set=-
   screenY: accessor ec get=fn("get screenY",0,own) set=-
   clientX: accessor ec get=fn("get clientX",0,own) set=-
@@ -861,14 +865,14 @@ MouseEvent.prototype [[Prototype]]=UIEvent.prototype
   initMouseEvent: data ecw fn("initMouseEvent",1,own)
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 WheelEvent [[Prototype]]=MouseEvent
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:WheelEvent
   prototype: data --- obj(WheelEvent.prototype)
   DOM_DELTA_PIXEL: data e-- number:0
   DOM_DELTA_LINE: data e-- number:1
   DOM_DELTA_PAGE: data e-- number:2
 WheelEvent.prototype [[Prototype]]=MouseEvent.prototype
-  constructor: data -cw fn("WheelEvent",2,own)
+  constructor: data -cw fn("WheelEvent",1,own)
   deltaX: accessor ec get=fn("get deltaX",0,own) set=-
   deltaY: accessor ec get=fn("get deltaY",0,own) set=-
   deltaZ: accessor ec get=fn("get deltaZ",0,own) set=-
@@ -878,11 +882,11 @@ WheelEvent.prototype [[Prototype]]=MouseEvent.prototype
   DOM_DELTA_PAGE: data e-- number:2
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 TouchEvent [[Prototype]]=UIEvent
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:TouchEvent
   prototype: data --- obj(TouchEvent.prototype)
 TouchEvent.prototype [[Prototype]]=UIEvent.prototype
-  constructor: data -cw fn("TouchEvent",2,own)
+  constructor: data -cw fn("TouchEvent",1,own)
   touches: accessor ec get=fn("get touches",0,own) set=-
   targetTouches: accessor ec get=fn("get targetTouches",0,own) set=-
   changedTouches: accessor ec get=fn("get changedTouches",0,own) set=-
@@ -892,11 +896,11 @@ TouchEvent.prototype [[Prototype]]=UIEvent.prototype
   shiftKey: accessor ec get=fn("get shiftKey",0,own) set=-
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 PointerEvent [[Prototype]]=MouseEvent
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:PointerEvent
   prototype: data --- obj(PointerEvent.prototype)
 PointerEvent.prototype [[Prototype]]=MouseEvent.prototype
-  constructor: data -cw fn("PointerEvent",2,own)
+  constructor: data -cw fn("PointerEvent",1,own)
   pointerId: accessor ec get=fn("get pointerId",0,own) set=-
   width: accessor ec get=fn("get width",0,own) set=-
   height: accessor ec get=fn("get height",0,own) set=-
@@ -914,7 +918,7 @@ PointerEvent.prototype [[Prototype]]=MouseEvent.prototype
   getPredictedEvents: data ecw fn("getPredictedEvents",0,own)
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 KeyboardEvent [[Prototype]]=UIEvent
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:KeyboardEvent
   prototype: data --- obj(KeyboardEvent.prototype)
   DOM_KEY_LOCATION_STANDARD: data e-- number:0
@@ -922,7 +926,7 @@ KeyboardEvent [[Prototype]]=UIEvent
   DOM_KEY_LOCATION_RIGHT: data e-- number:2
   DOM_KEY_LOCATION_NUMPAD: data e-- number:3
 KeyboardEvent.prototype [[Prototype]]=UIEvent.prototype
-  constructor: data -cw fn("KeyboardEvent",2,own)
+  constructor: data -cw fn("KeyboardEvent",1,own)
   key: accessor ec get=fn("get key",0,own) set=-
   code: accessor ec get=fn("get code",0,own) set=-
   location: accessor ec get=fn("get location",0,own) set=-
@@ -942,11 +946,11 @@ KeyboardEvent.prototype [[Prototype]]=UIEvent.prototype
   DOM_KEY_LOCATION_NUMPAD: data e-- number:3
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 MessageEvent [[Prototype]]=Event
-  length: data -c- number:3
+  length: data -c- number:1
   name: data -c- string:MessageEvent
   prototype: data --- obj(MessageEvent.prototype)
 MessageEvent.prototype [[Prototype]]=Event.prototype
-  constructor: data -cw fn("MessageEvent",3,own)
+  constructor: data -cw fn("MessageEvent",1,own)
   data: accessor ec get=fn("get data",0,own) set=-
   origin: accessor ec get=fn("get origin",0,own) set=-
   lastEventId: accessor ec get=fn("get lastEventId",0,own) set=-
@@ -955,50 +959,50 @@ MessageEvent.prototype [[Prototype]]=Event.prototype
   initMessageEvent: data ecw fn("initMessageEvent",1,own)
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 CompositionEvent [[Prototype]]=UIEvent
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:CompositionEvent
   prototype: data --- obj(CompositionEvent.prototype)
 CompositionEvent.prototype [[Prototype]]=UIEvent.prototype
-  constructor: data -cw fn("CompositionEvent",2,own)
+  constructor: data -cw fn("CompositionEvent",1,own)
   data: accessor ec get=fn("get data",0,own) set=-
   initCompositionEvent: data ecw fn("initCompositionEvent",1,own)
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 InputEvent [[Prototype]]=UIEvent
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:InputEvent
   prototype: data --- obj(InputEvent.prototype)
 InputEvent.prototype [[Prototype]]=UIEvent.prototype
-  constructor: data -cw fn("InputEvent",2,own)
+  constructor: data -cw fn("InputEvent",1,own)
   data: accessor ec get=fn("get data",0,own) set=-
   inputType: accessor ec get=fn("get inputType",0,own) set=-
   isComposing: accessor ec get=fn("get isComposing",0,own) set=-
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 CloseEvent [[Prototype]]=Event
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:CloseEvent
   prototype: data --- obj(CloseEvent.prototype)
 CloseEvent.prototype [[Prototype]]=Event.prototype
-  constructor: data -cw fn("CloseEvent",2,own)
+  constructor: data -cw fn("CloseEvent",1,own)
   code: accessor ec get=fn("get code",0,own) set=-
   reason: accessor ec get=fn("get reason",0,own) set=-
   wasClean: accessor ec get=fn("get wasClean",0,own) set=-
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 TransitionEvent [[Prototype]]=Event
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:TransitionEvent
   prototype: data --- obj(TransitionEvent.prototype)
 TransitionEvent.prototype [[Prototype]]=Event.prototype
-  constructor: data -cw fn("TransitionEvent",2,own)
+  constructor: data -cw fn("TransitionEvent",1,own)
   elapsedTime: accessor ec get=fn("get elapsedTime",0,own) set=-
   propertyName: accessor ec get=fn("get propertyName",0,own) set=-
   pseudoElement: accessor ec get=fn("get pseudoElement",0,own) set=-
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 PageTransitionEvent [[Prototype]]=Event
-  length: data -c- number:2
+  length: data -c- number:1
   name: data -c- string:PageTransitionEvent
   prototype: data --- obj(PageTransitionEvent.prototype)
 PageTransitionEvent.prototype [[Prototype]]=Event.prototype
-  constructor: data -cw fn("PageTransitionEvent",2,own)
+  constructor: data -cw fn("PageTransitionEvent",1,own)
   persisted: accessor ec get=fn("get persisted",0,own) set=-
   Symbol(Symbol.toStringTag): accessor -c get=fn("get [Symbol.toStringTag]",0,own) set=-
 BlobEvent [[Prototype]]=Event
@@ -1176,6 +1180,9 @@ Element.prototype [[Prototype]]=Node.prototype
   clientHeight: accessor ec get=fn("get clientHeight",0,own) set=-
   slot: accessor ec get=fn("get slot",0,own) set=fn("set slot",1,own)
   assignedSlot: accessor ec get=fn("get assignedSlot",0,own) set=-
+  setPointerCapture: data ecw fn("setPointerCapture",1,own)
+  releasePointerCapture: data ecw fn("releasePointerCapture",1,own)
+  hasPointerCapture: data ecw fn("hasPointerCapture",1,own)
   attachShadow: data ecw fn("attachShadow",1,own)
   shadowRoot: accessor ec get=fn("get shadowRoot",0,own) set=-
   before: data ecw fn("before",0,own)
@@ -1207,7 +1214,6 @@ Element.prototype [[Prototype]]=Node.prototype
   removeAttribute: data ecw fn("removeAttribute",1,own)
   removeAttributeNS: data ecw fn("removeAttributeNS",2,own)
   toggleAttribute: data ecw fn("toggleAttribute",2,own)
-  style: accessor ec get=fn("get style",0,own) set=fn("set style",1,own)
   matches: data ecw fn("matches",1,own)
   webkitMatchesSelector: data ecw fn("webkitMatchesSelector",1,own)
   closest: data ecw fn("closest",1,own)
@@ -1323,6 +1329,7 @@ HTMLElement [[Prototype]]=Element
   prototype: data --- obj(HTMLElement.prototype)
 HTMLElement.prototype [[Prototype]]=Element.prototype
   constructor: data -cw fn("HTMLElement",0,own)
+  style: accessor ec get=fn("get style",0,own) set=fn("set style",1,own)
   contentEditable: accessor ec get=fn("get contentEditable",0,own) set=fn("set contentEditable",1,own)
   isContentEditable: accessor ec get=fn("get isContentEditable",0,own) set=-
   nonce: accessor ec get=fn("get nonce",0,own) set=fn("set nonce",1,own)
@@ -1872,7 +1879,6 @@ HTMLScriptElement.prototype [[Prototype]]=HTMLElement.prototype
   defer: accessor ec get=fn("get defer",0,own) set=fn("set defer",1,own)
   text: accessor ec get=fn("get text",0,own) set=fn("set text",1,own)
   src: accessor ec get=fn("get src",0,own) set=fn("set src",1,own)
-  setAttribute: data ecw fn("setAttribute",2,own)
   Symbol(Symbol.toStringTag): data -c- string:HTMLScriptElement
 HTMLHtmlElement [[Prototype]]=HTMLElement
   length: data -c- number:0
@@ -2776,9 +2782,9 @@ Document [[Prototype]]=Node
 Document.prototype [[Prototype]]=Node.prototype
   constructor: data -cw fn("Document",1,own)
   designMode: accessor ec get=fn("get designMode",0,own) set=fn("set designMode",1,own)
-  createExpression: data ecw fn("createExpression",0,own)
+  createExpression: data ecw fn("createExpression",1,own)
   createNSResolver: data ecw fn("createNSResolver",1,own)
-  evaluate: data ecw fn("evaluate",0,own)
+  evaluate: data ecw fn("evaluate",2,own)
   images: accessor ec get=fn("get images",0,own) set=-
   scripts: accessor ec get=fn("get scripts",0,own) set=-
   embeds: accessor ec get=fn("get embeds",0,own) set=-
@@ -2812,6 +2818,9 @@ Document.prototype [[Prototype]]=Node.prototype
   inputEncoding: accessor ec get=fn("get inputEncoding",0,own) set=-
   cookie: accessor ec get=fn("get cookie",0,own) set=fn("set cookie",1,own)
   activeElement: accessor ec get=fn("get activeElement",0,own) set=-
+  clear: data ecw fn("clear",0,own)
+  captureEvents: data ecw fn("captureEvents",0,own)
+  releaseEvents: data ecw fn("releaseEvents",0,own)
   hasFocus: data ecw fn("hasFocus",0,own)
   lastModified: accessor ec get=fn("get lastModified",0,own) set=-
   documentElement: accessor ec get=fn("get documentElement",0,own) set=-
@@ -3103,6 +3112,7 @@ SVGElement [[Prototype]]=Element
   prototype: data --- obj(SVGElement.prototype)
 SVGElement.prototype [[Prototype]]=Element.prototype
   constructor: data -cw fn("SVGElement",0,own)
+  style: accessor ec get=fn("get style",0,own) set=fn("set style",1,own)
   tabIndex: accessor ec get=fn("get tabIndex",0,own) set=fn("set tabIndex",1,own)
   focus: data ecw fn("focus",1,own)
   blur: data ecw fn("blur",0,own)
@@ -3449,6 +3459,7 @@ webkitURL [[Prototype]]=?function "URL"
   revokeObjectURL: data -cw fn("revokeObjectURL",1,own)
 webkitURL.prototype [[Prototype]]=?[object URL]{constructor,toString,href,origin,protocol,username,password,host,hostname,port,pathname,search,searchParams,hash,toJSON,Symbol(nodejs.util.inspect.custom),Symbol(Symbol.toStringTag)}
   constructor: data -cw fn("URL",0,own)
+  searchParams: accessor ec get=fn("get searchParams",0,own) set=-
 Image [[Prototype]]=Function.prototype
   length: data -c- number:0
   name: data -c- string:Image

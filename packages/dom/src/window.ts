@@ -52,6 +52,29 @@ import {
   withRawTreeAdapter,
 } from "./raw-nodes.js";
 import { createSlotTable } from "./slot-table.js";
+import {
+  chooseColorScheme,
+  parsePageColorSchemes,
+  type ColorScheme,
+  type ColorSchemeChoice,
+  type ColorSchemes,
+} from "./color-scheme.js";
+import { parseMediaQuery, type MediaEnvironment } from "./media-query.js";
+import {
+  breakImage,
+  createCanvasOperations,
+  decodeImage,
+  nativeImage,
+  resetNativeImage,
+  resizeCanvas,
+  type CanvasBinding,
+} from "./canvas.js";
+export type { CanvasBinding } from "./canvas.js";
+import {
+  createRenderingScheduler,
+  type RenderingParticipant,
+  type RenderingScheduler,
+} from "./rendering-scheduler.js";
 import { randomFillSync, randomUUID } from "node:crypto";
 import {
   atob as decodeBase64,
@@ -59,13 +82,14 @@ import {
   Blob as NodeBlob,
   File as NodeFile,
 } from "node:buffer";
-import { types } from "node:util";
+import { inspect, types } from "node:util";
 import { cpus } from "node:os";
 import { performance as monotonicClock } from "node:perf_hooks";
 import { markAsUncloneable } from "node:worker_threads";
 import { blobResource, createBlobURLs } from "./blob-url.js";
 import { createNavigatorPlugins } from "./navigator-plugins.js";
-import { createXPath } from "./xpath.js";
+import type { XPathTree } from "./xpath-engine.js";
+import { createXPath, type XPathNSResolver } from "./xpath.js";
 import { createFileReader } from "./file-reader.js";
 import { createFileLists } from "./file-list.js";
 import {
@@ -74,14 +98,9 @@ import {
   type XHRTransport,
   type SynchronousXHRTransport,
 } from "./xhr.js";
-import { validPseudoSelectorList } from "./css-reference.js";
-import { parseDirectSelector } from "./selector-parser.js";
-import {
-  compileSelector,
-  hasClass,
-  simpleSubjectAttribute,
-  simpleTypeMatcher,
-} from "./selectors.js";
+import { hasClass, simpleSubjectAttribute, simpleTypeMatcher } from "./selectors.js";
+import { compileSelector } from "./selector-matcher.js";
+import { shadowHosts, shadowRoots } from "./shadow-trees.js";
 import { forgetSelectorSignature } from "./selector-signature.js";
 import { parseLiteralDocument } from "./inactive-parser.js";
 import { firstStrongDirection } from "./text-direction.js";
@@ -112,13 +131,14 @@ import {
   createStyles,
   invalidateStyleSource,
   hasAdoptedStylesheets,
-  parseMediaQuery,
+  type Sheet,
   syncInlineStyle,
 } from "./styles.js";
 import { hostGlobal } from "./host-globals.js";
 import { exposeInterfaceMembers, exposeInterfaces, iterateAsArray } from "./interface-members.js";
 import { createMessageChannels } from "./message-channel.js";
 import { createGeometry, createRectList } from "./geometry.js";
+import { createRealmInterfaces, ownHostMembers } from "./realm-interfaces.js";
 import { createEventHandlers } from "./event-handlers.js";
 import {
   checkedness,
@@ -142,7 +162,7 @@ import {
   supportsInputDate,
   supportsInputNumber,
 } from "./input-numeric.js";
-import { createEvents } from "./events.js";
+import { createEvents, retarget } from "./events.js";
 import { createHistory } from "./history.js";
 import {
   compileEventHandler,
@@ -158,6 +178,7 @@ import { createWindowTimers } from "./timers.js";
 import {
   createXMLData,
   elementLocalName,
+  hasXMLData,
   rawElementPrefix,
   setRawElementPrefix,
   isXMLName,
@@ -184,6 +205,7 @@ const requestBlobs = new WeakMap<
   ReturnType<ReturnType<typeof createBlobURLs>["resolve"]>
 >();
 const inertParsing = { scriptingEnabled: false };
+const liveParsing = { scriptingEnabled: true };
 const blankURL = new URL("about:blank");
 const classicScriptTypes = new Set([
   "application/ecmascript",
@@ -304,8 +326,34 @@ function markScriptsInert(root: Raw.ParentNode): void {
       (node.namespaceURI === html.NS.HTML || node.namespaceURI === html.NS.SVG) &&
       (node.tagName === "script" || node.tagName.endsWith(":script"))
     ) {
+      scriptAsyncCleared.add(node);
       startedScripts.add(node);
     }
+  }
+}
+
+/**
+ * Scripts from a markup setter never run. In a template's own content they do not run when they
+ * are moved out, but their copies do.
+ */
+function markFragmentScripts(
+  root: Raw.ParentNode,
+  context: Raw.ParentNode,
+  owner: Raw.Document,
+): void {
+  const inTemplate = templateContent(context) !== undefined;
+  for (const node of descendants(root)) {
+    if (!tree.isElementNode(node)) continue;
+    const content = templateContent(node);
+    if (content) markFragmentScripts(content, context, owner);
+    if (
+      (node.namespaceURI !== html.NS.HTML && node.namespaceURI !== html.NS.SVG) ||
+      (node.tagName !== "script" && !node.tagName.endsWith(":script"))
+    )
+      continue;
+    scriptAsyncCleared.add(node);
+    if (inTemplate) parserScripts.set(node, owner);
+    else startedScripts.add(node);
   }
 }
 
@@ -360,22 +408,6 @@ function validElementName(name: string): boolean {
   );
 }
 
-type LegacyXPathError = Error & { code: unknown };
-type LegacyXPathException = {
-  (code?: unknown, message?: string): LegacyXPathError;
-  new (code?: unknown, message?: string): LegacyXPathError;
-  INVALID_EXPRESSION_ERR: 51;
-  TYPE_ERR: 52;
-};
-
-// Pinned jsdom exposes a callable factory that returns an ordinary Error.
-const XPathException = Object.assign(
-  function XPathException(code?: unknown, message?: string): LegacyXPathError {
-    return Object.assign(new Error(message), { name: "XPathException", code });
-  },
-  { INVALID_EXPRESSION_ERR: 51, TYPE_ERR: 52 } as const,
-) as LegacyXPathException;
-
 function validAttributeName(name: string): boolean {
   return name.length > 0 && !/[\0\t\n\f\r /=>]/u.test(name);
 }
@@ -410,6 +442,34 @@ function reflectedLong(element: Raw.Element, name: string, fallback: number): nu
   const digits = /^[\t\n\f\r ]*([+-]?[0-9]+)/.exec(value)?.[1];
   const number = Number(digits);
   return number >= -0x80000000 && number <= 0x7fffffff ? number | 0 : fallback;
+}
+
+/** The attribute's size, or the loaded picture's own. */
+function imageDimension(element: Raw.Element, name: "width" | "height"): number {
+  const digits = /^[\t\n\f\r ]*([+-]?[0-9]+)/.exec(attribute(element, name) ?? "")?.[1];
+  const size = digits === undefined ? -1 : Number(digits);
+  // Adding zero turns the valid "-0" into 0.
+  if (size >= 0 && size <= 0xffffffff) return size + 0;
+  return nativeImage(element)?.[name === "width" ? "naturalWidth" : "naturalHeight"] ?? 0;
+}
+
+// The id Blink and WebKit give the mouse, as jsdom does.
+const mousePointerId = 1;
+
+// A legacy callback interface object: constants on a function that can be neither called nor constructed.
+const nodeFilterDescriptors: PropertyDescriptorMap = Object.fromEntries(
+  Object.entries(nodeFilterConstants).map(([name, value]) => [name, { value, enumerable: true }]),
+);
+function createNodeFilter(): typeof nodeFilterConstants {
+  const interfaceObject: object = {
+    NodeFilter() {
+      throw new TypeError("Illegal constructor");
+    },
+  }.NodeFilter;
+  return Object.defineProperties(
+    interfaceObject as typeof nodeFilterConstants,
+    nodeFilterDescriptors,
+  );
 }
 
 // HTML names that currently use the generic wrapper, including legacy elements.
@@ -487,7 +547,8 @@ type WindowSettings = {
   url?: string;
   referrer?: string;
   runScripts?: ScriptMode;
-  reportScriptError?: (cause: unknown) => void;
+  /** `description` is how a console shows the thrown value. */
+  reportScriptError?: (cause: unknown, description: string) => void;
   reportUnsupported?: (description: string) => void;
   pretendToBeVisual?: boolean;
   storageQuota?: number;
@@ -510,9 +571,10 @@ type WindowSettings = {
   hasMarkupDetails?: boolean;
   frameParent?: object;
   frameElement?: object;
+  embedding?: FrameEmbedding;
   frameTop?: unknown;
   inheritedOrigin?: string;
-  inheritedBase?: string;
+  inheritedBase?: string | undefined;
   frameDepth?: number;
   storageAreas?: () => StorageAreas;
   frameLoaded?: () => void;
@@ -520,6 +582,9 @@ type WindowSettings = {
   frameFailed?: (error: unknown) => void;
   reportXMLParsingError?: (cause: unknown) => void;
   frameClosed?: () => void;
+  frameCreated?: (realm: ChildRealm) => void;
+  /** Whether the frame still holds this Window, so its embedding links remain. */
+  frameAttached?: () => boolean;
   loadTextResource?: (input: {
     kind: "script" | "stylesheet" | "frame";
     url: string;
@@ -541,8 +606,16 @@ type WindowSettings = {
       lastModifiedMs?: number | undefined;
     };
   }>;
+  /** Loads the optional canvas backend; absent when none is installed, which also leaves images unloaded. */
+  loadCanvas?: (() => CanvasBinding | undefined) | undefined;
+  loadImage?: (input: {
+    url: string;
+    referrer: string;
+    element: object;
+    signal: AbortSignal;
+  }) => Promise<Uint8Array>;
   reportResourceError?: (
-    kind: "script" | "stylesheet" | "frame",
+    kind: "script" | "stylesheet" | "frame" | "img",
     url: string,
     cause: unknown,
   ) => void;
@@ -790,7 +863,7 @@ function inspectMarkup(markup: string) {
  */
 export function createWindow(
   input: string | WindowInput,
-): Omit<ReturnType<typeof buildWindow>, "parseMarkup" | "finishLoading" | "closeWindow"> {
+): Omit<ReturnType<typeof buildWindow>, "parseMarkup" | "finishLoading"> {
   const options: WindowInput =
     typeof input === "string" ? { markup: input, includeNodeLocations: false } : input;
   // The public Window outlives parsing. Original HTML and parser callbacks may
@@ -826,7 +899,7 @@ export function createWindow(
     options.loadTextResource === undefined &&
     options.frameParent === undefined &&
     !features.hasNamedElements;
-  const { parseMarkup, finishLoading, closeWindow, ...realm } = buildWindow(source, {
+  const { parseMarkup, finishLoading, ...realm } = buildWindow(source, {
     ...settings,
     hasMarkupStyles: features.hasMarkupStyles,
     hasInlineURLStyles: features.hasInlineURLStyles,
@@ -837,10 +910,11 @@ export function createWindow(
   });
   if (needsLiveParser) {
     try {
+      options.frameCreated?.(realm);
       beforeParse?.(realm.window);
       parseMarkup(options.markup, parserOptions);
     } catch (error) {
-      closeWindow();
+      realm.closeWindow();
       throw error;
     }
   } else finishLoading();
@@ -858,7 +932,15 @@ export function createDocumentFragment(
   return fragmentDocument.createRange().createContextualFragment(markup);
 }
 
-type ChildRealm = { window: { document: object; close(): void } };
+type ChildRealm = {
+  window: { document: object; close(): void };
+  closeWindow(): void;
+  /** Loads a frame's document into its initial Window; false when the document needs its own. */
+  loadDocument(input: WindowInput): boolean;
+  stopWindow(): void;
+  /** Runs a frame's `javascript:` address, whose string result becomes the document's text. */
+  runFrameScript(url: URL): void;
+};
 type FrameState = {
   realm: ChildRealm;
   svgOrigin?: string;
@@ -891,7 +973,8 @@ function frameIndexGetter(node: Raw.Element, state: FrameState): () => ChildReal
 }
 
 // Browsing context lifetime starts on insertion. Its initial document needs public
-// objects only when observed. Blank documents reserve their original load microtask.
+// objects only when observed. A blank document is complete at insertion; one that replaces an
+// earlier document, or runs a `javascript:` address, reserves its original load microtask.
 type FrameLoadSlot = { run?: () => void };
 class InitialFrameRealm implements ChildRealm {
   #realm: ChildRealm | undefined;
@@ -903,11 +986,14 @@ class InitialFrameRealm implements ChildRealm {
 
   constructor(
     private readonly input: WindowInput,
-    kind: "blank" | "navigation",
+    kind: "loaded" | "blank" | "navigation",
     areas: StorageAreas,
   ) {
     const origin = input.inheritedOrigin ?? "null";
-    if (kind === "blank") {
+    if (kind === "loaded") {
+      this.#loaded = true;
+      this.#load = {};
+    } else if (kind === "blank") {
       this.#load = { run: () => this.#finishBlankLoad() };
       queueFrameLoad(this.#load);
     }
@@ -962,7 +1048,7 @@ class InitialFrameRealm implements ChildRealm {
           advance?.();
         }
       }
-      if (this.#closed) realm.window.close();
+      if (this.#closed) realm.closeWindow();
     }
     return this.#realm;
   }
@@ -975,17 +1061,25 @@ class InitialFrameRealm implements ChildRealm {
     return this.#realm?.window;
   }
 
-  close(): void {
+  closeWindow(): void {
     this.#closed = true;
     if (this.#load) delete this.#load.run;
-    if (this.#realm) this.#realm.window.close();
+    if (this.#realm) this.#realm.closeWindow();
     else this.#subscription.close();
   }
-}
 
-function closeFrameRealm(realm: ChildRealm): void {
-  if (realm instanceof InitialFrameRealm) realm.close();
-  else realm.window.close();
+  loadDocument(input: WindowInput): boolean {
+    // A Window that no script has seen is cheaper to create with its document.
+    return this.#realm?.loadDocument(input) ?? false;
+  }
+
+  stopWindow(): void {
+    this.#realm?.stopWindow();
+  }
+
+  runFrameScript(url: URL): void {
+    this.#materialize().runFrameScript(url);
+  }
 }
 
 function createChildWindow(input: WindowInput): ChildRealm {
@@ -1241,6 +1335,7 @@ const windowControls = new WeakMap<
     close: () => void;
     stop: () => void;
     navigate: (url: URL, replace?: boolean) => void;
+    reportError: (cause: unknown, callerStack: string) => void;
   }
 >();
 const domParserOwners = new WeakMap<object, (markup: string, contentType: string) => object>();
@@ -1287,6 +1382,7 @@ const realmTreeOperations = new WeakMap<
       root?: Raw.ParentNode,
       pseudo?: string,
     ) => ReturnType<ReturnType<typeof createStyles>["computedStyle"]>;
+    inlineSheet: (node: Raw.Element) => Sheet | null;
     templateOwner: (owner: Raw.Document) => Raw.Document;
     queueDocumentSelectionChange: (owner: Raw.Document) => void;
     frameWindow: (frame: Raw.Element) => ChildRealm["window"] | null;
@@ -1572,8 +1668,6 @@ for (const property of ariaStringProperties) {
     },
   };
 }
-const shadowHosts = new WeakMap<Raw.Node, Raw.Element>();
-const shadowRoots = new WeakMap<Raw.Element, Raw.DocumentFragment>();
 type ShadowSettings = {
   mode: "open" | "closed";
   delegatesFocus: boolean;
@@ -1776,7 +1870,10 @@ type Slotable = Raw.Element | Raw.TextNode;
 const manualSlotFor = new WeakMap<Slotable, Raw.Element>();
 const manualSlotMembers = new WeakMap<Raw.Element, Set<Slotable>>();
 const assignedSlotSnapshots = new WeakMap<Raw.Node, Map<Raw.Element, Slotable[]>>();
+// Scripts without the "force async" flag.
 const scriptAsyncCleared = new WeakSet<Raw.Element>();
+// The document whose parser created a script, until that parser prepares it.
+const parserScripts = new WeakMap<Raw.Element, Raw.Document>();
 const startedScripts = new WeakSet<Raw.Element>();
 let attrRecords: WeakMap<object, AttributeRecord> | undefined;
 let attrOwners: WeakMap<object, Raw.Element> | undefined;
@@ -1831,6 +1928,24 @@ const customElementSerialization = {
     },
   },
 };
+const htmlWithXMLData = {
+  treeAdapter: {
+    ...customElementSerialization.treeAdapter,
+    // HTML has no CDATA sections, so they are written as the text they hold.
+    isTextNode: (node: Raw.Node): node is Raw.TextNode =>
+      tree.isTextNode(node) || xmlSpecial(node)?.kind === "cdata",
+    // parse5 has no instructions either; jsdom omits them.
+    isCommentNode: (node: Raw.Node): node is Raw.CommentNode =>
+      tree.isCommentNode(node) && !xmlSpecial(node),
+    getTextNodeContent: (node: Raw.TextNode | Raw.CommentNode) =>
+      "data" in node ? node.data : node.value,
+  },
+};
+// Without scripting, `noscript` holds elements and escaped text rather than raw text.
+function htmlSerialization(scriptingEnabled: boolean) {
+  const adapted = hasXMLData() ? htmlWithXMLData : customIsValues && customElementSerialization;
+  return scriptingEnabled ? adapted : { ...adapted, scriptingEnabled };
+}
 const referrerPolicyKeywords = new Set([
   "no-referrer",
   "no-referrer-when-downgrade",
@@ -2030,15 +2145,29 @@ function handlerTable(target: EventHandlerTarget): HandlerTable {
   return table;
 }
 
+// These attributes ignore a receiver of the wrong type instead of throwing ([LegacyLenientThis]).
+const lenientHandlerEvents: ReadonlySet<string> = new Set([
+  "mouseenter",
+  "mouseleave",
+  "readystatechange",
+]);
+
+function isHandlerTarget(receiver: EventHandlerTarget): boolean {
+  return records.has(receiver) || windowHandlerTables.has(receiver);
+}
+
 function handlerDescriptor(type: string, reflected = false): PropertyDescriptor {
+  const lenient = lenientHandlerEvents.has(type);
   return {
     configurable: true,
     enumerable: true,
     get(this: EventHandlerTarget) {
+      if (lenient && !isHandlerTarget(this)) return undefined;
       const target = handlerTarget(this, reflected);
       return target ? handlerTable(target).get(target, type) : null;
     },
     set(this: EventHandlerTarget, handler: EventHandlerCallback) {
+      if (lenient && !isHandlerTarget(this)) return;
       const target = handlerTarget(this, reflected);
       if (target) handlerTable(target).set(target, type, handler);
     },
@@ -2067,26 +2196,22 @@ function installInterfaceTable(target: object, table: PropertyDescriptorMap): vo
   for (const [name, descriptor] of entries) Object.defineProperty(target, name, descriptor);
 }
 
-const globalHandlerDescriptors: PropertyDescriptorMap = {};
-const bodyHandlerDescriptors: PropertyDescriptorMap = {};
-const windowHandlerDescriptors: PropertyDescriptorMap = {};
-for (const name of globalHandlerEvents) {
-  const type = legacyEventTypes.get(name) ?? name;
-  const descriptor = handlerDescriptor(
-    type,
-    reflectedWindowEvents.some((event) => event === name),
-  );
-  globalHandlerDescriptors[`on${name}`] = descriptor;
-  windowHandlerDescriptors[`on${name}`] = descriptor;
+// Web IDL gives every interface that includes a handler attribute accessors of its own.
+function handlerDescriptors(...groups: readonly (readonly string[])[]): PropertyDescriptorMap {
+  const descriptors: PropertyDescriptorMap = {};
+  for (const name of groups.flat())
+    descriptors[`on${name}`] = handlerDescriptor(
+      legacyEventTypes.get(name) ?? name,
+      reflectedWindowEvents.some((event) => event === name),
+    );
+  return descriptors;
 }
-for (const name of windowHandlerEvents) {
-  const descriptor = handlerDescriptor(name, true);
-  bodyHandlerDescriptors[`on${name}`] = descriptor;
-  windowHandlerDescriptors[`on${name}`] = descriptor;
-}
-const documentHandlerDescriptors = { ...globalHandlerDescriptors };
-for (const name of documentHandlerEvents)
-  documentHandlerDescriptors[`on${name}`] = handlerDescriptor(name);
+const htmlHandlerDescriptors = handlerDescriptors(globalHandlerEvents);
+const svgHandlerDescriptors = handlerDescriptors(globalHandlerEvents);
+const documentHandlerDescriptors = handlerDescriptors(globalHandlerEvents, documentHandlerEvents);
+const bodyHandlerDescriptors = handlerDescriptors(windowHandlerEvents);
+const framesetHandlerDescriptors = handlerDescriptors(windowHandlerEvents);
+const windowHandlerDescriptors = handlerDescriptors(globalHandlerEvents, windowHandlerEvents);
 
 const performanceStarts = new WeakMap<object, number>();
 
@@ -2101,7 +2226,16 @@ function performanceStart(receiver: object): number {
   return start;
 }
 
-const notifyFrameMedia = new WeakMap<object, () => void>();
+/** What a frame's Window reads from the Window that contains it. */
+type FrameEmbedding = {
+  viewport: () => { width: number; height: number };
+  preferredColorScheme: () => ColorScheme;
+  /** The frame's position among all frames of the page, from the top-level Window down. */
+  path: () => number[];
+  scheduler: () => RenderingScheduler;
+  /** The viewport when the frame started, which the first resize event compares against. */
+  initialViewport: { readonly width: number; readonly height: number };
+};
 
 const browserBarNames = [
   "locationbar",
@@ -2149,6 +2283,10 @@ const viewportDefaults = {
   screenTop: 0,
 };
 
+const defaultViewport = { width: 1024, height: 768 } as const;
+const emptyViewport = { width: 0, height: 0 } as const;
+const maximumFrameSize = 2 ** 31 - 1;
+
 const controlValues = new WeakMap<Raw.Element, string>();
 type InputFileList = InstanceType<ReturnType<typeof createFileLists>["FileList"]>;
 const inputFiles = new WeakMap<Raw.Element, InputFileList>();
@@ -2157,6 +2295,8 @@ const customValidity = new WeakMap<Raw.Element, string>();
 type FocusState = { kind: "element"; element: Raw.Element } | { kind: "viewport"; element?: never };
 const designModeDocuments = new WeakSet<Raw.Document>();
 const focusStates = new WeakMap<Raw.Document, FocusState>();
+/** Milliseconds between the frames that run animation callbacks and fix up focus. */
+const renderingInterval = 16;
 const focusRequests = new WeakMap<Raw.Document, symbol>();
 const focusedDocuments = new WeakSet<Raw.Document>();
 const focusFrameOwners = new WeakMap<Raw.Document, Raw.Element>();
@@ -2342,10 +2482,6 @@ function cloneRawNode(node: Raw.Node): Raw.Node {
       const value = controlValues.get(node);
       if (value !== undefined) controlValues.set(copy, value);
     }
-    if (tag.endsWith("option")) {
-      const option = optionStates.get(node);
-      if (option) optionStates.set(copy, { ...option });
-    }
     return copy;
   }
   if (tree.isTextNode(node)) return createRawText(node.value);
@@ -2516,8 +2652,7 @@ function finalizeWindowInterfaces(window: object, nodePrototype: object, vm: boo
   const hidden: string[] = [];
   const tagged: string[] = [];
   for (const name of Object.getOwnPropertyNames(window)) {
-    // The historical XPath error factory is enumerable in pinned jsdom.
-    if (name === "XPathException" || !/^[A-Z]/.test(name)) continue;
+    if (!/^[A-Z]/.test(name)) continue;
     const descriptor = Object.getOwnPropertyDescriptor(window, name);
     if (descriptor?.enumerable) {
       hidden.push(name);
@@ -2566,6 +2701,7 @@ const cssInterfaceNames = [
   "CSSPropertyRule",
   "CSSPositionTryRule",
   "CSSViewTransitionRule",
+  "CSSFontPaletteValuesRule",
   "CSSFunctionRule",
   "CSSFontFeatureValuesRule",
   "CSSFontFaceRule",
@@ -2791,11 +2927,14 @@ function buildWindow(
 ) {
   const skipPackedText = hasPackedTemplate(source);
   const sourceIsXML = options.isXML === true;
+  const scriptingEnabled = options.runScripts === "dangerously";
   let hasFormLifecycleCallbacks = false;
   let hasCustomElements = false;
   let hasAdditionalDocuments = false;
   let hasClonableShadows = false;
   let hasShadowRoots = false;
+  // Weak, so a removed host and its shadow tree can still be collected.
+  let shadowTrees: WeakRef<Raw.DocumentFragment>[] = [];
   if (!sourceIsXML && !options.detachedDocument) declarativeShadowDocuments.add(source);
   let url = options.url === undefined ? blankURL : new URL(options.url);
   const windowOrigin = options.inheritedOrigin ?? url.origin;
@@ -2803,10 +2942,26 @@ function buildWindow(
   const referrer = options.referrer === undefined ? "" : new URL(options.referrer).href;
   let scriptInput: ReturnType<typeof parserScriptInput> | undefined;
   let currentScript: Raw.Element | null = null;
+  /** External scripts being evaluated, whose writes cannot replace the document. */
+  let ignoredDestructiveWrites = 0;
+  /** Tasks that a closed Window discards and `stop()` does not. */
+  let queuedTasks: Set<ReturnType<typeof setImmediate>> | undefined;
+  function queueTask(run: () => void): void {
+    const tasks = (queuedTasks ??= new Set());
+    const task = setImmediate(() => {
+      tasks.delete(task);
+      run();
+    });
+    tasks.add(task);
+  }
   let readyState: "loading" | "interactive" | "complete" = "loading";
   let pageShowing = false;
   let loadGeneration = 0;
   let documentLoadStopped = false;
+  /** `stop()` interrupted the parser, so `open()` and `write()` do nothing until a new document. */
+  let parserAborted = false;
+  /** Custom element constructors the parser is running, in which markup cannot be inserted. */
+  let parserConstructions = 0;
   let frameLoadSlot: FrameLoadSlot | undefined;
   let loadImmediates: Set<ReturnType<typeof setImmediate>> | undefined;
 
@@ -2818,7 +2973,20 @@ function buildWindow(
   }
   let closed = false;
   let stopActiveParser: (() => void) | undefined;
-  let focusFixupPending = false;
+  /** Set once an element was focused, so unfocused pages pay nothing for style changes. */
+  let focusFixupArmed = false;
+  let focusFixupTimer: ReturnType<typeof setTimeout> | undefined;
+  // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
+  function requestFocusFixup(): void {
+    if (!focusFixupArmed || focusFixupTimer || closed) return;
+    focusFixupArmed = focusStates.get(source)?.element !== undefined;
+    if (!focusFixupArmed) return;
+    focusFixupTimer = setTimeout(() => {
+      focusFixupTimer = undefined;
+      const focused = focusStates.get(source)?.element;
+      if (focused && !focusable(focused, window)) focusViewport();
+    }, renderingInterval);
+  }
   class DOMException extends HostDOMException {}
   installInterfaceTable(DOMException, exceptionConstants);
   for (const name of ["name", "message", "code"]) {
@@ -2830,8 +2998,7 @@ function buildWindow(
         try {
           return getter.call(this);
         } catch {
-          const ErrorType = context ? Reflect.get(context, "TypeError") : TypeError;
-          throw new ErrorType("Illegal invocation");
+          throw windowTypeError("Illegal invocation");
         }
       },
     });
@@ -2900,10 +3067,13 @@ function buildWindow(
   let styleFocusRevision = 0;
   function matchesHyperlink(node: Raw.Element): boolean {
     const name = elementLocalName(node);
+    if (node.namespaceURI === html.NS.HTML)
+      return (name === "a" || name === "area") && attribute(node, "href") !== null;
     return (
-      ((node.namespaceURI === html.NS.HTML && (name === "a" || name === "area")) ||
-        (node.namespaceURI === html.NS.SVG && name === "a")) &&
-      attribute(node, "href") !== null
+      node.namespaceURI === html.NS.SVG &&
+      name === "a" &&
+      (attribute(node, "href") !== null ||
+        findAttributeNS(node, html.NS.XLINK, "href") !== undefined)
     );
   }
   const statePseudos = {
@@ -2939,10 +3109,7 @@ function buildWindow(
       );
     },
     visited: () => false,
-    target: (node: Raw.Element) => {
-      const fragment = ownerRecord(node) === source ? url.hash.slice(1) : "";
-      return Boolean(fragment) && fragmentTarget(fragment) === node;
-    },
+    target: (node: Raw.Element) => node === targetElement && ownerRecord(node) === source,
     "placeholder-shown": (node: Raw.Element) => {
       if (node.namespaceURI !== html.NS.HTML || attribute(node, "placeholder") === null)
         return false;
@@ -2961,6 +3128,29 @@ function buildWindow(
       if (select) selectMembers(select);
       return optionSelected(node);
     },
+    unchecked: (node: Raw.Element) =>
+      (isInput(node) && /^(?:checkbox|radio)$/.test(inputType(node)) && !checkedness(node)) ||
+      (node.namespaceURI === html.NS.HTML &&
+        elementLocalName(node) === "option" &&
+        !statePseudos.checked(node)),
+    muted: (node: Raw.Element) => isMedia(node) && (wrapElement(node) as HTMLMediaElement).muted,
+    blank: (node: Raw.Element) => {
+      if (isInput(node)) {
+        const type = inputType(node);
+        if (/^(?:button|image|reset|submit)$/.test(type)) return false;
+        return /^(?:checkbox|radio)$/.test(type) ? !checkedness(node) : inputValue(node) === "";
+      }
+      if (node.namespaceURI !== html.NS.HTML) return false;
+      if (node.tagName === "textarea") return textareaValue(node) === "";
+      return (
+        node.tagName === "select" && (wrapElement(node) as HTMLSelectElement).selectedIndex === -1
+      );
+    },
+    // Media never plays, so every media element stays paused.
+    paused: isMedia,
+    "has-slotted": (node: Raw.Element) => isSlot(node) && flattenedSlotMembers(node).length > 0,
+    "user-valid": (node: Raw.Element) => userValidated.has(node) && matchesValidity(node, true),
+    "user-invalid": (node: Raw.Element) => userValidated.has(node) && matchesValidity(node, false),
     "run-dom-direction-ltr": (node: Raw.Element) => directionality(node) === "ltr",
     "run-dom-direction-rtl": (node: Raw.Element) => directionality(node) === "rtl",
     "run-dom-heading": (node: Raw.Element) => headingLevel(node) !== 0,
@@ -3027,7 +3217,10 @@ function buildWindow(
       }
     }
     const frame = focusFrameOwners.get(owner);
-    if (!frame) return true;
+    return !frame || isFrameRendered(frame);
+  }
+
+  function isFrameRendered(frame: Raw.Element): boolean {
     if (!eligibleComputedStyle(frame)) return false;
     const parentRealm = documentRealms.get(actualOwnerRecord(frame));
     const resolve = parentRealm && realmTreeOperations.get(parentRealm)?.computedStyle;
@@ -3058,15 +3251,26 @@ function buildWindow(
       objectPrototype: Object.getPrototypeOf(EventTarget.prototype),
       functionPrototype: Object.getPrototypeOf(EventTarget),
       arrayValues: realmArray.prototype.values,
+      realm: (name) => (context ? Reflect.get(context, name) : globalThis[name]),
+      Promise: registryPromise,
       document: source,
       ownerDocument: actualOwnerRecord,
       wrapOwner: wrapElement,
       assignedSlot,
       shadowRoot: (node) => shadowRoots.get(node),
       shadowHost: (root) => shadowHosts.get(root),
+      shadowTrees: () => {
+        const live = shadowTrees.flatMap((reference) => reference.deref() ?? []);
+        if (live.length < shadowTrees.length)
+          shadowTrees = shadowTrees.filter((reference) => reference.deref());
+        return live;
+      },
+      hasShadowTrees: () => shadowTrees.length !== 0,
       isConnected: (node) => isDocumentRecord(treeRoot(node, true)),
       styleScope,
-      viewport: mediaViewport,
+      viewport: mediaEnvironment,
+      colorSchemes,
+      styleEdited,
       sheetOwnerCandidates: (root = source) => sheetOwnerCandidates(root),
       treeRevision: (root) =>
         root === source || owningRealm(root) === token ? stylesheetDiscoveryRevision : undefined,
@@ -3078,27 +3282,26 @@ function buildWindow(
       quirks: (node) => selectorKind(node) === "quirks",
       statePseudos,
       structure: selectorStructure,
+      changes: changeEpochs.dependency,
       directionality,
       report: (text, error) => options.reportStyleError?.(text, error),
       reportInvalidImport: (url, base) =>
-        options.reportInvalidImport?.(url, base, new TypeError("Invalid URL")),
+        options.reportInvalidImport?.(url, base, new TypeError(`Invalid URL: ${url}`)),
       baseURL,
       documentEncoding: (node) => documentEncoding(ownerRecord(node)),
       track: trackStylesheet,
       resourcesEnabled: options.loadTextResource !== undefined,
       queueInlineLoad: (owner) => {
-        if (!closed)
-          timers.setTimeout(() => {
-            if (!closed)
-              Node.prototype.dispatchEvent.call(
-                wrapElement(owner),
-                events.trusted(new Event("load")),
-              );
-          });
+        if (closed) return;
+        const { promise, resolve } = Promise.withResolvers<void>();
+        trackResource(promise, "stylesheet");
+        queueTask(() => {
+          fireEvent(wrapElement(owner), events.trusted(new Event("load")));
+          resolve();
+        });
       },
       importCompleted: (owner, kind) => {
-        if (!closed)
-          Node.prototype.dispatchEvent.call(wrapElement(owner), events.trusted(new Event(kind)));
+        if (!closed) fireEvent(wrapElement(owner), events.trusted(new Event(kind)));
       },
       writeInlineStyle: (node, value) => {
         setAttributeValue(wrapElement(node), findAttributeNS(node, null, "style"), {
@@ -3140,7 +3343,7 @@ function buildWindow(
     try {
       if (typeof handler === "function") Reflect.apply(handler, window, args);
       else if (context && options.runScripts === "dangerously")
-        evaluateClassicScript({ context, source: String(handler), url: url.href, lineOffset: 0 });
+        evaluateClassicScript({ context, source: handler, url: url.href, lineOffset: 0 });
     } catch (cause) {
       if (typeof handler === "function")
         reportCallbackException(handler, cause, reportRuntimeError);
@@ -3157,6 +3360,8 @@ function buildWindow(
     isDefaultPassiveTarget,
     (target) => windowObjects.has(target),
     () => window,
+    windowTypeError,
+    (target) => records.has(target),
   );
   const {
     Event,
@@ -3219,7 +3424,8 @@ function buildWindow(
           scopes,
         });
       } catch (cause) {
-        reportRuntimeError(cause);
+        // The stack of a compile error names only the compiler.
+        reportRuntimeError(cause, "");
         return null;
       }
     },
@@ -3253,6 +3459,13 @@ function buildWindow(
     return true;
   }
 
+  /** Gives the Window the handlers that markup put on a new body or frameset. */
+  function bindMarkupHandlers(node: Raw.Node): void {
+    if (options.runScripts !== "dangerously" || !isRawElement(node)) return;
+    for (const attr of node.attrs)
+      if (!attr.namespace) updateReflectedWindowAttribute(node, attr.name);
+  }
+
   let erasedInlineHandlers: WeakSet<Raw.Element> | undefined;
   function initializeHandlers(handle: Element, record: Raw.Element): void {
     if (options.runScripts !== "dangerously" || erasedInlineHandlers?.delete(record)) return;
@@ -3267,7 +3480,15 @@ function buildWindow(
 
   let blobURLs: ReturnType<typeof createBlobURLs> | undefined;
   function blobs() {
-    return (blobURLs ??= createBlobURLs(documentOrigin, () => closed));
+    return (blobURLs ??= createBlobURLs(documentOrigin, () => closed, {
+      searchParamsPrototype: () => realmInterfaces()?.URLSearchParams.prototype,
+    }));
+  }
+  let scriptInterfaces: ReturnType<typeof createRealmInterfaces> | undefined;
+  /** Web classes that belong to the script realm; a Window without scripts shares Node's. */
+  function realmInterfaces(): ReturnType<typeof createRealmInterfaces> | undefined {
+    if (!context) return undefined;
+    return (scriptInterfaces ??= createRealmInterfaces(context as typeof globalThis));
   }
 
   let xhrBindings: ReturnType<typeof createXHR<Document>> | undefined;
@@ -3304,7 +3525,7 @@ function buildWindow(
           const isXML = xmlDocuments.has(node);
           const markup = isXML
             ? serializeXML(node.childNodes)
-            : serialize(node, customIsValues && customElementSerialization);
+            : serialize(node, htmlSerialization(runsScripts(ownerRecord(node))));
           return { markup, isXML };
         },
         parseDocument({ markup, ...settings }) {
@@ -3508,6 +3729,7 @@ function buildWindow(
       pseudo && root
         ? styles().pseudoStyle(node, root, pseudo)
         : styles().computedStyle(node, root),
+    inlineSheet,
     templateOwner,
     queueDocumentSelectionChange,
     frameWindow,
@@ -3559,6 +3781,13 @@ function buildWindow(
   // proves the key absent; keys awaiting repair never have an index entry.
   let sharedDocumentIds: Set<string> | undefined;
   let computedStyleRevision = 0;
+  // True while a style change can resize a frame or change a color scheme that script observes.
+  let observesRendering = false;
+  let observesColorScheme = false;
+  // Parsing, inserting or rewriting a meta element marks the supported schemes stale. Once an element
+  // supplied them, every document change does, since that element may move or leave.
+  let pageSchemesStale = true;
+  let pageSchemes: { supported: string; changes: number } | undefined;
   let stylesheetDiscoveryRevision = 0;
   let namedRevision = 0;
   // Restores the get trap of documents whose named-property index was found empty.
@@ -3822,6 +4051,7 @@ function buildWindow(
   function noteChange(kind: ChangeKind | "everything", queryIndicesKept = false): void {
     changes++;
     if (kind === "everything") {
+      pageSchemesStale = true;
       for (const each of ["id", "class", "attributePresence", "anyAttributeValue", "text"] as const)
         changeEpochs.bump(each);
     } else if (kind !== "structure") {
@@ -3902,22 +4132,36 @@ function buildWindow(
   };
   // Rows and cells per table part, for `tablePosition`; dropped with the member lists so removed rows are not kept.
   let tablePositions: WeakMap<Raw.Element, TablePositions> | undefined;
+  function advanceStyleRevision(): void {
+    computedStyleRevision++;
+    styleEdited();
+  }
+  function styleEdited(): void {
+    if (observesRendering && !closed) renderingScheduler().requestStyleUpdate();
+  }
   function advanceRevision({
     namesChanged = true,
     idsChanged = true,
     stylesheetMembershipChanged = true,
     styleChanged = true,
+    // Where a stylesheet owner moved in or out, when that is the only place membership changed.
+    stylesheetParent = undefined as Raw.ParentNode | undefined,
     // What changed, for the change counters; "recorded" when the caller already noted it.
     changed = "everything" as ChangeKind | "everything" | "recorded",
     // True when the caller applied its structure change to the query indices (updateQueryIndices).
     queryIndicesKept = false,
   } = {}): void {
     if (changed !== "recorded") noteChange(changed, queryIndicesKept);
-    if (styleChanged) computedStyleRevision++;
+    if (styleChanged) {
+      advanceStyleRevision();
+      requestFocusFixup();
+    }
     revision++;
     if (stylesheetMembershipChanged) {
       stylesheetDiscoveryRevision++;
-      styleBinding?.invalidateSheetMembership();
+      styleBinding?.invalidateSheetMembership(
+        stylesheetParent && hasShadowRoots ? treeRoot(stylesheetParent) : stylesheetParent,
+      );
     }
     if (idsChanged) resetDocumentIds();
     if (namesChanged) {
@@ -3925,6 +4169,16 @@ function buildWindow(
       documentNameIndices = undefined;
       if (quietNamedDocuments) for (const restore of quietNamedDocuments.splice(0)) restore();
     }
+  }
+
+  /** Records a change of state that selectors read outside the tree. */
+  function elementStateChanged(): void {
+    advanceRevision({
+      namesChanged: false,
+      idsChanged: false,
+      stylesheetMembershipChanged: false,
+      changed: "recorded",
+    });
   }
 
   const documentNamedLocalNames = new Set(["embed", "form", "iframe", "img", "object"]);
@@ -4014,6 +4268,10 @@ function buildWindow(
     encoding: string;
     url: string;
     lastModifiedMs?: number | undefined;
+    /** What relative URLs in an `about:` document resolve against. */
+    inheritedBase?: string | undefined;
+    /** A clone's base until it has a base element of its own. */
+    copiedBase?: string;
   };
   let detachedSettings: WeakMap<Raw.Document, DetachedDocumentSettings> | undefined;
   const defaultDetachedSettings: DetachedDocumentSettings = {
@@ -4109,6 +4367,7 @@ function buildWindow(
     setOwner(copy, owner);
     const handle = wrap(copy);
     if (hasCustomElements && owner === source) updateCustomSubtree(copy);
+    startImagesIn(copy);
     return handle;
   }
 
@@ -4225,12 +4484,6 @@ function buildWindow(
         ...(kind === "quirks" ? { quirks: true } : {}),
       });
     // Untrusted selectors cannot grow retained strings without a fixed bound.
-    if (
-      /(?:^|[^\\]):(?:host|state|not|constructor|has)\b|::(?:slotted|part)\b/i.test(query) &&
-      !parseDirectSelector(selector) &&
-      !validPseudoSelectorList(query)
-    )
-      throw new DOMException("Invalid selector", "SyntaxError");
     if (selector.length <= 4096 && (!dependsOnScope || scope)) {
       if (cache.size >= 256) cache.clear();
       cache.set(selector, compiled);
@@ -4675,7 +4928,7 @@ function buildWindow(
     queueAfterObservers(slot, () => {
       const target = wrapElement(slot);
       const EventType = target.ownerDocument?.defaultView?.Event ?? Event;
-      target.dispatchEvent(events.trusted(new EventType("slotchange", { bubbles: true })));
+      fireEvent(target, events.trusted(new EventType("slotchange", { bubbles: true })));
     });
   }
 
@@ -4947,7 +5200,11 @@ function buildWindow(
     children.forEach(invalidateDocumentBaseIn);
     updateQueryIndices(target, removed, false);
     target.childNodes = children;
-    const sourceChanged = mayBeStyleSource(target) && invalidateStyleSource(target);
+    const sourceChanged =
+      (removed.length !== 0 || children.length !== 0) &&
+      mayBeStyleSource(target) &&
+      invalidateStyleSource(target);
+    if (sourceChanged) queueStyleUpdate(target);
     rangeIndex()?.inserted(target, 0, children.length);
     const destination =
       (exposedTemplateHosts || hasCustomElements || hasAdoptedStylesheets()) && ownerRecord(target);
@@ -4987,6 +5244,7 @@ function buildWindow(
         sourceChanged ||
         removed.some(containsSheetOwner) ||
         children.some(containsSheetOwner),
+      stylesheetParent: target,
       // Cleanup may have repopulated keys before a foreign rename; only resource-free edits preserve them.
       idsChanged: canReenter,
       changed: "structure",
@@ -4994,18 +5252,21 @@ function buildWindow(
     });
     if ((children.length || removed.length) && (xpathVersions || mutationObserversActive()))
       queueMutation({ type: "childList", target, added: children.slice(), removed });
+    const connecting = queueConnectedCustomElements(children);
     if (children.length || removed.length) updateSlotsAfterChildren(target);
     if (!effects || effects.hasDetails) reconcileInsertedDetails(children, target);
     if (!effects || effects.hasConnectionEffects || effects.hasDetails)
       finishInsertedContent(children, target);
     else if (isRawElement(target)) activateInsertedScript(target);
     reactions?.forEach((react) => react());
+    for (const node of connecting) invokeCustomReactions(node);
     if (hasFormLifecycleCallbacks) refreshCustomFormLifecycle([target, ...removed]);
-    if (hasCustomElements)
-      for (const child of children)
-        if (isRawElement(child) && isDocumentRecord(treeRoot(child, true)))
-          updateCustomSubtree(child, true);
   }
+
+  /** Only the page's own document runs scripts, and so holds `noscript` content as text. */
+  const runsScripts = (owner: Raw.Document) => scriptingEnabled && owner === source;
+  const fragmentParsing = (owner: Raw.Document) =>
+    runsScripts(owner) ? liveParsing : inertParsing;
 
   function parseElementMarkup(context: Raw.Element, markup: string) {
     const owner = ownerRecord(context);
@@ -5017,14 +5278,15 @@ function buildWindow(
       : parseHTMLReplacement({
           context,
           markup,
-          options: detailsParserOptions(markup, inertParsing),
+          options: detailsParserOptions(markup, fragmentParsing(owner)),
         });
     setOwner(fragment, owner);
     const realm = documentRealms.get(owner) ?? token;
     // Fresh local records already resolve to this realm. A later transfer stamps
     // their original realm before it moves them to the destination document.
     if (realm !== token) rememberCreationRealm({ root: fragment, realm });
-    if (!effects || effects.hasScripts) markScriptsInert(fragment);
+    if (!effects || effects.hasScripts) markFragmentScripts(fragment, context, owner);
+    startImagesIn(fragment);
     return { fragment, effects };
   }
 
@@ -5049,12 +5311,13 @@ function buildWindow(
     const content = parseOwnedHTMLFragment({
       context,
       markup,
-      options: detailsParserOptions(markup, inertParsing),
+      options: detailsParserOptions(markup, fragmentParsing(owner)),
     });
     setOwner(content, owner);
     const realm = documentRealms.get(owner) ?? token;
     if (realm !== token) rememberCreationRealm({ root: content, realm });
-    markScriptsInert(content);
+    markFragmentScripts(content, context, owner);
+    startImagesIn(content);
     const shadows = /shadowrootmode/i.test(markup) ? materializeParsedShadows(content) : [];
     return { content, shadows };
   }
@@ -5097,15 +5360,18 @@ function buildWindow(
       : parseOwnedHTMLFragment({
           context,
           markup,
-          options: detailsParserOptions(markup, inertParsing),
+          options: detailsParserOptions(markup, fragmentParsing(ownerRecord(record))),
         });
-    markScriptsInert(fragment);
+    markFragmentScripts(fragment, context, ownerRecord(record));
+    startImagesIn(fragment);
     const index = positionOf(target.childNodes, record);
     if (index < 0) throw new Error("Parent must contain its child's reciprocal edge");
     const realm = owningRealm(target);
     const insert = realm === token ? insertNodeRecord : realmTreeOperations.get(realm)?.insert;
     if (!insert) throw new Error("A node must have an insertion realm");
+    const added = fragment.childNodes.slice();
     insert(target, fragment, target.childNodes[index + 1] ?? null, false, record);
+    added.forEach(bindMarkupHandlers);
   }
 
   function detachWithRecord(node: Raw.ChildNode, notify = true): void {
@@ -5114,8 +5380,9 @@ function buildWindow(
     forgetCollections(target);
     invalidateDocumentBaseIn(node);
     if (mayBeStyleSource(target) && invalidateStyleSource(target)) {
+      queueStyleUpdate(target);
       stylesheetDiscoveryRevision++;
-      styleBinding?.invalidateSheetMembership();
+      styleBinding?.invalidateSheetMembership(treeRoot(target));
     }
     clearParserFormOwners(node);
     clearRemovedModals(node);
@@ -5260,7 +5527,6 @@ function buildWindow(
       DOCUMENT_POSITION_FOLLOWING: following,
       DOCUMENT_POSITION_CONTAINS: contains,
       DOCUMENT_POSITION_CONTAINED_BY: contained,
-      DOCUMENT_POSITION_DISCONNECTED: disconnected,
       DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: specific,
     } = Node;
     const leftAttr = attrRecords?.get(reference);
@@ -5277,8 +5543,28 @@ function buildWindow(
       );
     }
 
-    const leftPath = positionPath(leftOwner ?? left);
-    const rightPath = positionPath(rightOwner ?? right);
+    const leftNode = leftOwner ?? left;
+    const rightNode = rightOwner ?? right;
+    if (leftNode === rightNode) return leftAttr ? contains | preceding : contained | following;
+    // An attribute contains nothing, so its element's containment does not carry over.
+    return (
+      compareRecordPosition(leftNode, rightNode) &
+      ~((leftAttr ? contained : 0) | (rightAttr ? contains : 0))
+    );
+  }
+
+  /** `compareDocumentPosition` for two different records, neither of them an attribute's. */
+  function compareRecordPosition(left: Raw.Node, right: Raw.Node): number {
+    const {
+      DOCUMENT_POSITION_PRECEDING: preceding,
+      DOCUMENT_POSITION_FOLLOWING: following,
+      DOCUMENT_POSITION_CONTAINS: contains,
+      DOCUMENT_POSITION_CONTAINED_BY: contained,
+      DOCUMENT_POSITION_DISCONNECTED: disconnected,
+      DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: specific,
+    } = Node;
+    const leftPath = positionPath(left);
+    const rightPath = positionPath(right);
     const leftRoot = leftPath.at(-1) ?? left;
     const rightRoot = rightPath.at(-1) ?? right;
     if (leftRoot !== rightRoot) {
@@ -5286,24 +5572,24 @@ function buildWindow(
       return disconnected | specific | (earlier ? following : preceding);
     }
 
-    while (leftPath.length && rightPath.length && leftPath.at(-1) === rightPath.at(-1)) {
-      leftPath.pop();
-      rightPath.pop();
+    let leftDepth = leftPath.length - 1;
+    let rightDepth = rightPath.length - 1;
+    while (leftDepth >= 0 && rightDepth >= 0 && leftPath[leftDepth] === rightPath[rightDepth]) {
+      leftDepth--;
+      rightDepth--;
     }
-    if (!leftPath.length && !rightPath.length)
-      return leftAttr ? contains | preceding : contained | following;
-    if (!leftPath.length) return leftAttr ? following : contained | following;
-    if (!rightPath.length) return rightAttr ? preceding : contains | preceding;
+    if (leftDepth < 0) return contained | following;
+    if (rightDepth < 0) return contains | preceding;
 
-    const leftBranch = leftPath.at(-1);
-    const rightBranch = rightPath.at(-1);
-    const owner = leftBranch && treeParent(leftBranch, false);
-    if (!owner) throw new Error("Diverging branches must have a shared parent");
-    for (const child of owner.childNodes) {
-      if (child === leftBranch) return following;
-      if (child === rightBranch) return preceding;
-    }
-    throw new Error("Parent must contain a diverging branch");
+    const leftBranch = leftPath[leftDepth];
+    const rightBranch = rightPath[rightDepth];
+    const siblings = leftPath[leftDepth + 1];
+    if (!leftBranch || !rightBranch || !siblings || !("childNodes" in siblings))
+      throw new Error("Diverging branches must have a shared parent");
+    return positionOf(siblings.childNodes, leftBranch as Raw.ChildNode) <
+      positionOf(siblings.childNodes, rightBranch as Raw.ChildNode)
+      ? following
+      : preceding;
   }
 
   function namespaceContext(handle: Node): Raw.Element | null {
@@ -5515,6 +5801,7 @@ function buildWindow(
     }
     updateQueryIndices(target, added, true);
     const sourceChanged = mayBeStyleSource(target) && invalidateStyleSource(target);
+    if (sourceChanged) queueStyleUpdate(target);
     // Only the source document's ordinary tree is indexed. A subtree entering another tree has its
     // IDs added once it reaches the source document.
     for (const child of added) noteDocumentIdsMoved(child, target);
@@ -5535,6 +5822,7 @@ function buildWindow(
         sourceChanged ||
         added.some(containsSheetOwner) ||
         removed.some(containsSheetOwner),
+      stylesheetParent: target,
       idsChanged: false,
       changed: "structure",
       queryIndicesKept: true,
@@ -5549,19 +5837,17 @@ function buildWindow(
         ...(previous ? { previous } : {}),
         ...(before && "parentNode" in before ? { next: before } : {}),
       });
+    const connecting = queueConnectedCustomElements(added);
     updateSlotsAfterChildren(target);
     reconcileInsertedDetails(added, target);
     finishInsertedContent(added, target);
     reactions?.forEach((react) => react());
+    for (const node of connecting) invokeCustomReactions(node);
     if (lifecycleRoots) refreshCustomFormLifecycle([target, ...lifecycleRoots, ...removed]);
-    if (hasCustomElements)
-      for (const member of added)
-        if (isRawElement(member) && isDocumentRecord(treeRoot(member, true)))
-          updateCustomSubtree(member, true);
   }
 
   function removeNodeRecord(node: Raw.ChildNode): void {
-    const formerParent = hasFormLifecycleCallbacks && node.parentNode;
+    const parent = node.parentNode;
     const reactions = hasCustomElements ? customDisconnectReactions([node]) : undefined;
     detachWithRecord(node);
     disconnectResourcesIn(node);
@@ -5569,11 +5855,12 @@ function buildWindow(
       namesChanged: containsDocumentNames(node),
       idsChanged: false,
       stylesheetMembershipChanged: !styleBinding || containsSheetOwner(node),
+      stylesheetParent: parent ?? undefined,
       changed: "structure",
       queryIndicesKept: true,
     });
     reactions?.forEach((react) => react());
-    if (formerParent) refreshCustomFormLifecycle([formerParent, node]);
+    if (hasFormLifecycleCallbacks && parent) refreshCustomFormLifecycle([parent, node]);
   }
 
   function createChildList(node: Node): NodeList<Node> {
@@ -5681,11 +5968,15 @@ function buildWindow(
       );
       if (isDocumentRecord(copy)) {
         if (declarativeShadowDocuments.has(owner)) declarativeShadowDocuments.add(copy);
-        const settings = detachedSettings?.get(owner) ?? {
-          isXML: options.isXML ?? false,
-          contentType: options.contentType ?? "text/html",
-          encoding: options.encoding ?? "UTF-8",
-          url: url.href,
+        const settings = {
+          ...(detachedSettings?.get(owner) ?? {
+            isXML: options.isXML ?? false,
+            contentType: options.contentType ?? "text/html",
+            encoding: options.encoding ?? "UTF-8",
+            url: url.href,
+            inheritedBase: options.inheritedBase,
+          }),
+          copiedBase: baseURL(owner),
         };
         const cloned: Node =
           this instanceof XMLDocument
@@ -5742,6 +6033,7 @@ function buildWindow(
     }
     contains(other: Node | null = null): boolean {
       const node = raw(this);
+      if (arguments.length === 0) throw new TypeError("A Node to look for is required");
       if (other == null) return false;
       const peer = nodeRecord(other)?.node;
       if (!peer) throw new TypeError("Expected a Node to compare");
@@ -5838,7 +6130,7 @@ function buildWindow(
     set nodeValue(value: string | null) {
       const record = raw(this);
       if (isCharacterData(record))
-        replaceData(record, 0, dataOf(record).length, value == null ? "" : String(value));
+        replaceData(record, 0, dataOf(record).length, value == null ? "" : domString(value));
     }
     get textContent(): string | null {
       const record = raw(this);
@@ -5850,7 +6142,7 @@ function buildWindow(
     }
     set textContent(value: string | null) {
       const record = raw(this);
-      const text = value == null ? "" : String(value);
+      const text = value == null ? "" : domString(value);
       if (isCharacterData(record)) {
         replaceData(record, 0, dataOf(record).length, text);
       } else if (!isDocumentRecord(record) && "childNodes" in record) {
@@ -6000,6 +6292,11 @@ function buildWindow(
       },
     }.dispatchEvent,
   });
+  // The engine's own events: pages may replace, remove or spy on the public method.
+  const publicDispatch = EventTarget.prototype.dispatchEvent;
+  function fireEvent(target: object, event: InstanceType<typeof Event>): boolean {
+    return Reflect.apply(publicDispatch, target, [event]);
+  }
 
   type Members<T> = CollectionMembers<T>;
   const childLists = createSlotTable<Node, NodeList<Node>>();
@@ -6434,7 +6731,7 @@ function buildWindow(
     }
     const oldValue = dataOf(node);
     // Only text-reading selectors see other text; `style` sheet text advances the revision below.
-    if (styleObserves?.() !== false) computedStyleRevision++;
+    if (styleObserves?.() !== false) advanceStyleRevision();
     const removed = Math.min(count, oldValue.length - offset);
     const next = oldValue.slice(0, offset) + value + oldValue.slice(offset + removed);
     if (tree.isTextNode(node)) node.value = next;
@@ -6443,17 +6740,38 @@ function buildWindow(
     changes++;
     const parent = node.parentNode;
     if (
-      isTextData(node) &&
       parent &&
       tree.isElementNode(parent) &&
       parent.namespaceURI === html.NS.HTML &&
       elementLocalName(parent) === "style"
     ) {
-      invalidateStyleSource(parent);
+      if (invalidateStyleSource(parent)) queueStyleUpdate(parent);
       advanceRevision({ idsChanged: false, changed: "text" });
     }
     rangeIndex()?.dataReplaced(node, offset, removed, value.length);
     queueMutation({ type: "characterData", target: node, oldValue });
+  }
+
+  let changedStyles: Set<Raw.Element> | undefined;
+
+  /**
+   * Sheets are read when the cascade needs them. A changed one is read early only for its `load`.
+   * shortcut: a listener on an ancestor's capture phase is not seen, until one is reported.
+   */
+  function queueStyleUpdate(node: Raw.ParentNode): void {
+    if (!tree.isElementNode(node) || changedStyles?.has(node)) return;
+    if (!changedStyles) {
+      const batch = (changedStyles = new Set());
+      queueTask(() => {
+        changedStyles = undefined;
+        for (const style of batch) {
+          if (!connected(style)) continue;
+          if (attribute(style, "onload") !== null || events.hasListeners(wrapElement(style)))
+            styles().applyInline(style);
+        }
+      });
+    }
+    changedStyles.add(node);
   }
 
   function normalizeText(node: Raw.TextNode, owner: Raw.ParentNode): void {
@@ -6544,7 +6862,7 @@ function buildWindow(
     }
     set data(value: string) {
       const node = characterDataRecord(this);
-      replaceData(node, 0, dataOf(node).length, String(value));
+      replaceData(node, 0, dataOf(node).length, value === null ? "" : domString(value));
     }
     get length(): number {
       return this.data.length;
@@ -6691,14 +7009,7 @@ function buildWindow(
     attr: AttributeRecord,
     oldValue: string | null,
   ): void {
-    if (!focusFixupPending && focusStates.get(source)?.element && !closed) {
-      focusFixupPending = true;
-      timers.setTimeout(() => {
-        focusFixupPending = false;
-        const focused = focusStates.get(source)?.element;
-        if (focused && !focusable(focused, window)) focusViewport();
-      });
-    }
+    requestFocusFixup();
     forgetCollections(record);
     const { name, namespace } = attr;
     // These attributes affect the cascade through selector matching. An unattached
@@ -6712,7 +7023,7 @@ function buildWindow(
       (record.parentNode !== null &&
         (oldValue === null || (record.attrs.includes(attr) ? attr.value : null) !== oldValue) &&
         (name === "class" || styleObserves?.(name) !== false));
-    if (styleChanged) computedStyleRevision++;
+    if (styleChanged) advanceStyleRevision();
     noteAttributeChange(record, attr, oldValue);
     // A detached element cannot displace a document match. Insertion invalidates its key.
     if (!namespace && name === "id" && record.parentNode) {
@@ -6727,6 +7038,11 @@ function buildWindow(
       const reload =
         name === "src" && (record.tagName === "frame" || attribute(record, "srcdoc") === null);
       startFrame(record, reload);
+    }
+    if (!namespace && (name === "src" || name === "async") && attribute(record, name) !== null) {
+      if (name === "async" && oldValue === null) scriptAsyncCleared.add(record);
+      if (name === "src" && options.runScripts === "dangerously" && connected(record))
+        activateInsertedScript(record);
     }
     if (
       !namespace &&
@@ -6774,15 +7090,22 @@ function buildWindow(
     const record = element(owner);
     forgetSelectorSignature(record);
     const { name, namespace } = attr;
-    if (!namespace && (name === "width" || name === "height")) {
-      const realm = frameStates.get(record)?.realm;
-      const child = realm instanceof InitialFrameRealm ? realm.existingWindow : realm?.window;
-      if (child) notifyFrameMedia.get(child)?.();
+    if (record.tagName === "meta") pageSchemesStale = true;
+    if (options.loadCanvas && !namespace && record.namespaceURI === html.NS.HTML) {
+      if (record.tagName === "canvas" && (name === "width" || name === "height"))
+        resizeCanvas(record, name, canvasDimensions(record)[name]);
+      else if (
+        record.tagName === "img" &&
+        (name === "src" ||
+          ((name === "srcset" || name === "sizes") && attribute(record, name) !== oldValue))
+      )
+        updateImage(record);
     }
     if (!namespace && name === "style") {
+      // A removal reports the removed attribute, whose value is the old one.
+      syncInlineStyle(record, attribute(record, name) === oldValue);
       if (attr.value !== oldValue && /(?:url|image-set|var)\(/i.test(attr.value))
         styles().captureInlineBase(record);
-      syncInlineStyle(record);
     }
     if (!namespace && name === "media") styleBinding?.syncSheetMedia(record);
     if (
@@ -6853,7 +7176,15 @@ function buildWindow(
         updateOptionSelection(record, attribute(record, "selected") !== null);
       }
       if (record.tagName === "select" && (name === "multiple" || name === "size")) {
+        // Without `multiple` only the first selected option stays, even a disabled one.
+        if (name === "multiple" && attribute(record, "multiple") === null)
+          for (const option of [...optionMembers(record)].filter(optionSelected).slice(1))
+            setOptionSelected(option, false);
         normalizeSelection(record, selectMembers(record));
+      }
+      if (name === "disabled" && (record.tagName === "option" || record.tagName === "optgroup")) {
+        const select = optionSelect(record);
+        if (select) normalizeSelection(select, selectMembers(select));
       }
     }
     if (
@@ -7042,12 +7373,13 @@ function buildWindow(
           return Reflect.has(target, property) || lookup(target, property) !== undefined;
         },
         ownKeys(target) {
-          const keys = new Set(Reflect.ownKeys(target));
+          const keys = new Set<string | symbol>();
           for (let index = 0; index < record.attrs.length; index++) keys.add(String(index));
           for (const attr of record.attrs) {
             const name = qualifiedAttributeName(attr);
             if (attributeName(record, name) === name && !Reflect.has(target, name)) keys.add(name);
           }
+          for (const key of Reflect.ownKeys(target)) keys.add(key);
           return [...keys];
         },
         getOwnPropertyDescriptor(target, property) {
@@ -7175,7 +7507,8 @@ function buildWindow(
     }
     toJSON() {
       const { x, y, width, height, top, right, bottom, left } = this;
-      return { x, y, width, height, top, right, bottom, left };
+      const json = { x, y, width, height, top, right, bottom, left };
+      return context ? Object.assign(new (Reflect.get(context, "Object"))(), json) : json;
     }
   }
 
@@ -7394,7 +7727,11 @@ function buildWindow(
     }
   }
 
-  interface Element extends AriaStringProperties, AriaReferenceProperties<Element> {}
+  interface Element extends AriaStringProperties, AriaReferenceProperties<Element> {
+    // HTML and SVG elements define it; most callers hold one without its narrower type.
+    get style(): InlineStyle;
+    set style(value: string);
+  }
   function adjacentInsertionPoint(
     node: Raw.Element,
     position: string,
@@ -7417,6 +7754,16 @@ function buildWindow(
       default:
         throw new DOMException("Invalid adjacent insertion position", "SyntaxError");
     }
+  }
+
+  function requireActivePointer(argumentCount: number, pointerId: number): void {
+    if (argumentCount < 1) throw new TypeError("A pointerId is required");
+    const id = Number(pointerId) | 0;
+    if (id !== mousePointerId)
+      throw new DOMException(
+        `No active pointer with the given id (${id}) is found.`,
+        "NotFoundError",
+      );
   }
 
   class Element extends Node {
@@ -7476,13 +7823,34 @@ function buildWindow(
     }
 
     get slot(): string {
-      return this.getAttribute("slot") ?? "";
+      return attribute(element(this), "slot") ?? "";
     }
     set slot(value: string) {
       this.setAttribute("slot", value);
     }
     get assignedSlot(): HTMLSlotElement | null {
       return visibleAssignedSlot(this);
+    }
+
+    // The mouse is the only active pointer, and never has a pressed button to capture.
+    setPointerCapture(pointerId: number): void {
+      const node = element(this);
+      requireActivePointer(arguments.length, pointerId);
+      if (!connected(node))
+        throw new DOMException(
+          "Cannot set pointer capture on an element that is not connected.",
+          "InvalidStateError",
+        );
+    }
+    releasePointerCapture(pointerId: number): void {
+      element(this);
+      requireActivePointer(arguments.length, pointerId);
+    }
+    hasPointerCapture(pointerId: number): boolean {
+      element(this);
+      if (arguments.length < 1) throw new TypeError("A pointerId is required");
+      void (Number(pointerId) | 0);
+      return false;
     }
 
     attachShadow(options: {
@@ -7686,18 +8054,7 @@ function buildWindow(
       }
       return existing !== undefined;
     }
-    get style(): ReturnType<ReturnType<typeof styles>["inlineStyle"]> {
-      const record = records.read(this);
-      if (record?.realm === token && record.kind === "element")
-        return styles().inlineStyle(record.node);
-      const foreign = foreignIdentity(this);
-      return foreign
-        ? (foreign.style(this) as ReturnType<ReturnType<typeof styles>["inlineStyle"]>)
-        : styles().inlineStyle(element(this));
-    }
-    set style(value: string) {
-      styles().inlineStyle(element(this)).cssText = `${value}`;
-    }
+
     matches(selector: string): boolean {
       const record = element(this);
       if (arguments.length < 1) throw new TypeError("1 argument required");
@@ -7737,7 +8094,7 @@ function buildWindow(
             requireWellFormed: true,
             DOMException,
           })
-        : serialize(record, customIsValues && customElementSerialization);
+        : serialize(record, htmlSerialization(runsScripts(ownerRecord(record))));
     }
     set innerHTML(value: string | null) {
       const record = element(this);
@@ -7803,9 +8160,10 @@ function buildWindow(
         : parseOwnedHTMLFragment({
             context,
             markup,
-            options: detailsParserOptions(markup, inertParsing),
+            options: detailsParserOptions(markup, fragmentParsing(ownerRecord(target))),
           });
-      markScriptsInert(fragment);
+      markFragmentScripts(fragment, context, ownerRecord(target));
+      startImagesIn(fragment);
       const realm = owningRealm(target);
       const insert = realm === token ? insertNodeRecord : realmTreeOperations.get(realm)?.insert;
       if (!insert) throw new Error("A node must have an insertion realm");
@@ -7815,7 +8173,7 @@ function buildWindow(
       const record = element(this);
       return xmlDocumentFor(record)
         ? serializeXML([record], { requireWellFormed: true, DOMException })
-        : serializeOuter(record, customIsValues && customElementSerialization);
+        : serializeOuter(record, htmlSerialization(runsScripts(ownerRecord(record))));
     }
     set outerHTML(value: string | null) {
       replaceMarkup(element(this), value === null ? "" : domString(value));
@@ -8098,6 +8456,9 @@ function buildWindow(
       propagateFrameFocus(owner, true);
     } else if (next && node && treeRoot(node, true) === owner && focusable(node, view)) {
       focusStates.set(owner, { kind: "element", element: node });
+      focusFixupArmed ||= owner === source;
+      // Matching :focus can itself hide the element.
+      requestFocusFixup();
       focusedDocuments.add(owner);
       propagateFrameFocus(owner, true);
       if (focusStates.get(owner)?.element === node) fireFocusPair(next, old, view, true);
@@ -8151,6 +8512,8 @@ function buildWindow(
     const focused = focusStates.get(owner)?.element;
     if (!focused) return false;
     if (!within) {
+      // Focusing a frame focuses its document, so the frame itself only contains the focus.
+      if (projectedFrameFocus.has(node)) return false;
       return activeElementInRoot(treeRoot(node)) === wrapElement(node);
     }
     for (let current: Raw.Node | null = focused; current; current = treeParent(current, true)) {
@@ -8191,7 +8554,8 @@ function buildWindow(
     focus: boolean,
   ): void {
     const Focus = view.FocusEvent;
-    target.dispatchEvent(
+    fireEvent(
+      target,
       events.trusted(
         new Focus(focus ? "focus" : "blur", {
           composed: true,
@@ -8200,7 +8564,8 @@ function buildWindow(
         }),
       ),
     );
-    target.dispatchEvent(
+    fireEvent(
+      target,
       events.trusted(
         new Focus(focus ? "focusin" : "focusout", {
           bubbles: true,
@@ -8306,7 +8671,10 @@ function buildWindow(
       if (!customStates.get(node))
         throw new TypeError("Custom element constructor must return a custom element");
       const prefix = rawElementPrefix(record);
-      if (prefix !== null) setRawElementPrefix(node, prefix);
+      if (prefix !== null) {
+        node.tagName = record.tagName;
+        setRawElementPrefix(node, prefix);
+      }
       const is = customIsValue(record);
       if (is !== null) (customIsValues ??= new WeakMap()).set(node, is);
       return result;
@@ -8479,7 +8847,8 @@ function buildWindow(
     return reactions;
   }
 
-  function updateCustomSubtree(root: Raw.Node, connecting = false): void {
+  /** Queues upgrades and connected callbacks in tree order, returning the affected elements. */
+  function queueCustomSubtree(root: Raw.Node, connecting: boolean): Raw.Element[] {
     const candidates = [...shadowIncludingElements(root)];
     const pending: Raw.Element[] = [];
     for (const node of candidates) {
@@ -8499,8 +8868,23 @@ function buildWindow(
         pending.push(node);
       }
     }
+    return pending;
+  }
+
+  function updateCustomSubtree(root: Raw.Node, connecting = false): void {
     // Enqueue the entire finite candidate list before any author callback can mutate it.
-    for (const node of pending) invokeCustomReactions(node);
+    for (const node of queueCustomSubtree(root, connecting)) invokeCustomReactions(node);
+  }
+
+  /** Queued before the insertion steps, whose own reactions come after the connected callbacks. */
+  function queueConnectedCustomElements(added: readonly Raw.ChildNode[]): Raw.Element[] {
+    return hasCustomElements
+      ? added.flatMap((node) =>
+          isRawElement(node) && isDocumentRecord(treeRoot(node, true))
+            ? queueCustomSubtree(node, true)
+            : [],
+        )
+      : [];
   }
 
   function isCustomConstructor(value: unknown): value is CustomConstructor {
@@ -8668,7 +9052,15 @@ function buildWindow(
       const write = (name: string, value: unknown) => {
         if (/-[a-z]/.test(name))
           throw new DOMException(`'${name}' is not a valid property name`, "SyntaxError");
-        Element.prototype.setAttribute.call(owner, toAttribute(name), String(value));
+        const text = domString(value);
+        const attributeName = toAttribute(name);
+        if (!validAttributeName(attributeName))
+          throw new DOMException("Invalid attribute name", "InvalidCharacterError");
+        // A namespaced attribute of the same name is not the property's attribute.
+        setAttributeValue(owner, findAttributeNS(record, null, attributeName), {
+          name: attributeName,
+          value: text,
+        });
         return true;
       };
       return new Proxy(this, {
@@ -8687,7 +9079,8 @@ function buildWindow(
         },
         deleteProperty(target, key) {
           if (typeof key !== "string") return Reflect.deleteProperty(target, key);
-          if (!/-[a-z]/.test(key)) Element.prototype.removeAttribute.call(owner, toAttribute(key));
+          if (!/-[a-z]/.test(key))
+            removeAttributeRecord(owner, findAttributeNS(record, null, toAttribute(key)));
           return true;
         },
         defineProperty(target, key, descriptor) {
@@ -8771,7 +9164,30 @@ function buildWindow(
     );
   }
 
+  type InlineStyle = ReturnType<ReturnType<typeof styles>["inlineStyle"]>;
+  function inlineStyle(owner: Element): InlineStyle {
+    const record = records.read(owner);
+    if (record?.realm === token && record.kind === "element")
+      return styles().inlineStyle(record.node);
+    const foreign = foreignIdentity(owner);
+    return foreign ? (foreign.style(owner) as InlineStyle) : styles().inlineStyle(element(owner));
+  }
+  /** Forwards an assignment to `style` to the object the attribute answers with, as Web IDL does. */
+  function setInlineStyle(owner: HTMLElement | SVGElement, value: string): void {
+    element(owner);
+    const style: unknown = owner.style;
+    if ((typeof style !== "object" && typeof style !== "function") || style === null)
+      throw windowTypeError("The style attribute must hold an object");
+    Reflect.set(style, "cssText", value);
+  }
+
   class SVGElement extends Element {
+    override get style(): InlineStyle {
+      return inlineStyle(this);
+    }
+    override set style(value: string) {
+      setInlineStyle(this, value);
+    }
     get tabIndex(): number {
       const node = element(this);
       return reflectedLong(node, "tabindex", node.tagName === "a" ? 0 : -1);
@@ -9563,7 +9979,7 @@ function buildWindow(
           target,
           Array.from(NativeFormData.prototype.entries.call(value)),
         );
-      } else if (value instanceof File) {
+      } else if (value instanceof window.File) {
         customSubmissionValues.set(target, value);
       } else {
         if (typeof value === "symbol") throw new TypeError("Cannot convert a Symbol to a string");
@@ -9614,7 +10030,7 @@ function buildWindow(
       const target = this.#formAssociatedTarget();
       if (!controlIsInvalid(target)) return true;
       const event = events.trusted(new Event("invalid", { cancelable: true }));
-      if (wrapElement(target).dispatchEvent(event)) {
+      if (fireEvent(wrapElement(target), event)) {
         const anchor = customControlValidity?.get(target)?.anchor;
         if (anchor) updateFocus(wrapElement(anchor) as HTMLElement, true);
       }
@@ -9725,6 +10141,12 @@ function buildWindow(
   }
 
   class HTMLElement extends Element {
+    override get style(): InlineStyle {
+      return inlineStyle(this);
+    }
+    override set style(value: string) {
+      setInlineStyle(this, value);
+    }
     get contentEditable(): string {
       return contentEditableState(element(this));
     }
@@ -9946,7 +10368,8 @@ function buildWindow(
         return;
       clicking.add(node);
       try {
-        this.dispatchEvent(
+        fireEvent(
+          this,
           new PointerEvent("click", {
             bubbles: true,
             cancelable: true,
@@ -10077,7 +10500,8 @@ function buildWindow(
         }
       }
     }
-    wrapElement(control).dispatchEvent(
+    fireEvent(
+      wrapElement(control),
       new MouseEvent("click", {
         bubbles: true,
         cancelable: true,
@@ -10196,11 +10620,12 @@ function buildWindow(
       } else if ((type === "checkbox" || !before) && isDocumentRecord(treeRoot(node, true))) {
         // Like jsdom's internal fire, these reach only listeners, so each is built only for one.
         if (events.typeObserved("input"))
-          wrapElement(node).dispatchEvent(
+          fireEvent(
+            wrapElement(node),
             events.trusted(new Event("input", { bubbles: true, composed: true })),
           );
         if (events.typeObserved("change"))
-          wrapElement(node).dispatchEvent(events.trusted(new Event("change", { bubbles: true })));
+          fireEvent(wrapElement(node), events.trusted(new Event("change", { bubbles: true })));
       }
     };
   }
@@ -10212,14 +10637,14 @@ function buildWindow(
 
     constructor(
       type: string,
-      init?: {
+      init: {
         bubbles?: boolean;
         cancelable?: boolean;
         composed?: boolean;
         oldState?: string;
         newState?: string;
         source?: Element | null;
-      },
+      } = {},
     ) {
       if (arguments.length === 0) throw new TypeError("Expected an event type");
       super(type, init);
@@ -10239,7 +10664,10 @@ function buildWindow(
       return this.#newState;
     }
     get source(): Element | null {
-      return this.#source;
+      const source = this.#source;
+      if (!source) return null;
+      bindPath(raw(source), true);
+      return retarget(source, this.currentTarget ?? undefined) as Element;
     }
     override get [Symbol.toStringTag](): string {
       return "ToggleEvent";
@@ -10251,12 +10679,14 @@ function buildWindow(
 
     constructor(
       type: string,
-      init?: {
-        bubbles?: boolean;
-        cancelable?: boolean;
-        composed?: boolean;
-        submitter?: HTMLElement | null;
-      },
+      init:
+        | {
+            bubbles?: boolean;
+            cancelable?: boolean;
+            composed?: boolean;
+            submitter?: HTMLElement | null;
+          }
+        | undefined = undefined,
     ) {
       if (arguments.length === 0) throw new TypeError("Expected an event type");
       super(type, init);
@@ -10635,13 +11065,16 @@ function buildWindow(
 
   function checkControlValidity(control: Element): boolean {
     if (!controlIsInvalid(element(control))) return true;
-    control.dispatchEvent(events.trusted(new Event("invalid", { cancelable: true })));
+    fireEvent(control, events.trusted(new Event("invalid", { cancelable: true })));
     return false;
   }
 
   function ownedValidationControls(form: Raw.Element): Generator<Raw.Element> {
     return ownedFormControls(form, validationElements, true);
   }
+
+  /** Controls whose user validity is on: a form submission turns it on and a reset off. */
+  const userValidated = new WeakSet<Raw.Element>();
 
   function matchesValidity(node: Raw.Element, valid: boolean): boolean {
     if (node.namespaceURI !== html.NS.HTML) return false;
@@ -11032,7 +11465,7 @@ function buildWindow(
       if (hasCustomElements && customStates.get(control)?.formAssociated) {
         const value = customSubmissionValues.get(control);
         if (value === undefined) continue;
-        if (typeof value === "string" || value instanceof File) {
+        if (typeof value === "string" || value instanceof window.File) {
           const name = attribute(control, "name");
           if (name) data.append(name, value);
         } else {
@@ -11061,7 +11494,11 @@ function buildWindow(
         const files = inputFiles.get(control);
         if (files?.length) {
           for (const file of files) data.append(name, file);
-        } else data.append(name, new File([], "", { type: "application/octet-stream" }));
+        } else {
+          const type = "application/octet-stream";
+          const empty = realmInterfaces()?.createFile([], "", { type });
+          data.append(name, empty ?? new window.File([], "", { type }));
+        }
       } else if (tag === "button") {
         data.append(name, attribute(control, "value") ?? "");
       } else if (type === "hidden" && asciiLower(name) === "_charset_") {
@@ -11115,6 +11552,10 @@ function buildWindow(
         : undefined;
   }
 
+  function isMedia(node: Raw.Element): boolean {
+    return node.namespaceURI === html.NS.HTML && /^(?:audio|video)$/.test(elementLocalName(node));
+  }
+
   function containedTextDirection(node: Raw.Element, assigned = false): "ltr" | "rtl" | null {
     const pending: Raw.Node[] = [
       ...(assigned ? slotMembers(node, true) : node.childNodes),
@@ -11130,10 +11571,10 @@ function buildWindow(
       } else if (tree.isElementNode(child)) {
         const name = elementLocalName(child);
         const htmlChild = child.namespaceURI === html.NS.HTML;
-        const dir = asciiLower(attribute(child, "dir") ?? "");
         if (
-          (htmlChild && /^(?:bdi|script|style|textarea)$/.test(name)) ||
-          /^(?:ltr|rtl|auto)$/.test(dir)
+          htmlChild &&
+          (/^(?:bdi|script|style|textarea)$/.test(name) ||
+            /^(?:ltr|rtl|auto)$/i.test(attribute(child, "dir") ?? ""))
         )
           continue;
         if (isSlot(child) && shadowHosts.has(treeRoot(child))) {
@@ -11188,8 +11629,8 @@ function buildWindow(
 
   function formDataConstructor() {
     if (formDataClass) return formDataClass;
-    formDataClass = class FormData extends hostFormData() {
-      constructor(form?: HTMLFormElement, submitter: Element | null = null) {
+    formDataClass = class FormData extends (realmInterfaces()?.FormData ?? hostFormData()) {
+      constructor(form: HTMLFormElement | undefined = undefined, submitter: Element | null = null) {
         super();
         if (form === undefined) return;
         const node = nodeRecord(form)?.node;
@@ -11207,6 +11648,8 @@ function buildWindow(
         for (const [name, value] of entryList) this.append(name, value);
       }
     };
+    const { prototype } = formDataClass;
+    ownHostMembers(prototype, Object.getPrototypeOf(prototype));
     Object.defineProperty(formDataClass, "name", { value: "FormData", configurable: true });
     return formDataClass;
   }
@@ -11223,7 +11666,7 @@ function buildWindow(
     constructingFormData.add(form);
     try {
       appendFormEntries(data, form, submitter);
-      Node.prototype.dispatchEvent.call(
+      fireEvent(
         handle,
         events.trusted(
           new FormDataEvent("formdata", {
@@ -11292,8 +11735,9 @@ function buildWindow(
     resettingForms.add(form);
     try {
       const event = events.trusted(new Event("reset", { bubbles: true, cancelable: true }));
-      if (!Node.prototype.dispatchEvent.call(handle, event)) return;
+      if (!fireEvent(handle, event)) return;
       for (const control of ownedFormControls(form, resettableControlNames, true)) {
+        userValidated.delete(control);
         const definition = hasCustomElements ? customStates.get(control) : undefined;
         if (definition?.formAssociated) {
           const callback = definition.formReset;
@@ -11302,6 +11746,7 @@ function buildWindow(
           }
         } else resetNativeControl(control);
       }
+      elementStateChanged();
     } finally {
       resettingForms.delete(form);
     }
@@ -11439,9 +11884,7 @@ function buildWindow(
       const form = element(this);
       const controls = [...ownedValidationControls(form)].filter(controlIsInvalid);
       for (const control of controls) {
-        wrapElement(control).dispatchEvent(
-          events.trusted(new Event("invalid", { cancelable: true })),
-        );
+        fireEvent(wrapElement(control), events.trusted(new Event("invalid", { cancelable: true })));
       }
       return controls.length === 0;
     }
@@ -11457,13 +11900,18 @@ function buildWindow(
       const form = element(this);
       const button = checkedSubmitter(form, submitter);
       if (
+        closed ||
         !isDocumentRecord(treeRoot(form, true)) ||
+        (wrap(ownerRecord(form)) as Document).defaultView === null ||
         submittingForms.has(form) ||
         constructingFormData.has(form)
       )
         return;
       submittingForms.add(form);
       try {
+        for (const control of ownedFormControls(form, resettableControlNames))
+          userValidated.add(control);
+        elementStateChanged();
         if (
           attribute(form, "novalidate") === null &&
           (!button || attribute(button, "formnovalidate") === null) &&
@@ -11477,11 +11925,7 @@ function buildWindow(
             submitter: submitter as HTMLElement | null,
           }),
         );
-        if (
-          !Node.prototype.dispatchEvent.call(this, event) ||
-          !isDocumentRecord(treeRoot(form, true))
-        )
-          return;
+        if (!fireEvent(this, event) || !isDocumentRecord(treeRoot(form, true))) return;
         // The submit event may move the submitter. Entry construction still uses its original identity.
         completeFormSubmission(this, form, button, "requestSubmit");
       } finally {
@@ -11652,7 +12096,7 @@ function buildWindow(
       queueSelectionChange(node, control);
     }
     timers.setTimeout(() => {
-      control.dispatchEvent(events.trusted(new Event("select", { bubbles: true })));
+      fireEvent(control, events.trusted(new Event("select", { bubbles: true })));
     });
   }
 
@@ -11666,7 +12110,8 @@ function buildWindow(
     pending.add(node);
     timers.setTimeout(() => {
       pending.delete(node);
-      target.dispatchEvent(
+      fireEvent(
+        target,
         events.trusted(new Event("selectionchange", { bubbles: tree.isElementNode(node) })),
       );
     });
@@ -12630,7 +13075,7 @@ function buildWindow(
     const newState = open ? "open" : "closed";
     const task = timers.setTimeout(() => {
       pending.delete(node);
-      Node.prototype.dispatchEvent.call(
+      fireEvent(
         wrapElement(node),
         events.trusted(new ToggleEvent("toggle", { oldState, newState })),
       );
@@ -12866,7 +13311,7 @@ function buildWindow(
           }),
         );
         if (
-          !Node.prototype.dispatchEvent.call(this, event) ||
+          !fireEvent(this, event) ||
           attribute(node, "open") !== null ||
           (modal && !connected(node))
         )
@@ -12890,12 +13335,7 @@ function buildWindow(
         return;
       dialogCloseRequests.add(node);
       try {
-        if (
-          Node.prototype.dispatchEvent.call(
-            this,
-            events.trusted(new Event("cancel", { cancelable: true })),
-          )
-        )
+        if (fireEvent(this, events.trusted(new Event("cancel", { cancelable: true }))))
           this.#close(value);
       } finally {
         dialogCloseRequests.delete(node);
@@ -12906,7 +13346,7 @@ function buildWindow(
       if (attribute(node, "open") === null || dialogTransitions.has(node)) return;
       dialogTransitions.add(node);
       try {
-        Node.prototype.dispatchEvent.call(
+        fireEvent(
           this,
           events.trusted(new ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" })),
         );
@@ -12928,7 +13368,7 @@ function buildWindow(
         }
         queueToggleEvent(node, false);
         timers.setTimeout(() => {
-          Node.prototype.dispatchEvent.call(this, events.trusted(new Event("close")));
+          fireEvent(this, events.trusted(new Event("close")));
         });
       } finally {
         dialogTransitions.delete(node);
@@ -14256,11 +14696,6 @@ function buildWindow(
     set src(value: string) {
       this.setAttribute("src", value);
     }
-    override setAttribute(name: string, value: string): void {
-      super.setAttribute(name, value);
-      if (String(name).toLowerCase() === "async") scriptAsyncCleared.add(element(this));
-      if (String(name).toLowerCase() === "src") activateInsertedScript(element(this));
-    }
   }
 
   class HTMLLinkElement extends HTMLElement {
@@ -14381,17 +14816,14 @@ function buildWindow(
       this.setAttribute("media", value);
     }
     get disabled(): boolean {
-      const node = element(this);
-      return connected(node) && (styles().applyInline(node)?.disabled ?? false);
+      return inlineSheet(element(this))?.disabled ?? false;
     }
     set disabled(value: boolean) {
-      const node = element(this);
-      const sheet = connected(node) ? styles().exposeSheet(styles().applyInline(node)) : null;
+      const sheet = inlineSheet(element(this));
       if (sheet) sheet.disabled = Boolean(value);
     }
     get sheet() {
-      const node = element(this);
-      return connected(node) ? styles().exposeSheet(styles().applyInline(node)) : null;
+      return inlineSheet(element(this));
     }
   }
 
@@ -14576,8 +15008,7 @@ function buildWindow(
       elementLocalName(node) === tag
     )
       return hyperlinkHref(node);
-    const Exception: TypeErrorConstructor = context ? Reflect.get(context, "TypeError") : TypeError;
-    throw new Exception("Expected an HTML hyperlink of the matching interface");
+    throw windowTypeError("Expected an HTML hyperlink of the matching interface");
   }
 
   function reflectedLoading(node: Raw.Element): string {
@@ -15342,7 +15773,7 @@ function buildWindow(
       this.#queueChange("ratechange");
     }
     #queueChange(type: "ratechange" | "volumechange"): void {
-      timers.setTimeout(() => this.dispatchEvent(events.trusted(new Event(type))));
+      timers.setTimeout(() => fireEvent(this, events.trusted(new Event(type))));
     }
     #unsupported(method: string): void {
       options.reportUnsupported?.(`HTMLMediaElement's ${method}() method`);
@@ -15645,21 +16076,154 @@ function buildWindow(
         `HTMLCanvasElement's ${method}() method: without installing the @napi-rs/canvas npm package`,
       );
     }
-    getContext(contextId: string, ..._options: unknown[]): null {
+    getContext(contextId: string, ..._options: unknown[]): object | null {
       if (!arguments.length) throw new TypeError("A canvas context identifier is required");
-      void `${contextId}`;
-      this.#reportUnsupported("getContext");
-      return null;
+      const context = canvasOperations().context(element(this), this, `${contextId}`);
+      if (context === undefined) this.#reportUnsupported("getContext");
+      return context ?? null;
     }
-    toDataURL(type?: string, _quality?: unknown): string | null {
-      if (type !== undefined) void `${type}`;
-      this.#reportUnsupported("toDataURL");
-      return null;
+    toDataURL(type?: string, quality?: unknown): string | null {
+      const url = canvasOperations().dataURL(
+        element(this),
+        type === undefined ? type : `${type}`,
+        quality,
+      );
+      if (url === undefined) this.#reportUnsupported("toDataURL");
+      return url ?? null;
     }
-    toBlob(callback: (blob: NodeBlob | null) => void, type?: string, _quality?: unknown): void {
+    toBlob(callback: (blob: NodeBlob | null) => void, type?: string, quality?: unknown): void {
       if (typeof callback !== "function") throw new TypeError("A canvas blob callback is required");
-      if (type !== undefined) void `${type}`;
-      this.#reportUnsupported("toBlob");
+      const encoded = canvasOperations().encoded(
+        element(this),
+        type === undefined ? type : `${type}`,
+        quality,
+      );
+      if (!encoded) return this.#reportUnsupported("toBlob");
+      void encoded.then((picture) => {
+        if (closed) return;
+        const blob = picture && new NodeBlob([picture.bytes], { type: picture.type });
+        timers.setTimeout(() => callback(blob));
+      });
+    }
+  }
+
+  let canvasBinding: ReturnType<typeof createCanvasOperations> | undefined;
+  function canvasOperations(): ReturnType<typeof createCanvasOperations> {
+    return (canvasBinding ??= createCanvasOperations({
+      binding: () => options.loadCanvas?.(),
+      dimensions: canvasDimensions,
+      recordOf(value) {
+        const node =
+          typeof value === "object" && value !== null ? nodeRecord(value, true)?.node : undefined;
+        return node && tree.isElementNode(node) && node.namespaceURI === html.NS.HTML
+          ? node
+          : undefined;
+      },
+      DOMException,
+      createMatrix: (values) => new (geometry().DOMMatrix)(values),
+    }));
+  }
+
+  function canvasDimensions(node: Raw.Element): { width: number; height: number } {
+    const read = (name: string, fallback: number) => {
+      const value = reflectedLong(node, name, fallback);
+      return value < 0 ? fallback : value;
+    };
+    return { width: read("width", 300), height: read("height", 150) };
+  }
+
+  type ImageRequest = {
+    status: "unavailable" | "broken" | "available";
+    currentSrc: string;
+    abort?: AbortController;
+  };
+  let imageRequests: WeakMap<Raw.Element, ImageRequest> | undefined;
+
+  /** Loads the images of parsed or copied content; attribute writes load the rest. */
+  function startImagesIn(root: Raw.Node): void {
+    if (!options.loadCanvas || closed) return;
+    for (const node of shadowIncludingElements(root))
+      if (isImage(node) && attribute(node, "src") !== null && !imageRequests?.has(node))
+        updateImage(node);
+  }
+
+  function isImage(node: Raw.Element): boolean {
+    return node.tagName === "img" && node.namespaceURI === html.NS.HTML;
+  }
+
+  function updateImage(node: Raw.Element): void {
+    if (!options.loadCanvas || closed || actualOwnerRecord(node) !== source) return;
+    const requests = (imageRequests ??= new WeakMap());
+    requests.get(node)?.abort?.abort();
+    resetNativeImage(node);
+    const request: ImageRequest = { status: "unavailable", currentSrc: "" };
+    requests.set(node, request);
+    const src = attribute(node, "src");
+    if (src === null) return;
+    const target = src === "" ? null : parseElementURL(node, src);
+    if (src !== "" && (!target || !options.loadImage)) return;
+    request.abort = new AbortController();
+    const signal = AbortSignal.any([
+      request.abort.signal,
+      (resourceAbort ??= new AbortController()).signal,
+    ]);
+    trackResource(loadImage({ node, request, url: target?.href, signal }), "load");
+  }
+
+  async function loadImage(input: {
+    node: Raw.Element;
+    request: ImageRequest;
+    /** Undefined for an empty source, which fails without a request. */
+    url: string | undefined;
+    signal: AbortSignal;
+  }): Promise<void> {
+    const { node, request, url: target, signal } = input;
+    const handle = wrapElement(node);
+    // Settles in its own task, which a newer request or a closing Window cancels.
+    const settle = (steps: () => void) =>
+      new Promise<void>((resolve) => {
+        if (signal.aborted) return resolve();
+        signal.addEventListener("abort", () => resolve(), { once: true });
+        timers.setTimeout(() => {
+          if (!signal.aborted) steps();
+          resolve();
+        });
+      });
+    const fire = (type: "load" | "error") => fireEvent(handle, events.trusted(new Event(type)));
+    if (target === undefined) {
+      // A later write in the same task supersedes the empty source.
+      await Promise.resolve();
+      if (signal.aborted) return;
+      request.status = "broken";
+      return settle(() => fire("error"));
+    }
+    try {
+      const started = relativeHighResolutionTime(windowStarted);
+      const bytes = await options.loadImage?.({
+        url: target,
+        referrer: url.href,
+        element: handle,
+        signal,
+      });
+      signal.throwIfAborted();
+      recordResourceTiming(target, started, "img");
+      const binding = options.loadCanvas?.();
+      // A backend that cannot load leaves images unloaded, as when it is absent.
+      if (!binding || !bytes) return;
+      await decodeImage(binding, node, bytes);
+      await settle(() => {
+        request.currentSrc = target;
+        request.status = "available";
+        fire("load");
+      });
+    } catch (cause) {
+      await settle(() => {
+        const binding = options.loadCanvas?.();
+        if (binding) breakImage(binding, node);
+        request.status = "broken";
+        fire("error");
+        options.reportResourceError?.("img", target, cause);
+      });
     }
   }
 
@@ -15778,28 +16342,30 @@ function buildWindow(
       setReflectedSpacing(this, "vspace", value);
     }
     get width(): number {
-      return Number(attribute(element(this), "width")) >>> 0;
+      return imageDimension(element(this), "width");
     }
     set width(value: number) {
       this.setAttribute("width", String(+value >>> 0));
     }
     get height(): number {
-      return Number(attribute(element(this), "height")) >>> 0;
+      return imageDimension(element(this), "height");
     }
     set height(value: number) {
       this.setAttribute("height", String(+value >>> 0));
     }
     get naturalWidth(): number {
-      return 0;
+      return nativeImage(element(this))?.naturalWidth ?? 0;
     }
     get naturalHeight(): number {
-      return 0;
+      return nativeImage(element(this))?.naturalHeight ?? 0;
     }
     get currentSrc(): string {
-      return "";
+      return imageRequests?.get(element(this))?.currentSrc ?? "";
     }
     get complete(): boolean {
-      return !attribute(element(this), "src");
+      const node = element(this);
+      const status = imageRequests?.get(node)?.status;
+      return !attribute(node, "src") || status === "broken" || status === "available";
     }
   }
 
@@ -15899,6 +16465,31 @@ function buildWindow(
     const match = documentElementWithID(id);
     return match ? wrapElement(match) : null;
   }
+  function createDocumentIdIndex(): Map<string, Raw.Element | null> {
+    const index = new Map<string, Raw.Element | null>();
+    const pending = documentIdStack;
+    pushElementChildren(pending, source.childNodes);
+    // Bulk index construction shares the lookup's ordinary tree order without per-node yields.
+    while (pending.length) {
+      const node = pending.pop();
+      if (!node) continue;
+      const key = ownIdAttribute(node);
+      if (key) {
+        if (index.has(key)) (sharedDocumentIds ??= new Set()).add(key);
+        else index.set(key, node);
+      }
+      if (skipPackedText && packedLeafText(node) !== undefined) continue;
+      pushElementChildren(pending, node.childNodes);
+    }
+    return index;
+  }
+  /** The only holder of `id` in the document, null without one, undefined when it may be shared. */
+  function soleDocumentElementWithID(id: string): Raw.Element | null | undefined {
+    const holder = documentElementWithID(id);
+    if (!holder) return null;
+    documentIdIndex ??= createDocumentIdIndex();
+    return sharedDocumentIds?.has(id) ? undefined : holder;
+  }
   /** The first element in the Window's own document with `id`, in tree order, through the id index. */
   function documentElementWithID(id: string): Raw.Element | null {
     if (!id) return null;
@@ -15921,22 +16512,7 @@ function buildWindow(
         return early;
       }
       earlyDocumentId = undefined;
-      const index = new Map<string, Raw.Element | null>();
-      const pending = documentIdStack;
-      pushElementChildren(pending, source.childNodes);
-      // Bulk index construction shares the lookup's ordinary tree order without per-node yields.
-      while (pending.length) {
-        const node = pending.pop();
-        if (!node) continue;
-        const key = ownIdAttribute(node);
-        if (key) {
-          if (index.has(key)) (sharedDocumentIds ??= new Set()).add(key);
-          else index.set(key, node);
-        }
-        if (skipPackedText && packedLeafText(node) !== undefined) continue;
-        pushElementChildren(pending, node.childNodes);
-      }
-      documentIdIndex = index;
+      documentIdIndex = createDocumentIdIndex();
     }
     if (dirtyDocumentIds?.delete(id)) {
       const match = firstAttributeInOrdinaryTree({ root: source, name: id, skipPackedText });
@@ -16014,7 +16590,8 @@ function buildWindow(
     const shadow = new ShadowRoot(token, fragment, handle, mode, delegatesFocus);
     shadowHosts.set(fragment, host);
     shadowRoots.set(host, fragment);
-    computedStyleRevision++;
+    advanceStyleRevision();
+    shadowTrees.push(new WeakRef(fragment));
     if (customStates.get(host) || constructingCustomElements.has(host))
       internalsVisibleShadows.add(fragment);
     hasShadowRoots = true;
@@ -16062,11 +16639,12 @@ function buildWindow(
       }
     }
     if (!includeSerializable && !roots.size)
-      return serialize(node, customIsValues && customElementSerialization);
+      return serialize(node, htmlSerialization(runsScripts(ownerRecord(node))));
 
     return serialize(node, {
+      scriptingEnabled: runsScripts(ownerRecord(node)),
       treeAdapter: {
-        ...customElementSerialization.treeAdapter,
+        ...(hasXMLData() ? htmlWithXMLData : customElementSerialization).treeAdapter,
         getChildNodes(parent) {
           const children = tree.getChildNodes(parent);
           if (!tree.isElementNode(parent)) return children;
@@ -16117,6 +16695,7 @@ function buildWindow(
       readonly mode: "open" | "closed",
       readonly delegatesFocus: boolean,
     ) {
+      if (key !== token) throw new TypeError("Illegal constructor");
       super(key, record);
     }
     get clonable(): boolean {
@@ -16145,7 +16724,7 @@ function buildWindow(
       const record = raw(this) as Raw.DocumentFragment;
       return xmlDocumentFor(record)
         ? serializeXML(record.childNodes, { requireWellFormed: true, DOMException })
-        : serialize(record, customIsValues && customElementSerialization);
+        : serialize(record, htmlSerialization(runsScripts(ownerRecord(record))));
     }
     set innerHTML(value: string | null) {
       const record = raw(this) as Raw.DocumentFragment;
@@ -16195,11 +16774,12 @@ function buildWindow(
     if (!parent) throw new DOMException("Selected node has no parent", "InvalidNodeTypeError");
     return {
       node: parent,
-      offset: parent.childNodes.findIndex((child) => child === node) + Number(after),
+      offset: positionOf(parent.childNodes, node as Raw.ChildNode) + Number(after),
     };
   }
 
   function commonAncestor(start: Raw.Node, end: Raw.Node): Raw.Node {
+    if (start === end) return start;
     const ancestors = new Set<Raw.Node>();
     for (let node: Raw.Node | null = start; node; node = treeParent(node, false))
       ancestors.add(node);
@@ -16217,8 +16797,7 @@ function buildWindow(
     for (let node = point.node; node !== root;) {
       const owner = treeParent(node, false);
       if (!owner) return null;
-      const index = owner.childNodes.findIndex((child) => child === node);
-      const next = owner.childNodes[index + 1];
+      const next = siblingAt(owner.childNodes, node as Raw.ChildNode, 1);
       if (next) return next;
       node = owner;
     }
@@ -16287,13 +16866,13 @@ function buildWindow(
         owner === start.node
           ? start.offset
           : first
-            ? owner.childNodes.findIndex((node) => node === first)
+            ? positionOf(owner.childNodes, first as Raw.ChildNode)
             : 0;
       const to =
         owner === end.node
           ? end.offset
           : last
-            ? owner.childNodes.findIndex((node) => node === last) + 1
+            ? positionOf(owner.childNodes, last as Raw.ChildNode) + 1
             : owner.childNodes.length;
       if (owner === ancestor && first) collapse = { node: owner, offset: from + 1 };
       for (let index = from; index < to; index++) {
@@ -16556,9 +17135,9 @@ function buildWindow(
     #realm = token;
     #unregister: () => void;
 
-    constructor(key?: symbol, root = source) {
+    constructor(key?: symbol, start: Point = { node: source, offset: 0 }, end = start) {
       if (key !== undefined && key !== token) throw new TypeError("Illegal constructor");
-      const points = { start: { node: root, offset: 0 }, end: { node: root, offset: 0 } };
+      const points: RangePoints = { start, end };
       super(token, points);
       this.#points = points;
       this.#unregister = registerRange(token, this.#points);
@@ -16763,7 +17342,7 @@ function buildWindow(
         : parseOwnedHTMLFragment({
             context,
             markup: text,
-            options: detailsParserOptions(text, inertParsing),
+            options: detailsParserOptions(text, fragmentParsing(ownerRecord(node))),
           });
       return initializeCopiedTree(fragment, ownerRecord(node)) as DocumentFragment;
     }
@@ -16831,10 +17410,7 @@ function buildWindow(
       const backward = (comparePoints(anchor, focus) ?? 0) > 0;
       const start = backward ? focus : anchor;
       const end = backward ? anchor : focus;
-      const range = new Range(token);
-      range.setStart(wrap(start.node), start.offset);
-      range.setEnd(wrap(end.node), end.offset);
-      this.#associate(range, backward);
+      this.#associate(new Range(token, start, end), backward);
     }
     getRangeAt(index: number): Range {
       if (arguments.length === 0) throw new TypeError("A range index is required");
@@ -17023,7 +17599,8 @@ function buildWindow(
         !(
           child.tagName === "script" &&
           (child.namespaceURI === html.NS.HTML || child.namespaceURI === html.NS.SVG)
-        )
+        ) &&
+        !(child.tagName === "img" && child.namespaceURI === html.NS.HTML)
       ) {
         for (let index = child.childNodes.length - 1; index >= 0; index--) {
           const next = child.childNodes[index];
@@ -17516,6 +18093,39 @@ function buildWindow(
                   setSelectOption(node, index, value);
                   return true;
                 },
+                getOwnPropertyDescriptor(target, property) {
+                  const index = indexedProperty(property);
+                  if (index === undefined)
+                    return Reflect.getOwnPropertyDescriptor(target, property);
+                  const option = selectMembers(node)[index];
+                  return (
+                    option && {
+                      value: wrapElement(option),
+                      writable: true,
+                      enumerable: true,
+                      configurable: true,
+                    }
+                  );
+                },
+                defineProperty(target, property, descriptor) {
+                  const index = indexedProperty(property);
+                  if (index === undefined)
+                    return Reflect.defineProperty(target, property, descriptor);
+                  if (!("value" in descriptor)) return false;
+                  setSelectOption(node, index, descriptor.value);
+                  return true;
+                },
+                deleteProperty(target, property) {
+                  const index = indexedProperty(property);
+                  return index === undefined
+                    ? Reflect.deleteProperty(target, property)
+                    : index >= selectMembers(node).length;
+                },
+                ownKeys: (target) => [
+                  ...selectMembers(node).map((_, index) => String(index)),
+                  ...Reflect.ownKeys(target),
+                ],
+                preventExtensions: () => false,
               })
           : undefined,
       );
@@ -17660,7 +18270,7 @@ function buildWindow(
 
   // Valid until a base element enters or leaves a tree, a base href changes, or parsing finishes;
   // other tree edits cannot change which base comes first. The fallback key covers URL changes.
-  let cachedDocumentBase: { fallback: string; url: string } | undefined;
+  let cachedDocumentBase: { fallback: string; url: string | null } | undefined;
 
   function invalidateDocumentBaseIn(node: Raw.ChildNode): void {
     if (cachedDocumentBase && containsBaseElement(node)) cachedDocumentBase = undefined;
@@ -17678,7 +18288,8 @@ function buildWindow(
     );
   }
 
-  function resolveDocumentBase(owner: Raw.Document, fallback: string): string {
+  /** The URL the first `<base href>` sets, or null when the document has none. */
+  function resolveDocumentBase(owner: Raw.Document, fallback: string): string | null {
     for (const candidate of descendants(owner)) {
       if (!htmlChildNamed(candidate, "base")) continue;
       const href = attribute(candidate, "href");
@@ -17692,7 +18303,7 @@ function buildWindow(
         ? base.href
         : fallback;
     }
-    return fallback;
+    return null;
   }
 
   function documentEncoding(owner: Raw.Document = source): string {
@@ -17727,14 +18338,19 @@ function buildWindow(
         if (resolve) return resolve(owner, kind);
       }
     }
+    const settings = owner === source ? options : detachedSettings?.get(owner);
     const fallback =
-      (owner === source ? options.inheritedBase : detachedSettings?.get(owner)?.url) ?? url.href;
+      settings?.inheritedBase ?? (owner === source ? url.href : (settings?.url ?? url.href));
     if (kind === "fallback") return fallback;
-    if (owner !== source) return resolveDocumentBase(owner, fallback);
+    if (owner !== source)
+      return (
+        resolveDocumentBase(owner, fallback) ?? detachedSettings?.get(owner)?.copiedBase ?? fallback
+      );
+    if (cachedDocumentBase?.url === null) return fallback;
     if (cachedDocumentBase?.fallback === fallback) return cachedDocumentBase.url;
     const base = resolveDocumentBase(owner, fallback);
     cachedDocumentBase = { fallback, url: base };
-    return base;
+    return base ?? fallback;
   }
   function bodyRecord(owner: Raw.Document = source): Raw.Element | undefined {
     const root = owner.childNodes.find(tree.isElementNode);
@@ -17766,6 +18382,28 @@ function buildWindow(
   }
 
   type MarkupWriter = (markup: string, endOfInput: boolean) => void;
+
+  function requireMarkupInsertion(target: Document): void {
+    if (xmlDocumentFor(raw(target)) || (target === document && parserConstructions))
+      throw new DOMException("Cannot insert markup into this document", "InvalidStateError");
+  }
+
+  /** Parses written markup into a document that runs no scripts and loads nothing. */
+  function inertDocumentWriter(owner: Raw.Document): MarkupWriter {
+    const settings = detailsParserOptions("", parserFormOptions("", inertParsing, true), true);
+    const parser = new Parser<Raw.DefaultTreeAdapterMap>(
+      { ...settings, treeAdapter: liveParserAdapter(settings.treeAdapter ?? tree, () => true) },
+      owner,
+    );
+    return (markup, endOfInput) => {
+      parser.tokenizer.write(markup, endOfInput);
+      if (!endOfInput) parser.tokenizer.flushCharacters();
+      markScriptsInert(owner);
+      if (endOfInput && declarativeShadowDocuments.has(owner))
+        for (const shadow of materializeParsedShadows(owner)) reconcileSlots(shadow);
+      advanceRevision();
+    };
+  }
   let writtenDocument: { writer: MarkupWriter | undefined } | undefined;
 
   function createElementRecord(
@@ -17968,61 +18606,108 @@ function buildWindow(
     return () => state.value;
   }
 
-  function xpathXMLLanguage(node: Node): string | null {
-    const owner = attrOwners?.get(node);
-    let current: Raw.Node | null = owner ?? raw(node);
-    // Parent links are acyclic and stop at the document or fragment boundary.
-    while (current) {
-      if (tree.isElementNode(current)) {
-        const language = findAttributeNS(current, html.NS.XML, "lang");
-        if (language) return language.value;
-      }
-      current = "parentNode" in current ? current.parentNode : null;
-    }
-    return null;
+  // An attribute's record is the placeholder comment its Attr wrapper owns, so every operation
+  // that can meet an attribute asks for its Attr first.
+  function xpathAttribute(node: Raw.Node): AttributeRecord | undefined {
+    const handle = attrRecords && tree.isCommentNode(node) ? wrappers.get(node) : undefined;
+    return handle && attrRecords?.get(handle as Node);
   }
 
-  let xpathBinding: ReturnType<typeof createXPath<Node>> | undefined;
+  function* reverseInclusiveDescendants(node: Raw.Node): Generator<Raw.Node> {
+    if ("childNodes" in node) {
+      for (let index = node.childNodes.length - 1; index >= 0; index--) {
+        const child = node.childNodes[index];
+        if (child) yield* reverseInclusiveDescendants(child);
+      }
+    }
+    yield node;
+  }
+
+  function xpathSibling(node: Raw.Node, offset: 1 | -1): Raw.Node | null {
+    if (!("parentNode" in node) || !node.parentNode) return null;
+    return siblingAt(node.parentNode.childNodes, node, offset) ?? null;
+  }
+
+  const xpathTree: XPathTree<Raw.Node> = {
+    nodeType(node) {
+      if (tree.isElementNode(node)) return 1;
+      if (tree.isTextNode(node)) return 3;
+      if (tree.isCommentNode(node)) {
+        const special = xmlSpecial(node);
+        if (special) return special.kind === "cdata" ? 4 : 7;
+        return xpathAttribute(node) ? 2 : 8;
+      }
+      if (tree.isDocumentTypeNode(node)) return 10;
+      return isDocumentRecord(node) ? 9 : 11;
+    },
+    nodeValue: (node) =>
+      tree.isTextNode(node)
+        ? node.value
+        : tree.isCommentNode(node)
+          ? (xpathAttribute(node)?.value ?? node.data)
+          : "",
+    localName: (node) =>
+      tree.isElementNode(node) ? elementLocalName(node) : (xpathAttribute(node)?.name ?? ""),
+    namespaceURI: (node) =>
+      (tree.isElementNode(node) ? node.namespaceURI : xpathAttribute(node)?.namespace) || null,
+    prefix(node) {
+      if (!tree.isElementNode(node)) return xpathAttribute(node)?.prefix || null;
+      return rawElementPrefix(node);
+    },
+    target(node) {
+      const special = tree.isCommentNode(node) ? xmlSpecial(node) : undefined;
+      return special?.kind === "instruction" ? special.target : "";
+    },
+    parentNode: (node) => ("parentNode" in node ? node.parentNode : null),
+    firstChild: (node) => ("childNodes" in node ? (node.childNodes[0] ?? null) : null),
+    nextSibling: (node) => xpathSibling(node, 1),
+    previousSibling: (node) => xpathSibling(node, -1),
+    descendants: (node) => ("childNodes" in node ? descendants(node) : []),
+    reverseInclusiveDescendants,
+    getRootNode: (node) => treeRoot(node),
+    compareTreePosition: compareRecordPosition,
+    attributes(node, names) {
+      if (!tree.isElementNode(node)) return [];
+      const attrs = names ? node.attrs.filter(({ name }) => names.includes(name)) : node.attrs;
+      if (!attrs.length) return [];
+      const owner = wrapElement(node);
+      return attrs.map((attr) => raw(wrapAttribute(attr, owner)));
+    },
+    ownerElement(node) {
+      const handle = wrappers.get(node);
+      return (handle && attrOwners?.get(handle as Node)) ?? null;
+    },
+    isHTMLDocument: (node) => !xmlDocumentFor(xpathTree.ownerElement(node) ?? node),
+    getElementById(node, id) {
+      const start = xpathTree.ownerElement(node) ?? node;
+      const root = treeRoot(start);
+      const scope = shadowHosts.has(root) && "childNodes" in root ? root : actualOwnerRecord(start);
+      const found = scope === source ? findDocumentElementById(id) : findElementById(scope, id);
+      return found && raw(found);
+    },
+  };
+
+  let xpathBinding: ReturnType<typeof createXPath<Node, Raw.Node>> | undefined;
   function xpath() {
-    return (xpathBinding ??= exposeInterfaces(
-      createXPath<Node>({
-        Exception: DOMException,
-        isNode: (node): node is Node =>
-          typeof node === "object" && node !== null && records.has(node),
-        isHTML: (node) => !xmlDocumentFor(raw(node)),
-        reportResolverError: (resolver, error) =>
-          reportCallbackException(resolver, error, reportRuntimeError),
-        makeTypeError(message) {
-          const Exception: TypeErrorConstructor = Reflect.get(window, "TypeError") ?? TypeError;
-          return new Exception(message);
-        },
-        nodeName(node) {
-          const attr = attrRecords?.get(node);
-          if (attr) {
-            return {
-              namespace: attr.namespace || null,
-              localName: attr.name,
-              attribute: true,
-              htmlOwner: attrOwners?.get(node)?.namespaceURI === html.NS.HTML,
-            };
-          }
-          const record = nodeRecord(node)?.node;
-          if (!record || !tree.isElementNode(record)) return undefined;
-          return {
-            namespace: record.namespaceURI || null,
-            localName: elementLocalName(record),
-            attribute: false,
-            htmlOwner: record.namespaceURI === html.NS.HTML,
-          };
-        },
-        shadowRoot(node) {
-          const root = treeRoot(attrOwners?.get(node) ?? raw(node));
-          return shadowHosts.has(root) ? wrap(root) : undefined;
-        },
-        xmlLanguage: xpathXMLLanguage,
-        observeVersion: (node) => observeXPathVersion(actualOwnerRecord(raw(node))),
-      }),
-    ));
+    if (xpathBinding) return xpathBinding;
+    xpathBinding = createXPath<Node, Raw.Node>({
+      Exception: DOMException,
+      tree: xpathTree,
+      record: raw,
+      wrap,
+      isNode: (node): node is Node =>
+        typeof node === "object" && node !== null && records.has(node),
+      reportResolverError: (resolver, error) =>
+        reportCallbackException(resolver, error, reportRuntimeError),
+      makeTypeError(message) {
+        const Exception: TypeErrorConstructor = Reflect.get(window, "TypeError") ?? TypeError;
+        return new Exception(message);
+      },
+      observeVersion: (node) => observeXPathVersion(actualOwnerRecord(raw(node))),
+    });
+    const { XPathEvaluator, XPathExpression, XPathResult } = xpathBinding;
+    exposeInterfaces({ XPathEvaluator, XPathExpression, XPathResult });
+    return xpathBinding;
   }
 
   function documentNamedWrapper(target: Node, owner: Raw.Document): Node {
@@ -18159,25 +18844,39 @@ function buildWindow(
         if (root) updateFocus(wrapElement(root), true);
       }
     }
-    createExpression(
-      ...args: Parameters<
-        InstanceType<ReturnType<typeof xpath>["XPathEvaluator"]>["createExpression"]
-      >
-    ) {
+    // Defaulted parameters keep each operation's `length` at its required argument count.
+    createExpression(expression: string, resolver: XPathNSResolver | null = null) {
       raw(this);
-      return new (xpath().XPathEvaluator)().createExpression(...args);
+      return xpath().operations.createExpression(
+        "Document",
+        arguments.length,
+        expression,
+        resolver,
+      );
     }
     createNSResolver(node: Node): Node {
       raw(this);
-      return new (xpath().XPathEvaluator)().createNSResolver(node);
+      return xpath().operations.createNSResolver("Document", arguments.length, node);
     }
     evaluate(
-      ...args: Parameters<InstanceType<ReturnType<typeof xpath>["XPathEvaluator"]>["evaluate"]>
+      expression: string,
+      contextNode: Node,
+      resolver: XPathNSResolver | null = null,
+      type = 0,
+      result: InstanceType<ReturnType<typeof xpath>["XPathResult"]> | null = null,
     ) {
       raw(this);
-      return new (xpath().XPathEvaluator)().evaluate(...args);
+      return xpath().operations.evaluate(
+        "Document",
+        arguments.length,
+        expression,
+        contextNode,
+        resolver,
+        type,
+        result,
+      );
     }
-    #detachedMarkup: string | undefined;
+    #inertWriter: MarkupWriter | undefined;
 
     static parseHTMLUnsafe(markup: string): Document {
       if (arguments.length === 0) throw new TypeError("HTML is required");
@@ -18289,9 +18988,8 @@ function buildWindow(
       return edgeElement(ownerRecord(raw(this)), true);
     }
     open(): this {
-      if (xmlDocumentFor(raw(this)))
-        throw new DOMException("Cannot open an XML document", "InvalidStateError");
-      if (this === document && (scriptInput?.hasInsertionPoint || documentLoadStopped)) return this;
+      requireMarkupInsertion(this);
+      if (this === document && (scriptInput?.hasInsertionPoint || parserAborted)) return this;
       const owner = ownerRecord(raw(this));
       const pending: Raw.Node[] = [owner];
       while (pending.length) {
@@ -18320,8 +19018,8 @@ function buildWindow(
         handlers.clear(window);
       }
       replaceChildren(owner, []);
-      if (this !== document) {
-        this.#detachedMarkup = "";
+      if (this !== document || closed) {
+        this.#inertWriter = inertDocumentWriter(owner);
         return this;
       }
       options.frameOpened?.();
@@ -18332,33 +19030,24 @@ function buildWindow(
       cancelScheduledLoads();
       loadGeneration++;
       documentLoadStopped = false;
+      parserAborted = false;
       readyState = "loading";
       return this;
     }
     write(...parts: string[]): void {
       const markup = parts.map((part) => `${part}`).join("");
-      if (xmlDocumentFor(raw(this)))
-        throw new DOMException("Cannot write an XML document", "InvalidStateError");
-      if (this !== document) {
-        if (this.#detachedMarkup === undefined) this.open();
-        this.#detachedMarkup = (this.#detachedMarkup ?? "") + markup;
+      requireMarkupInsertion(this);
+      if (this !== document || closed) {
+        if (!this.#inertWriter) Document.prototype.open.call(this);
+        this.#inertWriter?.(markup, false);
         return;
       }
-      if (documentLoadStopped) return;
+      if (parserAborted) return;
       if (scriptInput?.hasInsertionPoint) {
         scriptInput.insert(markup);
         return;
       }
-      if (currentScript) {
-        const parent = currentScript.parentNode;
-        if (!parent || !markup) return;
-        // jsdom parses each call in a div and inserts its children immediately after the script.
-        const context = tree.createElement("div", html.NS.HTML, []);
-        const { fragment } = parseElementMarkup(context, markup);
-        const next = parent.childNodes[positionOf(parent.childNodes, currentScript) + 1] ?? null;
-        insertNodeRecord(parent, fragment, next, false);
-        return;
-      }
+      if (!writtenDocument && ignoredDestructiveWrites) return;
       if (!writtenDocument) Document.prototype.open.call(this);
       const session = writtenDocument;
       if (!session) throw new Error("An open document must have a write session");
@@ -18381,18 +19070,11 @@ function buildWindow(
       Document.prototype.write.call(this, ...parts, "\n");
     }
     close(): void {
-      if (xmlDocumentFor(raw(this)))
-        throw new DOMException("Cannot close an XML document", "InvalidStateError");
-      if (this !== document) {
-        const markup = this.#detachedMarkup;
-        if (markup === undefined) return;
-        this.#detachedMarkup = undefined;
-        const owner = ownerRecord(raw(this));
-        const settings = detachedSettings?.get(owner);
-        if (!settings) return;
-        const parsed = parseInertDocument(markup, settings, declarativeShadowDocuments.has(owner));
-        owner.mode = parsed.mode;
-        replaceChildren(owner, parsed.childNodes);
+      requireMarkupInsertion(this);
+      if (this !== document || closed) {
+        const writer = this.#inertWriter;
+        this.#inertWriter = undefined;
+        writer?.("", true);
         return;
       }
       const session = writtenDocument;
@@ -18466,8 +19148,20 @@ function buildWindow(
     get activeElement(): Element | null {
       return activeElementInRoot(raw(this)) ?? this.body;
     }
+    clear(): void {
+      ownerRecord(raw(this));
+    }
+    captureEvents(): void {
+      ownerRecord(raw(this));
+    }
+    releaseEvents(): void {
+      ownerRecord(raw(this));
+    }
     hasFocus(): boolean {
-      return focusedDocuments.has(ownerRecord(raw(this)));
+      const owner = ownerRecord(raw(this));
+      // A top-level document always has the system focus, whichever frame shares it.
+      if (owner === source && !options.frameParent) return !closed;
+      return !isDiscarded() && focusedDocuments.has(owner);
     }
     get lastModified(): string {
       const record = raw(this);
@@ -18511,10 +19205,10 @@ function buildWindow(
       return record ? (wrapElement(record) as HTMLElement) : null;
     }
     set body(value: HTMLElement | null) {
-      raw(this);
+      if (!isDocumentRecord(raw(this))) throw new TypeError("Expected a Document");
       const candidate = value && nodeRecord(value)?.node;
       if (
-        value !== null &&
+        value != null &&
         (!candidate || !tree.isElementNode(candidate) || candidate.namespaceURI !== html.NS.HTML)
       )
         throw new TypeError("Expected an HTMLElement body");
@@ -18712,7 +19406,7 @@ function buildWindow(
     createRange(): Range {
       const foreign = foreignDocumentFactory(this, "createRange", arguments);
       if (foreign) return foreign as Range;
-      return new Range(token, ownerRecord(raw(this)));
+      return new Range(token, { node: ownerRecord(raw(this)), offset: 0 });
     }
     createElement(name: string, settings?: { is?: string } | string): Element {
       // The Window's own document has this realm, owns itself and carries no detached settings.
@@ -19024,19 +19718,21 @@ function buildWindow(
     readonly filename: string;
     readonly lineno: number;
     readonly colno: number;
-    readonly error: unknown;
+    error: unknown;
     constructor(
       type: string,
-      init?: {
-        cancelable?: boolean;
-        bubbles?: boolean;
-        composed?: boolean;
-        message?: string;
-        filename?: string;
-        lineno?: number;
-        colno?: number;
-        error?: unknown;
-      },
+      init:
+        | {
+            cancelable?: boolean;
+            bubbles?: boolean;
+            composed?: boolean;
+            message?: string;
+            filename?: string;
+            lineno?: number;
+            colno?: number;
+            error?: unknown;
+          }
+        | undefined = undefined,
     ) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
@@ -19049,8 +19745,49 @@ function buildWindow(
     }
   }
 
+  /** A property of a thrown value; a throwing getter must not stop the report. */
+  function errorProperty(cause: unknown, key: "name" | "message" | "stack"): unknown {
+    if ((typeof cause !== "object" && typeof cause !== "function") || cause === null)
+      return undefined;
+    try {
+      return Reflect.get(cause, key);
+    } catch {
+      return undefined;
+    }
+  }
+
+  function describe(value: unknown): string {
+    try {
+      return inspect(value, { customInspect: false });
+    } catch {
+      return `[${typeof value}]`;
+    }
+  }
+
+  /** How a console shows a thrown value. */
+  function errorSummary(cause: unknown, message = errorProperty(cause, "message")): string {
+    const name = errorProperty(cause, "name");
+    return typeof name === "string" &&
+      name &&
+      typeof message === "string" &&
+      errorProperty(cause, "stack")
+      ? `[${name}: ${message}]`
+      : describe(cause);
+  }
+
+  /** The first author frame; a compile error's own frames only name the compiler. */
+  function stackFrame(stack: unknown): RegExpExecArray | undefined {
+    if (typeof stack !== "string") return undefined;
+    for (const line of stack.split("\n").slice(1)) {
+      const frame = /^\s+at (?:.+? \()?(.+?):(\d+):(\d+)\)?/.exec(line);
+      if (frame && !frame[1]?.startsWith("node:")) return frame;
+    }
+    return undefined;
+  }
+
   let reportingError = false;
-  function reportRuntimeError(cause: unknown): void {
+  /** Reports `cause` at Window; `callerStack` replaces the location its own stack would give. */
+  function reportRuntimeError(cause: unknown, callerStack?: string): void {
     if (!options.reportScriptError) {
       queueMicrotask(() => {
         throw cause;
@@ -19058,28 +19795,30 @@ function buildWindow(
       return;
     }
     if (closed) return;
+    // `reportError()` must not run the getters of a value that is no native error.
+    const readable = !callerStack || types.isNativeError(cause);
+    const ownMessage = readable ? errorProperty(cause, "message") : undefined;
+    const text =
+      ownMessage === "" && callerStack ? errorProperty(cause, "name") || ownMessage : ownMessage;
+    const message = typeof text === "string" ? text : `uncaught exception: ${describe(cause)}`;
+    const description = readable ? errorSummary(cause, text) : describe(cause);
     if (reportingError) {
-      options.reportScriptError(cause);
+      options.reportScriptError(cause, description);
       return;
     }
-    const value = typeof cause === "object" && cause !== null ? cause : {};
-    const message =
-      "message" in value && typeof value.message === "string"
-        ? value.message
-        : "Uncaught exception";
-    const stack = "stack" in value && typeof value.stack === "string" ? value.stack : "";
-    const frame = /(?:^|\n)\s+at (?:[^\n]+? \()?(.+?):(\d+):(\d+)\)?/.exec(stack);
+    const frame = stackFrame(callerStack ?? errorProperty(cause, "stack"));
     const error = new ErrorEvent("error", {
       cancelable: true,
       message,
       filename: frame?.[1] ?? url.href,
       lineno: Number(frame?.[2] ?? 0),
       colno: Number(frame?.[3] ?? 0),
-      error: cause,
     });
+    // The dictionary would turn a thrown `undefined` into null.
+    error.error = cause;
     reportingError = true;
     try {
-      if (window.dispatchEvent(error)) options.reportScriptError(cause);
+      if (fireEvent(window, events.trusted(error))) options.reportScriptError(cause, description);
     } finally {
       reportingError = false;
     }
@@ -19112,22 +19851,41 @@ function buildWindow(
 
   function dispatchHistoryEvents(state: unknown, previous: URL, next: URL): void {
     if (closed) return;
-    window.dispatchEvent(events.trusted(new PopStateEvent("popstate", { state })));
+    fireEvent(window, events.trusted(new PopStateEvent("popstate", { state })));
     const previousHash = previous.href.indexOf("#");
     const nextHash = next.href.indexOf("#");
     const previousFragment = previousHash === -1 ? "" : previous.href.slice(previousHash);
     const nextFragment = nextHash === -1 ? "" : next.href.slice(nextHash);
     if (previousFragment !== nextFragment)
-      window.dispatchEvent(
+      fireEvent(
+        window,
         events.trusted(
           new HashChangeEvent("hashchange", { oldURL: previous.href, newURL: next.href }),
         ),
       );
   }
 
+  // The element the last fragment navigation chose. It stays the target when its id later changes.
+  let targetElement: Raw.Element | null = null;
+
+  function updateTargetElement(): void {
+    const fragment = url.hash.slice(1);
+    let target = fragment ? fragmentTarget(fragment) : null;
+    if (!target && fragment.includes("%")) {
+      const bytes = fragment.replace(/%([a-f\d]{2})/gi, (_, hex: string) =>
+        String.fromCharCode(Number.parseInt(hex, 16)),
+      );
+      if (bytes !== fragment)
+        target = fragmentTarget(Buffer.from(bytes, "latin1").toString("utf8"));
+    }
+    if (target === targetElement) return;
+    targetElement = target;
+    elementStateChanged();
+  }
+
   function fragmentTarget(fragment: string): Raw.Element | null {
     const exact = firstElementWithID(source, fragment);
-    if (exact) return exact;
+    if (exact || sourceIsXML) return exact;
     for (const node of descendants(source)) {
       if (
         tree.isElementNode(node) &&
@@ -19147,18 +19905,9 @@ function buildWindow(
     );
   }
 
-  function revealFragment(fragment: string): void {
-    if (!fragment) return;
+  function revealTarget(): void {
     const ancestors: { node: Raw.Element; type: "hidden" | "details" }[] = [];
-    let target = fragmentTarget(fragment);
-    if (!target && fragment.includes("%")) {
-      const bytes = fragment.replace(/%([a-f\d]{2})/gi, (_, hex: string) =>
-        String.fromCharCode(Number.parseInt(hex, 16)),
-      );
-      if (bytes !== fragment)
-        target = fragmentTarget(Buffer.from(bytes, "latin1").toString("utf8"));
-    }
-    for (let node = target; node;) {
+    for (let node = targetElement; node;) {
       const parent = assignedSlot(node) ?? treeParent(node, false);
       if (
         !parent ||
@@ -19186,40 +19935,40 @@ function buildWindow(
         continue;
       }
       if (!hiddenUntilFound(ancestor)) return;
-      Node.prototype.dispatchEvent.call(
-        handle,
-        events.trusted(new Event("beforematch", { bubbles: true })),
-      );
+      fireEvent(handle, events.trusted(new Event("beforematch", { bubbles: true })));
       if (!connected(ancestor) || !hiddenUntilFound(ancestor)) return;
       Element.prototype.removeAttribute.call(handle, "hidden");
     }
   }
 
+  function evaluateJavaScriptURL(target: URL): unknown {
+    if (closed || options.runScripts !== "dangerously" || !context) return;
+    const encoded = Buffer.from(target.href.slice("javascript:".length)).toString("latin1");
+    const bytes = encoded.replace(/%([a-f\d]{2})/gi, (_, hex: string) =>
+      String.fromCharCode(Number.parseInt(hex, 16)),
+    );
+    try {
+      return evaluateClassicScript({
+        context,
+        source: Buffer.from(bytes, "latin1").toString("utf8"),
+        url: target.href,
+        lineOffset: 0,
+      });
+    } catch (cause) {
+      return void reportRuntimeError(cause);
+    }
+  }
+
   function navigateLocation(next: URL, replace = false): void {
-    if (closed || next.href === url.href) return;
+    if (closed) return;
+    if (next.href === url.href) {
+      if (next.hash) updateTargetElement();
+      return;
+    }
     if (next.protocol === "javascript:") {
-      if (options.runScripts !== "dangerously" || !context) return;
-      const scriptContext = context;
-      timers.setTimeout(() => {
-        if (closed) return;
-        const encoded = Buffer.from(next.href.slice("javascript:".length)).toString("latin1");
-        const bytes = encoded.replace(/%([a-f\d]{2})/gi, (_, hex: string) =>
-          String.fromCharCode(Number.parseInt(hex, 16)),
-        );
-        let result: unknown;
-        try {
-          result = evaluateClassicScript({
-            context: scriptContext,
-            source: Buffer.from(bytes, "latin1").toString("utf8"),
-            url: next.href,
-            lineOffset: 0,
-          });
-        } catch (cause) {
-          reportRuntimeError(cause);
-        }
-        if (typeof result === "string") {
+      queueTask(() => {
+        if (typeof evaluateJavaScriptURL(next) === "string")
           options.reportUnsupported?.("string results from 'javascript:' URLs");
-        }
       });
       return;
     }
@@ -19235,7 +19984,8 @@ function buildWindow(
       session.cancelTraversal();
     } else session.history.pushState(null, "", next.href);
     timers.setTimeout(() => dispatchHistoryEvents(null, previous, next));
-    revealFragment(next.hash.slice(1));
+    updateTargetElement();
+    revealTarget();
   }
 
   const locationKey = Symbol();
@@ -19262,6 +20012,7 @@ function buildWindow(
       throw new TypeError(`Could not parse the URL after setting the procol to "${input}"`);
     next[component] = component === "hash" && input === "" ? "#" : input;
     if (component === "protocol" && next.protocol !== "http:" && next.protocol !== "https:") return;
+    if (component === "hash" && next.href === receiver.href) return;
     navigateLocation(next);
   }
 
@@ -19419,7 +20170,10 @@ function buildWindow(
         activate: (next) => {
           url = next;
         },
-        dispatchTraversal: dispatchHistoryEvents,
+        dispatchTraversal(state, previous, next) {
+          updateTargetElement();
+          dispatchHistoryEvents(state, previous, next);
+        },
         reload: () => getLocation().reload(),
         Exception: DOMException,
         isClosed: () => closed,
@@ -19505,7 +20259,7 @@ function buildWindow(
 
       #messageData(data: unknown): unknown {
         if (!types.isArrayBuffer(data)) return data;
-        if (this.#binaryType === "blob") return new NodeBlob([data]);
+        if (this.#binaryType === "blob") return new window.Blob([data]);
         return data instanceof realmArrayBuffer ? data : copyBytesToWindow(new Uint8Array(data));
       }
 
@@ -19514,7 +20268,7 @@ function buildWindow(
       }
 
       #dispatch(event: InstanceType<typeof Event>): void {
-        EventTarget.prototype.dispatchEvent.call(this, events.trusted(event));
+        fireEvent(this, events.trusted(event));
       }
 
       declare readonly CONNECTING: number;
@@ -19634,6 +20388,7 @@ function buildWindow(
     stopActiveParser = undefined;
     scriptInput = undefined;
     cancelScheduledLoads();
+    for (const task of queuedTasks ?? []) clearImmediate(task);
     handedView = handedState = undefined;
     advanceRevision();
     blobURLs?.close();
@@ -19642,6 +20397,8 @@ function buildWindow(
     resourceTimingOverflow = undefined;
     resourceObservers?.clear();
     frameCallbacks?.clear();
+    clearTimeout(frameTimer);
+    clearTimeout(focusFixupTimer);
     cancelResourceRequests();
     socketAbort?.abort();
     for (const node of frameStates.keys()) closeFrame(node);
@@ -19649,7 +20406,8 @@ function buildWindow(
     storageBinding?.close();
     options.frameClosed?.();
     mediaQueries?.clear();
-    notifyFrameMedia.delete(window);
+    activeMediaQueries.clear();
+    if (renderingParticipant) renderingScheduler().leave(renderingParticipant);
     events.clear(window);
     events.clear(document);
   }
@@ -19733,32 +20491,67 @@ function buildWindow(
     colno?: number,
     error?: unknown,
   ) => unknown;
+  let scheduler: RenderingScheduler | undefined;
+  function renderingScheduler(): RenderingScheduler {
+    return (scheduler ??=
+      options.embedding?.scheduler() ??
+      createRenderingScheduler((run, delayMs) => {
+        if (!closed) frameTimer = setTimeout(run, delayMs);
+      }));
+  }
+
+  let renderingParticipant: RenderingParticipant | undefined;
+  function joinRendering(): RenderingParticipant {
+    if (renderingParticipant) return renderingParticipant;
+    renderingParticipant = {
+      path: renderingPath,
+      reportResize,
+      reportMediaChanges: notifyMediaQueries,
+      runFrame,
+    };
+    renderingScheduler().join(renderingParticipant);
+    return renderingParticipant;
+  }
+
+  function renderingPath(): number[] {
+    return options.embedding?.path() ?? [];
+  }
+
+  let reportedViewport = options.embedding?.initialViewport;
+  function reportResize(): void {
+    if (!reportedViewport) return;
+    const previous = reportedViewport;
+    const { width, height } = (reportedViewport = nativeViewport());
+    if (previous.width !== width || previous.height !== height)
+      fireEvent(window, events.trusted(new Event("resize")));
+  }
+
   let frameId = 0;
-  let frameTimer = 0;
+  // A host handle, because page code may pass frame ids to clearTimeout().
+  let frameTimer: ReturnType<typeof setTimeout> | undefined;
   let frameCallbacks: Map<number, (time: number) => void> | undefined;
   function requestAnimationFrame(callback: (time: number) => void): number {
     if (typeof callback !== "function") throw new TypeError("Expected an animation frame callback");
     if (closed) return 0;
     const id = ++frameId;
     (frameCallbacks ??= new Map()).set(id, callback);
-    if (!frameTimer)
-      frameTimer = timers.setTimeout(() => {
-        frameTimer = 0;
-        const callbacks = frameCallbacks;
-        if (!callbacks) return;
-        const timestamp = relativeHighResolutionTime(windowStarted);
-        const frame = Array.from(callbacks);
-        for (const [id, handler] of frame) {
-          if (closed) break;
-          if (!callbacks.delete(id)) continue;
-          try {
-            handler(timestamp);
-          } catch (cause) {
-            reportCallbackException(handler, cause, reportRuntimeError);
-          }
-        }
-      }, 16);
+    renderingScheduler().requestFrame(joinRendering());
     return id;
+  }
+
+  function runFrame(): void {
+    const callbacks = frameCallbacks;
+    if (!callbacks) return;
+    const timestamp = relativeHighResolutionTime(windowStarted);
+    for (const [id, handler] of Array.from(callbacks)) {
+      if (closed) break;
+      if (!callbacks.delete(id)) continue;
+      try {
+        handler(timestamp);
+      } catch (cause) {
+        reportCallbackException(handler, cause, reportRuntimeError);
+      }
+    }
   }
 
   function cancelAnimationFrame(id: number): void {
@@ -19842,7 +20635,8 @@ function buildWindow(
         notify(change) {
           timers.setTimeout(() => {
             if (closed) return;
-            window.dispatchEvent(
+            fireEvent(
+              window,
               events.trusted(
                 new StorageEvent("storage", { ...change, storageArea: storage().get(change.kind) }),
               ),
@@ -19863,7 +20657,6 @@ function buildWindow(
     return storage().get(kind);
   }
 
-  let nodeFilter: Readonly<typeof nodeFilterConstants> | undefined;
   const performanceKey = Symbol();
   const performanceEntryKey = Symbol();
   type TextResourceLoader = NonNullable<WindowSettings["loadTextResource"]>;
@@ -20072,10 +20865,7 @@ function buildWindow(
         const pendingBefore = entries.length - index;
         if ((resourceTimings?.length ?? 0) >= resourceTimingLimit) {
           const target = (windowPerformance ??= new Performance(performanceKey));
-          EventTarget.prototype.dispatchEvent.call(
-            target,
-            events.trusted(new Event("resourcetimingbufferfull")),
-          );
+          fireEvent(target, events.trusted(new Event("resourcetimingbufferfull")));
         }
         if (closed) return;
         const room = resourceTimingLimit - (resourceTimings?.length ?? 0);
@@ -20126,7 +20916,16 @@ function buildWindow(
     const onResponseComplete = () => {
       if (!request.signal.aborted) recordResourceTiming(request.url, startTime, initiator);
     };
-    return load({ ...request, onHTTPErrorResponse: onResponseComplete }).then((resource) => {
+    const resolved = { ...request, onHTTPErrorResponse: onResponseComplete };
+    const blob = request.url.startsWith("blob:") && blobURLs?.resolve(request.url)?.blob;
+    const loading = blob
+      ? blob.bytes().then(async (bytes) => {
+          const content = Buffer.from(bytes).toString("base64");
+          const resource = await load({ ...resolved, url: `data:${blob.type};base64,${content}` });
+          return { ...resource, url: request.url };
+        })
+      : load(resolved);
+    return loading.then((resource) => {
       onResponseComplete();
       return resource;
     });
@@ -20275,7 +21074,7 @@ function buildWindow(
       if (parsed.origin !== documentOrigin()) return;
     }
     timers.setTimeout(() => {
-      window.dispatchEvent(events.createPostedMessage(message));
+      fireEvent(window, events.createPostedMessage(message));
     });
   }
 
@@ -20288,38 +21087,140 @@ function buildWindow(
   let mediaQueries: Set<WeakRef<MediaQueryList>> | undefined;
   let mediaQueryFinalizer: FinalizationRegistry<WeakRef<MediaQueryList>> | undefined;
 
-  function frameViewportDimension(axis: "width" | "height"): number | undefined {
-    // jsdom frames expose the default headless viewport independently of their container.
-    if (options.jsdomCompatibility) return undefined;
-    const frame = options.frameElement && nodeRecord(options.frameElement)?.node;
-    if (!frame || !tree.isElementNode(frame) || frame.tagName !== "iframe") return undefined;
-    const value = attribute(frame, axis)?.trim();
-    if (!value || !/^\d+$/.test(value)) return axis === "width" ? 300 : 150;
-    return Number(value);
+  // Keeps a list alive while script listens to it, as jsdom does.
+  const activeMediaQueries = new Map<object, object>();
+
+  /** This Window's own viewport, whatever script assigned to `innerWidth` or `innerHeight`. */
+  function nativeViewport(): { readonly width: number; readonly height: number } {
+    if (closed) return emptyViewport;
+    return options.embedding?.viewport() ?? defaultViewport;
   }
 
-  function mediaViewport() {
+  /**
+   * The content box of an iframe, from definite cascaded sizes: with no layout, a size that depends
+   * on the containing block falls back to 300 by 150. Other frame kinds fill the screen.
+   */
+  function frameViewport(frame: Raw.Element): { readonly width: number; readonly height: number } {
+    if (frame.tagName !== "iframe") return defaultViewport;
+    if (!isFrameRendered(frame)) return emptyViewport;
+    const style = styles().computedStyle(frame, styleScope(frame));
+    const pixels = (name: string) => {
+      const value = style.getPropertyValue(name);
+      return value.endsWith("px") ? Number.parseFloat(value) : undefined;
+    };
+    const borderBox = style.getPropertyValue("box-sizing") === "border-box";
+    const dimension = (axis: "width" | "height", fallback: number, sides: readonly string[]) => {
+      let edges = 0;
+      for (const side of borderBox ? sides : []) {
+        const padding = pixels(`padding-${side}`);
+        if (padding === undefined) return fallback;
+        edges += padding + (pixels(`border-${side}-width`) ?? 0);
+      }
+      const content = (name: string, otherwise: number) => {
+        const size = pixels(name);
+        return size === undefined ? otherwise : Math.min(size, maximumFrameSize) - edges;
+      };
+      const size = Math.min(content(axis, fallback), content(`max-${axis}`, Infinity));
+      return Math.round(Math.max(0, size, content(`min-${axis}`, 0)));
+    };
     return {
-      width: window.innerWidth,
-      height: window.innerHeight,
-      resolution: window.devicePixelRatio,
+      width: dimension("width", 300, ["left", "right"]),
+      height: dimension("height", 150, ["top", "bottom"]),
+    };
+  }
+
+  function framePosition(frame: Raw.Element): number {
+    let position = 0;
+    if (frameStates.size === 1) return position;
+    for (const node of descendants(source)) {
+      if (node === frame) break;
+      if (tree.isElementNode(node) && frameStates.has(node)) position++;
+    }
+    return position;
+  }
+
+  function pageSupportedSchemes(): string {
+    if (pageSchemes ? pageSchemes.changes !== changes : pageSchemesStale) {
+      pageSchemesStale = false;
+      pageSchemes = undefined;
+      for (const node of descendants(source)) {
+        if (
+          !tree.isElementNode(node) ||
+          node.tagName !== "meta" ||
+          node.namespaceURI !== html.NS.HTML
+        )
+          continue;
+        if (attribute(node, "name")?.toLowerCase() !== "color-scheme") continue;
+        const content = attribute(node, "content");
+        const supported = content === null ? undefined : parsePageColorSchemes(content);
+        if (supported === undefined) continue;
+        pageSchemes = { supported, changes };
+        break;
+      }
+    }
+    return pageSchemes?.supported ?? "normal";
+  }
+
+  function colorSchemes(): ColorSchemes {
+    const preference = options.embedding?.preferredColorScheme() ?? "light";
+    return { page: chooseColorScheme(pageSupportedSchemes(), preference), preference };
+  }
+
+  function elementColorScheme(node: Raw.Element): ColorSchemeChoice {
+    const { page, preference } = colorSchemes();
+    const specified = styles()
+      .computedStyle(node, styleScope(node))
+      .getPropertyValue("color-scheme");
+    return !specified || specified === "normal" ? page : chooseColorScheme(specified, preference);
+  }
+
+  const pageColorScheme = () => colorSchemes().page.preferred;
+  function mediaEnvironment(): MediaEnvironment {
+    // jsdom's CSS reads its own viewport; a plain Window lets tests resize it by assignment.
+    const { width, height } = options.jsdomCompatibility
+      ? nativeViewport()
+      : { width: window.innerWidth, height: window.innerHeight };
+    return {
+      width,
+      height,
+      resolution: options.jsdomCompatibility
+        ? viewportDefaults.devicePixelRatio
+        : window.devicePixelRatio,
+      closed,
+      pageScheme: pageColorScheme,
     };
   }
 
   function notifyMediaQueries(): void {
-    const viewport = mediaViewport();
-    for (const reference of mediaQueries ?? []) {
+    const viewport = mediaEnvironment();
+    for (const reference of Array.from(mediaQueries ?? [])) {
+      if (closed) return;
       const query = reference.deref();
       const state = query && mediaQueryStates.get(query);
       if (!query || !state) continue;
       const matches = state.matches(viewport);
       if (state.previous === matches) continue;
       state.previous = matches;
-      EventTarget.prototype.dispatchEvent.call(
+      fireEvent(
         query,
         events.trusted(new MediaQueryListEvent("change", { media: state.media, matches })),
       );
     }
+  }
+
+  function observeMediaQuery(list: MediaQueryList, scheme: boolean): void {
+    if (!mediaQueries) {
+      const lists = (mediaQueries = new Set<WeakRef<MediaQueryList>>());
+      mediaQueryFinalizer = new FinalizationRegistry((reference) => lists.delete(reference));
+      joinRendering();
+      if (!options.jsdomCompatibility)
+        EventTarget.prototype.addEventListener.call(window, "resize", notifyMediaQueries);
+    }
+    const reference = new WeakRef(list);
+    mediaQueries.add(reference);
+    mediaQueryFinalizer?.register(list, reference);
+    events.retainWhileListening(list, activeMediaQueries);
+    if (scheme) observesRendering = observesColorScheme = true;
   }
 
   class MediaQueryListEvent extends Event {
@@ -20355,7 +21256,7 @@ function buildWindow(
     constructor(key: symbol, query: ReturnType<typeof parseMediaQuery>) {
       super();
       if (key !== mediaQueryKey) throw new TypeError("Illegal constructor");
-      mediaQueryStates.set(this, { ...query, previous: query.matches(mediaViewport()) });
+      mediaQueryStates.set(this, { ...query, previous: query.matches(mediaEnvironment()) });
     }
     #state(): MediaQueryState {
       const state = mediaQueryStates.get(this);
@@ -20366,7 +21267,7 @@ function buildWindow(
       return this.#state().media;
     }
     get matches(): boolean {
-      return this.#state().matches(mediaViewport());
+      return this.#state().matches(mediaEnvironment());
     }
     get onchange(): Handler | null {
       return handlers.get(this, "change");
@@ -20437,8 +21338,14 @@ function buildWindow(
   function windowControl(receiver: unknown) {
     const target = receiver == null ? window : receiver;
     const control = typeof target === "object" && target !== null && windowControls.get(target);
-    if (!control) throw new TypeError("Expected a Window");
+    if (!control) throw windowTypeError("Expected a Window");
     return control;
+  }
+
+  /** An error of the Window's own realm, for `instanceof` checks in its scripts. */
+  function windowTypeError(message: string): TypeError {
+    const Exception: TypeErrorConstructor = context ? Reflect.get(context, "TypeError") : TypeError;
+    return new Exception(message);
   }
 
   function cancelResourceRequests(): void {
@@ -20452,17 +21359,22 @@ function buildWindow(
     } catch {}
   }
 
+  function changeReadyState(state: "interactive" | "complete"): void {
+    readyState = state;
+    fireEvent(document, events.trusted(new Event("readystatechange")));
+  }
+
   function stopWindow(): void {
+    for (const { realm } of frameStates.values()) realm.stopWindow();
     const stoppingLoad = readyState !== "complete" && !documentLoadStopped;
     if (stoppingLoad) {
+      parserAborted = readyState === "loading" && stopActiveParser !== undefined;
       stopActiveParser?.();
       stopActiveParser = undefined;
       scriptInput = undefined;
       documentLoadStopped = true;
-      if (readyState !== "complete") {
-        readyState = "complete";
-        document.dispatchEvent(new Event("readystatechange"));
-      }
+      if (readyState === "loading") changeReadyState("interactive");
+      if (documentLoadStopped) changeReadyState("complete");
       cancelScheduledLoads();
     }
     cancelResourceRequests();
@@ -20581,6 +21493,9 @@ function buildWindow(
     get CSSViewTransitionRule() {
       return styles().CSSViewTransitionRule;
     }
+    get CSSFontPaletteValuesRule() {
+      return styles().CSSFontPaletteValuesRule;
+    }
     get CSSFunctionRule() {
       return styles().CSSFunctionRule;
     }
@@ -20679,7 +21594,7 @@ function buildWindow(
       return hostResponse();
     }
     get Headers() {
-      return hostHeaders();
+      return realmInterfaces()?.Headers ?? hostHeaders();
     }
     get ReadableStream() {
       return hostReadableStream();
@@ -20711,7 +21626,6 @@ function buildWindow(
     get XPathResult() {
       return xpath().XPathResult;
     }
-    readonly XPathException = XPathException;
     get Plugin() {
       return navigatorPlugins().Plugin;
     }
@@ -20803,7 +21717,7 @@ function buildWindow(
     }
     readonly FormDataEvent = FormDataEvent;
     get Blob() {
-      return NodeBlob;
+      return realmInterfaces()?.Blob ?? NodeBlob;
     }
     get FileReader() {
       return fileReader();
@@ -20821,12 +21735,14 @@ function buildWindow(
       return filesAPI().DataTransferItemList;
     }
     get File() {
-      return NodeFile;
+      return realmInterfaces()?.File ?? NodeFile;
     }
     get URL() {
       return blobs().URL;
     }
-    readonly URLSearchParams = URLSearchParams;
+    get URLSearchParams() {
+      return realmInterfaces()?.URLSearchParams ?? URLSearchParams;
+    }
     readonly ValidityState = ValidityState;
     readonly CustomEvent = CustomEvent;
     readonly UIEvent = UIEvent;
@@ -20989,8 +21905,8 @@ function buildWindow(
     get length(): number {
       return frameCount;
     }
-    get parent(): object {
-      return options.frameParent ?? this;
+    get parent(): object | null {
+      return isDiscarded() ? null : (options.frameParent ?? this);
     }
     readonly HTMLLinkElement = HTMLLinkElement;
     readonly HTMLStyleElement = HTMLStyleElement;
@@ -20998,26 +21914,15 @@ function buildWindow(
     readonly MediaQueryListEvent = MediaQueryListEvent;
     matchMedia(query: string): MediaQueryList {
       if (arguments.length === 0) throw new TypeError("A media query is required");
-      const list = new MediaQueryList(mediaQueryKey, parseMediaQuery(`${query}`));
-      if (!mediaQueries) {
-        mediaQueries = new Set();
-        mediaQueryFinalizer = new FinalizationRegistry((ref) => mediaQueries?.delete(ref));
-        EventTarget.prototype.addEventListener.call(window, "resize", notifyMediaQueries);
-        if (options.frameElement) {
-          let pending = false;
-          notifyFrameMedia.set(window, () => {
-            if (pending) return;
-            pending = true;
-            timers.setTimeout(() => {
-              pending = false;
-              notifyMediaQueries();
-            });
-          });
-        }
-      }
-      const reference = new WeakRef(list);
-      mediaQueries.add(reference);
-      mediaQueryFinalizer?.register(list, reference);
+      const syntax = parseMediaQuery(domString(query));
+      const list = new MediaQueryList(mediaQueryKey, syntax);
+      // A Window whose viewport nothing can change needs to watch only its color scheme.
+      if (
+        !closed &&
+        (syntax.observesColorScheme ||
+          (syntax.hasFeature && (options.embedding || !options.jsdomCompatibility)))
+      )
+        observeMediaQuery(list, syntax.observesColorScheme);
       return list;
     }
     getComputedStyle(node: Element, pseudoElement: unknown = undefined) {
@@ -21066,9 +21971,7 @@ function buildWindow(
     get TreeWalker() {
       return traversal().TreeWalker;
     }
-    get NodeFilter() {
-      return (nodeFilter ??= Object.freeze({ ...nodeFilterConstants }));
-    }
+    readonly NodeFilter = createNodeFilter();
     readonly PopStateEvent = PopStateEvent;
     get history() {
       return navigation().history;
@@ -21094,6 +21997,19 @@ function buildWindow(
     stop(): void {
       windowControl(this).stop();
     }
+    reportError(cause: unknown): void {
+      const control = windowControl(this);
+      if (arguments.length === 0) throw windowTypeError("A value to report is required");
+      const caller = { stack: "" };
+      Error.captureStackTrace(caller, WindowMembers.prototype.reportError);
+      control.reportError(cause, caller.stack);
+    }
+    captureEvents(): void {
+      windowControl(this);
+    }
+    releaseEvents(): void {
+      windowControl(this);
+    }
     close(): void {
       windowControl(this).close();
     }
@@ -21101,10 +22017,7 @@ function buildWindow(
   class Window extends EventTarget {
     constructor() {
       super();
-      const Exception: TypeErrorConstructor = context
-        ? Reflect.get(context, "TypeError")
-        : TypeError;
-      throw new Exception("Illegal constructor");
+      throw windowTypeError("Illegal constructor");
     }
     get [Symbol.toStringTag](): string {
       return "Window";
@@ -21120,13 +22033,13 @@ function buildWindow(
     let walkedNames: Set<string> | undefined;
     function named(name: string): WeakRef<Raw.Element>[] | undefined {
       if (indexedRevision !== revision) {
-        // A text or unnamed structure edit leaves misses provable without walking the document.
-        if (
-          indexedNamedRevision === namedRevision &&
-          !walkedNames?.has(name) &&
-          documentElementWithID(name) === null
-        )
-          return undefined;
+        // A text or unnamed structure edit leaves an id's only holder, or its absence, provable
+        // without walking the document.
+        if (indexedNamedRevision === namedRevision && !walkedNames?.has(name)) {
+          const holder = soleDocumentElementWithID(name);
+          if (holder === null) return undefined;
+          if (holder?.namespaceURI === html.NS.HTML) return [new WeakRef(holder)];
+        }
         index = undefined;
         walkedNames = undefined;
         for (const node of descendants(source)) {
@@ -21219,17 +22132,16 @@ function buildWindow(
   const hidesFetch = options.jsdomCompatibility && !options.exposeFetch;
   if (options.jsdomCompatibility) {
     Reflect.deleteProperty(HTMLElement.prototype, "inert");
-    Reflect.deleteProperty(WindowMembers.prototype, "matchMedia");
   }
   if (hidesFetch) {
     Reflect.deleteProperty(WindowMembers.prototype, "Request");
     Reflect.deleteProperty(WindowMembers.prototype, "Response");
   }
-  installInterfaceTable(HTMLElement.prototype, globalHandlerDescriptors);
-  installInterfaceTable(SVGElement.prototype, globalHandlerDescriptors);
+  installInterfaceTable(HTMLElement.prototype, htmlHandlerDescriptors);
+  installInterfaceTable(SVGElement.prototype, svgHandlerDescriptors);
   installInterfaceTable(Document.prototype, documentHandlerDescriptors);
   installInterfaceTable(HTMLBodyElement.prototype, bodyHandlerDescriptors);
-  installInterfaceTable(HTMLFrameSetElement.prototype, bodyHandlerDescriptors);
+  installInterfaceTable(HTMLFrameSetElement.prototype, framesetHandlerDescriptors);
   installInterfaceTable(Element.prototype, elementAriaDescriptors);
   installAriaReferences(Element.prototype, false);
   const childUnscopables = ["before", "after", "replaceWith", "remove"];
@@ -21275,6 +22187,22 @@ function buildWindow(
     DOMException.prototype,
     (context ? Reflect.get(context, "Error") : Error).prototype,
   );
+  /** Assigns over a lazy Window member; an object inheriting from the Window gets its own property. */
+  function replaceWindowMember(input: {
+    receiver: unknown;
+    name: string;
+    value: unknown;
+    enumerable: boolean;
+  }): void {
+    const { receiver, name, value, enumerable } = input;
+    const inherits = typeof receiver === "object" && receiver !== null && receiver !== window;
+    Object.defineProperty(inherits ? receiver : window, name, {
+      configurable: true,
+      enumerable: inherits || enumerable,
+      writable: true,
+      value,
+    });
+  }
   // The private member holder is never the public prototype. Copy its members
   // one by one instead of materializing a descriptor map of the whole holder.
   for (const name of Object.getOwnPropertyNames(windowMembers)) {
@@ -21282,17 +22210,12 @@ function buildWindow(
     const descriptor = Object.getOwnPropertyDescriptor(windowMembers, name);
     if (!descriptor) continue;
     const isInterface = /^[A-Z]/.test(name);
-    descriptor.enumerable = name === "XPathException" || !isInterface;
+    descriptor.enumerable = !isInterface;
     // jsdom's interface objects are writable data properties, and test setups
     // replace them; a lazily created one becomes that on its first assignment.
     if (isInterface && descriptor.get && !descriptor.set) {
-      descriptor.set = (value: unknown) => {
-        Object.defineProperty(window, name, {
-          configurable: true,
-          enumerable: descriptor.enumerable ?? false,
-          writable: true,
-          value,
-        });
+      descriptor.set = function (this: unknown, value: unknown) {
+        replaceWindowMember({ receiver: this, name, value, enumerable: name === "XPathException" });
       };
     }
     Object.defineProperty(window, name, descriptor);
@@ -21461,10 +22384,21 @@ function buildWindow(
     : ArrayBuffer;
   const registryPromise: PromiseConstructor = context ? Reflect.get(context, "Promise") : Promise;
   windowObjects.add(window);
-  windowControls.set(window, { close: closeWindow, stop: stopWindow, navigate: navigateLocation });
+  windowControls.set(window, {
+    close() {
+      if (!options.frameElement) closeWindow();
+    },
+    stop: stopWindow,
+    navigate: navigateLocation,
+    reportError: reportRuntimeError,
+  });
   const embeddingFrame = options.frameElement && nodeRecord(options.frameElement)?.node;
   if (embeddingFrame && tree.isElementNode(embeddingFrame))
     focusFrameOwners.set(source, embeddingFrame);
+  if (options.embedding) {
+    joinRendering();
+    renderingScheduler().requestStyleUpdate();
+  }
   if (!options.detachedDocument) documentViews.set(source, window);
   if (!context) installHostGlobals(window);
   function defineReplaceable(name: string, get: () => unknown): void {
@@ -21473,34 +22407,31 @@ function buildWindow(
       configurable: true,
       enumerable,
       get,
-      set(value: unknown) {
-        Object.defineProperty(window, name, {
-          configurable: true,
-          enumerable,
-          writable: true,
-          value,
-        });
+      set(this: unknown, value: unknown) {
+        replaceWindowMember({ receiver: this, name, value, enumerable });
       },
     });
   }
   const nativeViewportReaders = new Map<string, () => number>();
   for (const [name, value] of Object.entries(viewportDefaults)) {
     const read = () => {
-      if (name === "innerWidth") return frameViewportDimension("width") ?? value;
-      if (name === "innerHeight") return frameViewportDimension("height") ?? value;
-      return value;
+      if (name === "innerWidth") return nativeViewport().width;
+      if (name === "innerHeight") return nativeViewport().height;
+      return closed && name.startsWith("outer") ? 0 : value;
     };
     if (name === "innerWidth" || name === "innerHeight" || name === "devicePixelRatio")
       nativeViewportReaders.set(name, read);
     defineReplaceable(name, read);
   }
   function hasNativeViewportReaders(): boolean {
+    if (options.jsdomCompatibility) return true;
     for (const [name, read] of nativeViewportReaders) {
       const descriptor = Object.getOwnPropertyDescriptor(window, name);
       if (descriptor?.get !== read && typeof descriptor?.value !== "number") return false;
     }
     return true;
   }
+  const isDiscarded = () => options.frameAttached?.() === false;
   let external: External | undefined;
   defineReplaceable("external", () => (external ??= new External(token)));
   for (const name of browserBarNames) {
@@ -21521,14 +22452,14 @@ function buildWindow(
   Object.defineProperties(window, {
     window: { get: () => window, enumerable: true, configurable: false },
     document: { get: () => document, enumerable: true, configurable: false },
-    top: { get: () => top, enumerable: true, configurable: false },
+    top: { get: () => (isDiscarded() ? null : top), enumerable: true, configurable: false },
   });
   defineReplaceable("origin", () => windowOrigin);
   defineReplaceable("event", events.currentEvent);
   Object.defineProperty(window, "frameElement", {
     configurable: true,
     enumerable: true,
-    get: () => options.frameElement ?? null,
+    get: () => (isDiscarded() ? null : (options.frameElement ?? null)),
   });
   if (options.runScripts === "dangerously" && !options.detachedDocument) {
     reflectedWindowAttributes.set(source, (type, value, initial) => {
@@ -21582,19 +22513,25 @@ function buildWindow(
     return scriptKeyword(target) === "window" && (name === "onload" || name === "onload()");
   }
 
+  function isScriptElement(node: Raw.Element): boolean {
+    return (
+      (node.namespaceURI === html.NS.HTML || node.namespaceURI === html.NS.SVG) &&
+      elementLocalName(node) === "script"
+    );
+  }
+
+  /** Whether preparing the script now would fetch or run it. */
   function canRunScript(script: Raw.Element): boolean {
-    if (
-      !context ||
-      closed ||
-      options.runScripts !== "dangerously" ||
-      (script.namespaceURI !== html.NS.HTML && script.namespaceURI !== html.NS.SVG) ||
-      elementLocalName(script) !== "script" ||
-      startedScripts.has(script)
-    )
-      return false;
-    if (!hasClassicScriptType(script)) return false;
-    // Disconnected fragments and templates are outside the active document.
-    return treeRoot(script, true) === source;
+    return (
+      !!context &&
+      !closed &&
+      options.runScripts === "dangerously" &&
+      isScriptElement(script) &&
+      !startedScripts.has(script) &&
+      hasClassicScriptType(script) &&
+      // Disconnected fragments and templates are outside the active document.
+      treeRoot(script, true) === source
+    );
   }
 
   function evaluateScript(
@@ -21605,7 +22542,7 @@ function buildWindow(
   ): boolean {
     if (!context || closed) return false;
     const previous = currentScript;
-    currentScript = script;
+    currentScript = shadowHosts.has(treeRoot(script)) ? null : script;
     try {
       evaluateClassicScript({ context, source: code, url: filename, lineOffset });
     } catch (cause) {
@@ -21616,23 +22553,22 @@ function buildWindow(
     return true;
   }
 
-  async function runExternalScript(
-    script: Raw.Element,
-    src: string,
-    executeAfter?: Promise<void>,
-    withInsertion?: ScriptSteps,
-  ): Promise<void> {
+  async function runExternalScript(input: {
+    script: Raw.Element;
+    target: URL;
+    fromParser: boolean;
+    load: TextResourceLoader;
+    executeAfter: Promise<void> | undefined;
+    withInsertion: ScriptSteps | undefined;
+  }): Promise<void> {
+    const { script, target, fromParser, load, executeAfter, withInsertion } = input;
     const generation = loadGeneration;
-    const loadScript = options.loadTextResource;
-    if (!loadScript) return;
     const handle = wrapElement(script);
-    const target = parseElementURL(script, src);
     const signal = (resourceAbort ??= new AbortController()).signal;
-    let response: Awaited<ReturnType<typeof loadScript>>;
+    let response: Awaited<ReturnType<TextResourceLoader>> | undefined;
     try {
-      if (!target || !src) throw new TypeError("Invalid script URL");
       response = await loadTimedTextResource(
-        loadScript,
+        load,
         {
           kind: "script",
           fallbackEncoding: documentEncoding(ownerRecord(script)),
@@ -21647,63 +22583,92 @@ function buildWindow(
         "script",
       );
     } catch (cause) {
-      if (executeAfter && !signal.aborted) await executeAfter;
-      if (closed || signal.aborted) return;
-      handle.dispatchEvent(new Event("error"));
-      options.reportResourceError?.("script", target?.href ?? src, cause);
-      return;
+      if (!signal.aborted && !closed) options.reportResourceError?.("script", target.href, cause);
     }
-    if (signal.aborted) return;
+    // Stopping cancels a pending fetch and the parser's scripts, but not another script that is ready.
+    const cancelled = signal.aborted;
     if (executeAfter) await executeAfter;
-    if (closed || generation !== loadGeneration) return;
+    if (cancelled || (fromParser && (signal.aborted || generation !== loadGeneration))) return;
     const execute = async () => {
-      if (!evaluateScript(script, response.code, response.url, 0)) return;
+      if (closed || ownerRecord(script) !== source) return;
+      if (!response) {
+        fireEvent(handle, events.trusted(new Event("error")));
+        return;
+      }
+      ignoredDestructiveWrites++;
+      try {
+        evaluateScript(script, response.code, response.url, 0);
+      } finally {
+        ignoredDestructiveWrites--;
+      }
       // Resource completion follows evaluation's promise continuation. Once
       // execution started, document destruction does not cancel its load event.
       await Promise.resolve();
-      handle.dispatchEvent(events.trusted(new Event("load")));
+      fireEvent(handle, events.trusted(new Event("load")));
     };
     await (withInsertion ? withInsertion(execute) : execute());
   }
 
+  function scriptText(script: Raw.Element): string {
+    return script.childNodes
+      .map((node) =>
+        tree.isTextNode(node)
+          ? node.value
+          : tree.isCommentNode(node) && xmlSpecial(node)?.kind === "cdata"
+            ? node.data
+            : "",
+      )
+      .join("");
+  }
+
+  // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
   function startScript(
     script: Raw.Element,
     executeAfter?: Promise<void>,
     withInsertion?: ScriptSteps,
   ): Promise<void> | undefined {
-    if (!canRunScript(script)) return;
+    if (startedScripts.has(script) || !isScriptElement(script)) return;
+    const parserDocument = parserScripts.get(script);
+    parserScripts.delete(script);
+    // An empty or unknown script may still be completed by page code, which inserts asynchronously.
+    if (parserDocument && attribute(script, "async") === null) scriptAsyncCleared.delete(script);
     const src =
       script.namespaceURI === html.NS.SVG
         ? (attribute(script, "href") ??
           findAttributeNS(script, html.NS.XLINK, "href")?.value ??
           null)
         : attribute(script, "src");
-    if (src !== null) {
-      startedScripts.add(script);
-      if (!allowsLegacyScriptEvent(script) || !options.loadTextResource) return;
-      return runExternalScript(script, src, executeAfter, withInsertion);
-    }
-    const text = script.childNodes.filter(tree.isTextNode);
-    const code = options.isXML
-      ? script.childNodes
-          .map((node) =>
-            tree.isTextNode(node)
-              ? node.value
-              : tree.isCommentNode(node) && xmlSpecial(node)?.kind === "cdata"
-                ? node.data
-                : "",
-          )
-          .join("")
-      : text.map((node) => node.value).join("");
-    if (!code) return;
+    const code = src === null ? scriptText(script) : "";
+    if (src === null && !code) return;
+    if (!isDocumentRecord(treeRoot(script, true)) || !hasClassicScriptType(script)) return;
+    if (parserDocument) scriptAsyncCleared.add(script);
+    const runnable = canRunScript(script);
     startedScripts.add(script);
+    if (!runnable || (parserDocument && parserDocument !== source)) return;
     if (!allowsLegacyScriptEvent(script)) return;
-    const lineOffset = (text[0]?.sourceCodeLocation?.startLine ?? 1) - 1;
+    if (src !== null) {
+      const target = src && parseElementURL(script, src);
+      if (!target) {
+        queueTask(() => fireEvent(wrapElement(script), events.trusted(new Event("error"))));
+        return;
+      }
+      const load = options.loadTextResource;
+      const fromParser = parserDocument !== undefined;
+      return (
+        load && runExternalScript({ script, target, fromParser, load, executeAfter, withInsertion })
+      );
+    }
+    const text = script.childNodes.find(tree.isTextNode);
+    const lineOffset = (text?.sourceCodeLocation?.startLine ?? 1) - 1;
     const execute = () => {
-      evaluateScript(script, code, url.href, lineOffset);
+      if (ownerRecord(script) === source) evaluateScript(script, code, url.href, lineOffset);
     };
-    if (withInsertion) withInsertion(execute);
-    else execute();
+    const run = () => (withInsertion ? withInsertion(execute) : execute());
+    if (!executeAfter) return void run();
+    const generation = loadGeneration;
+    return executeAfter.then(() => {
+      if (!closed && !documentLoadStopped && generation === loadGeneration) return run();
+    });
   }
 
   function trackResource(
@@ -21720,7 +22685,7 @@ function buildWindow(
       () => resources.delete(pending),
       (error: unknown) => {
         resources.delete(pending);
-        if (options.reportScriptError) options.reportScriptError(error);
+        if (options.reportScriptError) options.reportScriptError(error, errorSummary(error));
         else
           queueMicrotask(() => {
             throw error;
@@ -21764,7 +22729,7 @@ function buildWindow(
     )
       return;
     const media = attribute(owner, "media");
-    if (media && !parseMediaQuery(media).matches(mediaViewport())) return;
+    if (media && !parseMediaQuery(media).matches(mediaEnvironment())) return;
     const blockers = (pendingBlockingStylesheets ??= new Set());
     blockers.add(pending);
     const release = () => blockers.delete(pending);
@@ -21773,6 +22738,8 @@ function buildWindow(
 
   let orderedScripts: Promise<void> | undefined;
   function activateInsertedScript(script: Raw.Element): void {
+    // Its parser prepares it once the end tag is reached.
+    if (parserScripts.has(script)) return;
     const ordered = scriptAsyncCleared.has(script) && attribute(script, "async") === null;
     const pending = startScript(script, ordered ? orderedScripts : undefined);
     if (ordered && pending) {
@@ -21789,15 +22756,25 @@ function buildWindow(
     return treeRoot(node, true) === source;
   }
 
+  /** The sheet of a connected style element, from the Window whose document holds it. */
+  function inlineSheet(node: Raw.Element): Sheet | null {
+    const realm = owningRealm(node);
+    if (realm !== token) return realmTreeOperations.get(realm)?.inlineSheet(node) ?? null;
+    return connected(node) ? styles().exposeSheet(styles().applyInline(node)) : null;
+  }
+
+  function isStylesheetLink(node: Raw.Element): boolean {
+    return asciiLower(attribute(node, "rel") ?? "")
+      .split(/[\t\n\f\r ]+/)
+      .includes("stylesheet");
+  }
+
   function startStyle(node: Raw.Element, base?: string): void {
     const loader = options.loadTextResource;
     if (closed || !loader || node.namespaceURI !== html.NS.HTML || node.tagName !== "link") return;
     const href = attribute(node, "href");
-    const isStylesheet = asciiLower(attribute(node, "rel") ?? "")
-      .split(/[\t\n\f\r ]+/)
-      .includes("stylesheet");
     const target =
-      href && isStylesheet
+      href && isStylesheetLink(node)
         ? base === undefined
           ? parseElementURL(node, href)
           : parseDocumentURL({ value: href, base, encoding: documentEncoding(ownerRecord(node)) })
@@ -21841,18 +22818,23 @@ function buildWindow(
       },
       "link",
     ).then(
-      ({ code, url: stylesheetURL, encoding }) => {
+      async ({ code, url: stylesheetURL, encoding }) => {
         if (!active()) return;
         const sheet = styles().applySheet(node, code, stylesheetURL, encoding);
         sheet.disabled =
           attribute(node, "disabled") !== null || isInactiveAlternateStylesheet(node);
-        handle.dispatchEvent(new Event("load"));
+        const imports = styles().pendingImports(node);
+        if (imports) {
+          await imports;
+          if (!active()) return;
+        }
+        fireEvent(handle, events.trusted(new Event("load")));
       },
       (cause: unknown) => {
         const report = active();
         if (signal.aborted && requests.get(node) === request) requests.delete(node);
         if (!report) return;
-        handle.dispatchEvent(new Event("error"));
+        fireEvent(handle, events.trusted(new Event("error")));
         options.reportResourceError?.("stylesheet", target.href, cause);
       },
     );
@@ -21925,8 +22907,9 @@ function buildWindow(
     const state = frameStates.get(node);
     if (!state) return false;
     frameStates.delete(node);
+    observesRendering = observesColorScheme || frameStates.size > 0;
     state.abort?.abort();
-    closeFrameRealm(state.realm);
+    state.realm.closeWindow();
     state.complete();
     return true;
   }
@@ -21939,6 +22922,12 @@ function buildWindow(
   }
 
   function disconnectResourcesIn(root: Raw.ChildNode): void {
+    // A style element that returns gets a new sheet, without the edits scripts made to the old one.
+    // shortcut: a style inside a shadow tree keeps its sheet when its host moves; walk shadow trees here if pages notice.
+    if (styleBinding && isRawElement(root) && containsSheetOwner(root)) {
+      invalidateStyleSource(root);
+      for (const node of descendants(root)) if (isRawElement(node)) invalidateStyleSource(node);
+    }
     if ((!frameStates.size && !linkRequests) || !isRawElement(root)) return;
     let frameRemoved = false;
     for (const node of shadowIncludingElements(root)) {
@@ -21967,7 +22956,7 @@ function buildWindow(
     const href = attribute(node, "src") ?? "about:blank";
     const signature = srcdoc === null ? "src:" + href : "srcdoc:" + srcdoc;
     if (!reload && frameStates.get(node)?.signature === signature) return;
-    closeFrame(node);
+    const inserted = !closeFrame(node);
 
     let complete = () => {};
     const pending = new Promise<void>((resolve) => {
@@ -21975,14 +22964,20 @@ function buildWindow(
     });
     const loader = options.loadTextResource;
     const base = baseURL();
-    const hasNavigation = srcdoc === null && href !== "about:blank" && href !== "";
-    const target = hasNavigation && loader ? parseElementURL(node, href) : null;
-    const abort = target ? new AbortController() : undefined;
+    const target =
+      srcdoc === null && href !== "about:blank" && href !== "" ? parseElementURL(node, href) : null;
+    const isScript = target?.protocol === "javascript:";
+    const isBlank =
+      srcdoc === null && (!target || (target.protocol === "about:" && target.pathname === "blank"));
+    const hasNavigation = srcdoc === null && !isBlank && !isScript;
+    const abort = hasNavigation && loader ? new AbortController() : undefined;
     storage();
     const handle = wrapElement(node);
     let replacement: ReturnType<typeof Promise.withResolvers<void>> | undefined;
     let dispatchingLoad = false;
     let muteNextLoad = false;
+    // Scripts of an inline document run before its state exists.
+    let state: FrameState | undefined;
     const releaseFrame = () => {
       complete();
       replacement?.resolve();
@@ -21995,16 +22990,31 @@ function buildWindow(
       includeNodeLocations: false,
       isXML: false,
       contentType: "text/html",
-      url: srcdoc === null ? "about:blank" : "about:srcdoc",
+      url:
+        srcdoc !== null
+          ? "about:srcdoc"
+          : isScript
+            ? url.href
+            : isBlank && target
+              ? target.href
+              : "about:blank",
       referrer: url.href,
       frameParent: window,
       frameElement: handle,
+      embedding: {
+        viewport: () => frameViewport(node),
+        preferredColorScheme: () => elementColorScheme(node).preferred,
+        path: () => [...renderingPath(), framePosition(node)],
+        scheduler: renderingScheduler,
+        initialViewport: frameViewport(node),
+      },
       frameTop: top,
       frameDepth: depth + 1,
       inheritedOrigin: documentOrigin(),
-      inheritedBase: base,
+      inheritedBase: isScript ? undefined : base,
       storageAreas: sharedAreas,
       frameClosed: releaseFrame,
+      frameAttached: () => !closed && frameStates.get(node) === state,
       frameOpened() {
         if (dispatchingLoad) muteNextLoad = true;
         if (!replacement) {
@@ -22020,14 +23030,14 @@ function buildWindow(
         if (!mute && (!hasNavigation || loader)) {
           dispatchingLoad = true;
           try {
-            handle.dispatchEvent(new Event("load"));
+            fireEvent(handle, events.trusted(new Event("load")));
           } finally {
             dispatchingLoad = false;
           }
         }
       },
     };
-    const state: FrameState = {
+    const started: FrameState = (state = {
       realm:
         srcdoc !== null
           ? createChildWindow(childOptions)
@@ -22035,18 +23045,25 @@ function buildWindow(
               hasNavigation
                 ? { ...childOptions, frameLoaded: () => {}, frameClosed: () => {} }
                 : childOptions,
-              hasNavigation && !/^javascript:/i.test(href.trimStart()) ? "navigation" : "blank",
+              hasNavigation ? "navigation" : isBlank && inserted ? "loaded" : "blank",
               sharedAreas(),
             ),
       signature,
       abort,
       complete: releaseFrame,
-    };
-    frameStates.set(node, state);
+    });
+    frameStates.set(node, started);
+    observesRendering = true;
+    renderingScheduler().requestStyleUpdate();
     const indexed = frameIndexTargets.get(node)?.deref();
-    indexed?.set(node, state);
+    indexed?.set(node, started);
     if (!deferIndex && treeRoot(node) === source) refreshFrameIndices();
+    if (isBlank && inserted) {
+      childOptions.frameLoaded?.();
+      return;
+    }
     trackFrameLoad((pendingLoadResources ??= new Set()), pending);
+    if (isScript) started.realm.runFrameScript(target);
     if (!abort || !target || !loader) {
       if (hasNavigation) complete();
       return;
@@ -22070,29 +23087,34 @@ function buildWindow(
       node.tagName,
     )
       .then(({ code, url: loadedURL, document: metadata }) => {
-        if (signal.aborted || closed || frameStates.get(node) !== state) {
+        if (signal.aborted || closed || frameStates.get(node) !== started) {
           complete();
           return;
         }
-        closeFrameRealm(state.realm);
         const { inheritedOrigin: _origin, inheritedBase: _base, ...loaded } = childOptions;
-        state.realm = createChildWindow({
+        const input: WindowInput = {
           ...loaded,
           ...metadata,
+          // The document's own scripts already reach this Window through the frame.
+          frameCreated: (realm) => (started.realm = realm),
           frameFailed,
           markup: code,
           url: loadedURL,
-        });
+        };
+        if (!started.realm.loadDocument(input)) {
+          started.realm.closeWindow();
+          started.realm = createChildWindow(input);
+        }
         if (metadata?.contentType === "image/svg+xml") {
           const svgOrigin = URL.parse(loadedURL)?.origin;
-          if (svgOrigin) state.svgOrigin = svgOrigin;
+          if (svgOrigin) started.svgOrigin = svgOrigin;
         }
       })
       .catch(frameFailed);
     function frameFailed(cause: unknown): void {
       try {
-        if (!signal.aborted && !closed && frameStates.get(node) === state) {
-          handle.dispatchEvent(new Event("error"));
+        if (!signal.aborted && !closed && frameStates.get(node) === started) {
+          fireEvent(handle, events.trusted(new Event("error")));
           options.reportResourceError?.("frame", target!.href, cause);
         }
       } finally {
@@ -22139,7 +23161,8 @@ function buildWindow(
   // radios, sheet owners, frames and scripts make it worth visiting again; the last three act only
   // in a connected tree.
   const insertionScanner = createSubtreeScanner();
-  const insertionKinds = SubtreeKind.input | SubtreeKind.sheetOwner | SubtreeKind.frameOrScript;
+  const insertionKinds =
+    SubtreeKind.input | SubtreeKind.sheetOwner | SubtreeKind.frameOrScript | SubtreeKind.meta;
   const detachedInsertionKinds = SubtreeKind.input;
   const insertionVisits: Raw.Element[] = [];
 
@@ -22303,6 +23326,7 @@ function buildWindow(
         const inline = node.attrs.length ? attribute(node, "style") : null;
         if (inline && /(?:url|image-set|var)\(/i.test(inline)) styles().captureInlineBase(node);
         if (node.tagName === "style" || node.tagName === "link") hasStyles = true;
+        if (node.tagName === "meta") pageSchemesStale = true;
         if (isFrame(node) || (scriptsEnabled && elementLocalName(node) === "script"))
           active.push(node);
       }
@@ -22334,6 +23358,8 @@ function buildWindow(
     const body = bodyRecord();
     if (!body) return;
     didBindBody = true;
+    // The parser set these attributes after earlier scripts ran, so they replace those handlers.
+    bindMarkupHandlers(body);
     wrapElement(body);
   }
 
@@ -22412,6 +23438,7 @@ function buildWindow(
     }
     didFinishInitialInput = true;
     advanceRevision({ namesChanged: !keepsEmptyNames });
+    if (url.hash) updateTargetElement();
     initializeParsedRadios();
     if (options.hasMarkupDetails) {
       if (!parsedDetailsTasksScheduled) {
@@ -22423,6 +23450,7 @@ function buildWindow(
     needsParserRadioScan = false;
     scanParsedFrames();
     didScanFrames = true;
+    startImagesIn(source);
     bindBodyHandlers();
     if (!didScanStyles && options.hasMarkupStyles && !closed) {
       didScanStyles = true;
@@ -22449,22 +23477,21 @@ function buildWindow(
         ]).then(completeLoad);
         return;
       }
-      readyState = "complete";
-      document.dispatchEvent(new Event("readystatechange"));
+      changeReadyState("complete");
       if (!current()) return;
       // Dispatch at Window with the legacy Document target.
-      window.dispatchEvent(events.trusted(new Event("load"), document));
+      fireEvent(window, events.trusted(new Event("load"), document));
       if (current() && !pageShowing && !options.detachedDocument) {
         pageShowing = true;
         const event = new PageTransitionEvent("pageshow", { bubbles: true, cancelable: true });
-        window.dispatchEvent(events.trusted(event, document));
+        fireEvent(window, events.trusted(event, document));
       }
       if (current()) options.frameLoaded?.();
     }
 
     function contentLoaded(): void {
       if (!current()) return;
-      document.dispatchEvent(new Event("DOMContentLoaded", { bubbles: true }));
+      fireEvent(document, events.trusted(new Event("DOMContentLoaded", { bubbles: true })));
       if (current()) completeLoad();
     }
 
@@ -22474,13 +23501,11 @@ function buildWindow(
         deferred?.start();
         return;
       }
-      if (readyState !== "loading") return;
       if (pendingResources?.size) {
         void Promise.allSettled(pendingResources).then(enterInteractive);
         return;
       }
-      readyState = "interactive";
-      document.dispatchEvent(new Event("readystatechange"));
+      if (readyState === "loading") changeReadyState("interactive");
       if (!current()) return;
       if (!deferred) {
         contentLoaded();
@@ -22501,6 +23526,9 @@ function buildWindow(
       frameLoadSlot = schedule;
       schedule.run = enterInteractive;
     } else {
+      // The parser is done, so a caller that just constructed the Window reads "interactive".
+      if (readyState === "loading") changeReadyState("interactive");
+      if (!current()) return;
       const tasks = (loadImmediates ??= new Set());
       const task = setImmediate(() => {
         tasks.delete(task);
@@ -22524,20 +23552,64 @@ function buildWindow(
     }
 
     function canInsert(parent: Raw.ParentNode, node: Raw.ChildNode): boolean {
-      // Reactions may give a newly created element a parent before parse5 attaches it.
-      if (node.parentNode || wouldCreateCycle(parent, node)) return false;
-      if (!isDocumentRecord(parent)) return true;
-      if (tree.isTextNode(node)) return false;
-      return !tree.isElementNode(node) || !parent.childNodes.some(tree.isElementNode);
+      if (wouldCreateCycle(parent, node)) return false;
+      if (
+        isDocumentRecord(parent) &&
+        (tree.isTextNode(node) ||
+          (tree.isElementNode(node) && parent.childNodes.some(tree.isElementNode)))
+      )
+        return false;
+      // A constructor may have given the new element a parent before parse5 attaches it.
+      if (node.parentNode) removeNodeRecord(node);
+      return true;
+    }
+
+    /** Runs a text insertion, which extends an adjacent text node or creates one. */
+    function insertingText(
+      parent: Raw.ParentNode,
+      reference: Raw.ChildNode | null,
+      run: () => void,
+    ) {
+      const index = reference ? positionOf(parent.childNodes, reference) : parent.childNodes.length;
+      const adjacent = parent.childNodes[index - 1];
+      const extended = adjacent && tree.isTextNode(adjacent) ? adjacent : undefined;
+      const oldValue = extended?.value;
+      run();
+      if (!mutationObserversActive()) return;
+      const created = parent.childNodes[index];
+      if (extended && oldValue !== undefined)
+        queueMutation({ type: "characterData", target: extended, oldValue });
+      else if (created) queueParserInsertion(created);
+    }
+
+    function queueParserInsertion(node: Raw.ChildNode): void {
+      const target = node.parentNode;
+      if (!target) return;
+      const index = positionOf(target.childNodes, node);
+      const previous = target.childNodes[index - 1];
+      const next = target.childNodes[index + 1];
+      queueMutation({
+        type: "childList",
+        target,
+        added: [node],
+        removed: [],
+        ...(previous ? { previous } : {}),
+        ...(next ? { next } : {}),
+      });
     }
 
     function createElement(
       tagName: string,
       namespace: html.NS,
       attrs: AttributeRecord[],
+      prefix?: string,
     ): Raw.Element {
       const node = adapter.createElement(tagName, namespace, attrs);
-      if (tagName === "script" && namespace === html.NS.HTML) scriptAsyncCleared.add(node);
+      if (prefix) setRawElementPrefix(node, prefix);
+      if (tagName === "script" && namespace === html.NS.HTML) {
+        scriptAsyncCleared.add(node);
+        parserScripts.set(node, source);
+      }
       if (
         !customDefinitions ||
         isInTemplate() ||
@@ -22549,7 +23621,13 @@ function buildWindow(
       node.attrs = [];
       const is = attrs.find((attr) => attr.name === "is" && !attr.namespace)?.value;
       if (is !== undefined) (customIsValues ??= new WeakMap()).set(node, is);
-      const handle = constructDocumentCustomElement(node);
+      let handle: Element;
+      parserConstructions++;
+      try {
+        handle = constructDocumentCustomElement(node);
+      } finally {
+        parserConstructions--;
+      }
       const result = element(handle);
       for (const attr of attrs)
         setAttributeValue(handle, findAttributeNS(result, attr.namespace ?? null, attr.name), attr);
@@ -22557,6 +23635,8 @@ function buildWindow(
     }
 
     function inserted(node: Raw.ChildNode): void {
+      if (tree.isElementNode(node) && node.tagName === "meta") pageSchemesStale = true;
+      if (mutationObserversActive()) queueParserInsertion(node);
       invalidateDocumentBaseIn(node);
       advanceRevision({ namesChanged: containsDocumentNames(node), changed: "structure" });
       if (hasFormLifecycleCallbacks) refreshCustomFormLifecycle([node]);
@@ -22617,7 +23697,7 @@ function buildWindow(
       insertText(parent, text) {
         parent = insertionParent(parent);
         if (!isDocumentRecord(parent)) {
-          adapter.insertText(parent, text);
+          insertingText(parent, null, () => adapter.insertText(parent, text));
           noteChange("structure");
           if (invalidateStyleSource(parent))
             advanceRevision({ namesChanged: false, idsChanged: false, changed: "text" });
@@ -22630,7 +23710,7 @@ function buildWindow(
           return;
         }
         if (!isDocumentRecord(parent) && reference.parentNode === parent) {
-          adapter.insertTextBefore(parent, text, reference);
+          insertingText(parent, reference, () => adapter.insertTextBefore(parent, text, reference));
           noteChange("structure");
           if (invalidateStyleSource(parent))
             advanceRevision({ namesChanged: false, idsChanged: false, changed: "text" });
@@ -22667,72 +23747,13 @@ function buildWindow(
       if (pending) lastDeferred = Promise.allSettled([pending]).then(() => {});
     }
 
-    if (options.isXML) {
-      const onScript = (script: Raw.Element) => {
-        advanceRevision();
-        if (attribute(script, "src") !== null) {
-          if (attribute(script, "async") !== null) {
-            trackResource(startScript(script), "load");
-            return;
-          }
-          if (attribute(script, "defer") !== null) {
-            scheduleDeferred(script);
-            return;
-          }
-        }
-        return startScript(script);
-      };
-      try {
-        const pending = parseXML({
-          document: source,
-          markup,
-          url: url.href,
-          ...(customDefinitions
-            ? { createElement: liveParserAdapter(tree, () => false).createElement }
-            : {}),
-          ...(customDefinitions || parserOptions.scriptingEnabled ? { active: parsing } : {}),
-          ...(parserOptions.scriptingEnabled ? { onScript } : {}),
-        });
-        if (pending) {
-          void pending
-            .then(() => {
-              if (parsing())
-                finishLoading(
-                  deferredStart && lastDeferred
-                    ? { start: deferredStart, done: lastDeferred }
-                    : undefined,
-                );
-            })
-            .catch((error: unknown) => {
-              if (!parsing()) return;
-              if (isXMLParseError(error)) {
-                options.reportXMLParsingError?.(error);
-                finishLoading(
-                  deferredStart && lastDeferred
-                    ? { start: deferredStart, done: lastDeferred }
-                    : undefined,
-                );
-              } else if (options.frameFailed) options.frameFailed(error);
-              else options.reportScriptError?.(error);
-            });
-          return;
-        }
-      } catch (error) {
-        if (!options.frameParent || !isXMLParseError(error)) throw error;
-        replaceChildren(source, [xmlParserError(error.message)]);
-      }
-      finishLoading(
-        deferredStart && lastDeferred ? { start: deferredStart, done: lastDeferred } : undefined,
-      );
-      return;
-    }
     let parsedFrames: Raw.Element[] | undefined;
     let parsedStylesheets: Raw.Element[] | undefined;
     const collectStylesheets =
       parserOptions.scriptingEnabled &&
       options.loadTextResource !== undefined &&
-      (!endOfInput || /<(?:link|style|script)[\t\n\f\r />]/i.test(markup));
-    const settings =
+      (!endOfInput || options.isXML || /<(?:link|style|script)[\t\n\f\r />]/i.test(markup));
+    const settings: ParserOptions<Raw.DefaultTreeAdapterMap> =
       !endOfInput || collectStylesheets || /<(?:iframe|frame)[\t\n\f\r />]/i.test(markup)
         ? {
             ...parserOptions,
@@ -22766,7 +23787,9 @@ function buildWindow(
       if (!batch) return;
       for (const node of batch) {
         if (!connected(node)) continue;
-        (parserStylesheetOwners ??= new WeakSet()).add(node);
+        // A link that only later becomes a stylesheet is no longer the parser's.
+        if (node.tagName === "style" || isStylesheetLink(node))
+          (parserStylesheetOwners ??= new WeakSet()).add(node);
         if (node.tagName === "style") styles().applyInline(node);
         else startStyle(node);
       }
@@ -22799,6 +23822,7 @@ function buildWindow(
     const liveParserSettings = { ...parserSettings, treeAdapter: parserAdapter };
 
     let asynchronousParser = false;
+    let stop: (() => void) | undefined;
     let streamEnded = endOfInput;
     function finishParsedMarkup(): void {
       if (streamEnded && stopActiveParser === stop) stopActiveParser = undefined;
@@ -22860,21 +23884,13 @@ function buildWindow(
       }
       let pending: Promise<void> | undefined;
       if (!nested && parserStylesheetBlockers()?.size && canRunScript(script)) {
-        const ready = waitForScriptStylesheets();
-        pending =
-          attribute(script, "src") !== null
-            ? startScript(script, ready, withInsertion)
-            : ready.then(() =>
-                parsing() ? startScript(script, undefined, withInsertion) : undefined,
-              );
+        pending = startScript(script, waitForScriptStylesheets(), withInsertion);
       } else if (!nested && asynchronousParser && canRunScript(script)) {
         // Once a blocking resource has yielded to the host, preserve a microtask boundary before
         // each following script. Constructors encountered during resumption can queue work here.
-        pending = Promise.resolve().then(() =>
-          parsing() ? startScript(script, undefined, withInsertion) : undefined,
-        );
+        pending = startScript(script, Promise.resolve(), withInsertion);
       } else pending = startScript(script, undefined, withInsertion);
-      if (scripts) {
+      if (scripts || options.isXML) {
         if (pending) asynchronousParser = true;
         return pending;
       }
@@ -22891,17 +23907,51 @@ function buildWindow(
           parser?.tokenizer.resume(finishParsedMarkup);
         } catch (error) {
           if (options.frameFailed) options.frameFailed(error);
-          else options.reportScriptError?.(error);
+          else options.reportScriptError?.(error, errorSummary(error));
         }
       };
       void pending.then(resume, (error: unknown) => {
-        if (options.reportScriptError) options.reportScriptError(error);
+        if (options.reportScriptError) options.reportScriptError(error, errorSummary(error));
         else
           queueMicrotask(() => {
             throw error;
           });
         resume();
       });
+    }
+
+    if (options.isXML) {
+      const scripting = parserOptions.scriptingEnabled;
+      try {
+        const pending = parseXML({
+          document: source,
+          markup,
+          url: url.href,
+          ...(customDefinitions || scripting
+            ? {
+                adapter: liveParserAdapter(settings.treeAdapter ?? tree, () => false),
+                active: parsing,
+              }
+            : {}),
+          ...(scripting ? { onScript: (script) => prepareParsedScript(script) ?? undefined } : {}),
+        });
+        if (pending) {
+          void pending.then(finishParsedMarkup).catch((error: unknown) => {
+            if (!parsing()) return;
+            if (isXMLParseError(error)) {
+              options.reportXMLParsingError?.(error);
+              finishParsedMarkup();
+            } else if (options.frameFailed) options.frameFailed(error);
+            else options.reportScriptError?.(error, errorSummary(error));
+          });
+          return;
+        }
+      } catch (error) {
+        if (!options.frameParent || !isXMLParseError(error)) throw error;
+        replaceChildren(source, [xmlParserError(error.message)]);
+      }
+      finishParsedMarkup();
+      return;
     }
 
     parsedDetailsTasksScheduled = true;
@@ -22944,7 +23994,7 @@ function buildWindow(
       handleParsedScript,
     );
     const currentParser = parser;
-    const stop = () => currentParser.tokenizer.pause();
+    stop = () => currentParser.tokenizer.pause();
     stopActiveParser = stop;
     if (parserOptions.scriptingEnabled && (!endOfInput || /<script[\t\n\f\r />]/i.test(markup))) {
       scripts = parserScriptInput(
@@ -22973,7 +24023,7 @@ function buildWindow(
         parsing,
         (error) => {
           if (options.frameFailed) options.frameFailed(error);
-          else options.reportScriptError?.(error);
+          else options.reportScriptError?.(error, errorSummary(error));
         },
       );
       const active = scripts;
@@ -23002,12 +24052,36 @@ function buildWindow(
     window,
     context,
     closeWindow,
+    loadDocument({ markup, includeNodeLocations, ...settings }: WindowInput): boolean {
+      const target = new URL(settings.url ?? blankURL);
+      if (closed || loadGeneration || settings.isXML || target.origin !== windowOrigin)
+        return false;
+      replaceChildren(source, []);
+      delete options.inheritedOrigin;
+      delete options.inheritedBase;
+      Object.assign(options, settings, inspectMarkup(markup));
+      url = target;
+      historyBinding?.reconfigure(target);
+      cachedDocumentBase = undefined;
+      parseMarkup(markup, {
+        scriptingEnabled: options.runScripts === "dangerously",
+        sourceCodeLocationInfo: includeNodeLocations,
+      });
+      return true;
+    },
+    stopWindow,
+    runFrameScript(target: URL): void {
+      const result = evaluateJavaScriptURL(target);
+      const body = bodyRecord();
+      if (typeof result === "string" && body)
+        replaceChildren(body, result ? [createRawText(result, body)] : []);
+    },
     finishLoading,
     parseMarkup,
     serialize: () =>
       options.isXML
         ? serializeXML(source.childNodes)
-        : serialize(source, customIsValues && customElementSerialization),
+        : serialize(source, htmlSerialization(scriptingEnabled)),
     reconfigure(settings: { url?: string | undefined; windowTop?: unknown }): void {
       if ("windowTop" in settings) top = settings.windowTop;
       if ("url" in settings) {

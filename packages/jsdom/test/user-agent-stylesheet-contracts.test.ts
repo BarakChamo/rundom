@@ -282,3 +282,57 @@ describe("getComputedStyle under jsdom's default stylesheet", () => {
     });
   }
 });
+
+describe("shared user-agent rule matches", () => {
+  it.each([1, 2, 3, 4])("should follow every edit those rules can see, seed %i", (seed) => {
+    // Given: the same page in both implementations, with likely shared matches between siblings
+    const page = `<!doctype html><main>${"<section><h1>a</h1><h2>b</h2><ul><li>c<ul><li>d</li></ul></li><li>e</li></ul><a>f</a><details><summary>g</summary></details><table><tr><td>h</td></tr></table><p>i</p></section>".repeat(3)}</main>`;
+    const windows = [new JSDOM(page).window, new ReferenceJSDOM(page).window];
+    const attributes: [name: string, values: string[]][] = [
+      ["hidden", ["", "until-found"]],
+      ["href", ["x"]],
+      ["dir", ["rtl", "auto", "ltr"]],
+      ["headingoffset", ["1", "2"]],
+      ["headingreset", [""]],
+      ["rules", ["all"]],
+      ["open", [""]],
+      ["class", ["one", "two"]],
+      ["id", ["same"]],
+      ["popover", ["auto"]],
+    ];
+    const properties = ["display", "font-size", "margin-top", "color", "list-style-type"];
+    let state = seed;
+    const random = (limit: number): number => {
+      state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+      return (state >>> 8) % limit;
+    };
+    const steps: string[] = [];
+    // When: random attribute writes and moves are each followed by reads of other elements
+    for (let step = 0; step < 250; step++) {
+      const [name, values] = attributes[random(attributes.length)] ?? ["id", []];
+      const value = values[random(values.length + 1)];
+      const [move, from, to, ...reads] = Array.from({ length: 8 }, () => random(1000));
+      steps.push(`${name}=${value} ${move} ${from} ${to}`);
+      const [actual, expected] = windows.map((window) => {
+        const elements = [...window.document.querySelectorAll("main, main *")];
+        const pick = (index = 0) => elements[index % elements.length];
+        const target = pick(from);
+        const parent = pick(to);
+        if (!target || !parent) throw new Error("Expected elements");
+        if ((move ?? 0) % 4 === 0 && target.parentElement && !target.contains(parent))
+          parent.append(target);
+        else if (value === undefined) target.removeAttribute(name);
+        else target.setAttribute(name, value);
+        return reads.map((index) => {
+          const element = pick(index);
+          if (!element) throw new Error("Expected an element");
+          const style = window.getComputedStyle(element);
+          return `${element.localName} ${properties.map((each) => style.getPropertyValue(each)).join()}`;
+        });
+      });
+      // Then: every read equals jsdom's
+      expect(actual, steps.slice(-3).join("\n")).toEqual(expected);
+    }
+    for (const window of windows) window.close();
+  });
+});

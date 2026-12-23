@@ -147,14 +147,15 @@ export function createMessageChannels(input: {
       this.#started = true;
       this.#native.on("message", (data: unknown) => {
         if (!this.#closed && !input.isClosed()) {
-          this.dispatchEvent(
+          events.fire(
+            this,
             events.createPostedMessage(prototypes ? rehomeClone(data, prototypes) : data),
           );
         }
       });
       this.#native.on("messageerror", () => {
         if (!this.#closed && !input.isClosed()) {
-          this.dispatchEvent(events.trusted(new events.MessageEvent("messageerror")));
+          events.fire(this, events.trusted(new events.MessageEvent("messageerror")));
         }
       });
       this.#native.unref();

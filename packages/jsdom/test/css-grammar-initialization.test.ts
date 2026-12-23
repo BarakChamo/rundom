@@ -3,6 +3,26 @@ import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";
 
 describe("CSS grammar initialization", () => {
+  it("answers the same feature query alike however often and in whatever order it is asked", () => {
+    // Given: queries that would share a key if the property and value were only joined
+    const { window } = new JSDOM();
+    const queries = [
+      ["color", "red\n"],
+      ["color\nred", ""],
+      ["width", "calc(1px + 1em)"],
+      ["width", "calc(1px + 1s)"],
+      ["--any", "thing"],
+    ] as const;
+    // When: every query is asked twice
+    const answers = [0, 1].map(() =>
+      queries.map(([property, value]) => window.CSS.supports(property, value)),
+    );
+    // Then: repeated answers equal the first ones
+    expect(answers[0]).toEqual([true, false, true, false, true]);
+    expect(answers[1]).toEqual(answers[0]);
+    window.close();
+  });
+
   it("validates legacy aliases against the canonical declaration grammar", () => {
     const { window } = new JSDOM();
     try {

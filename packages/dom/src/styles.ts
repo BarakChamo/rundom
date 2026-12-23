@@ -5,26 +5,26 @@ import {
   createDescriptorRuleParser,
   type PositionTry,
   bindCSSWrapper,
-  canonicalSelectorList,
-  selectorFeatureSupported,
+  hasUndefinedVendorPseudo,
+  parseReferenceSelectors,
+  parseScopeBoundaries,
+  serializeReferenceSelectors,
+  type ScopeSelectors,
   grammarLonghands,
   importResource,
   parseContainerConditions,
-  validPseudoSelectorList,
   type FunctionRuleData,
   type BoundRule,
   type FontFaceData,
   serializeShorthand,
   serializeDeclarationBlock,
   type ShorthandSource,
-  defaultMediaQuery,
   computedPositionArea,
   computedPseudoTarget,
   longhandDefinition,
   registeredProperty,
   specifiedDeclaration,
   orderedDeclaration,
-  specifiedMediaQuery,
   type RegisteredProperty,
 } from "./css-reference.js";
 import {
@@ -37,20 +37,21 @@ import {
 import { ownedString } from "./owned-string.js";
 import { createRequire } from "node:module";
 import { serializePhysicalBorder, isPhysicalBorder } from "./css-border-serialization.js";
-import { InlineDeclaration, parseInlineBlock } from "./inline-declaration.js";
+import { independentLonghand, InlineDeclaration, parseInlineBlock } from "./inline-declaration.js";
 import { parseSizeDeclaration } from "./css-sizing.js";
 import { inheritedProperties as inherited } from "./css-inherited.js";
 import {
   matchUserAgentRules,
   userAgentEntries,
+  userAgentAttributes,
   userAgentSiblingKey,
   type UserAgentMatches,
   isUserAgentLonghand,
   userAgentSnapshot,
-  type UserAgentSelector,
   type UserAgentSnapshot,
 } from "./css-user-agent.js";
-import { userAgentTable } from "./css-user-agent-rules.js";
+import type { ChangeDependency, ChangeEpochs } from "./change-epochs.js";
+import { stylesheetErrors } from "./css-diagnostics.js";
 import { logicalCounterparts, logicalGroups, logicalPairs } from "./css-logical.js";
 import { acceptsAnchors, anchorComponents } from "./css-anchor.js";
 import { hasContextlessPercentage, serializeCSSMath } from "./css-numeric.js";
@@ -68,13 +69,9 @@ import {
   type StyleProperty,
 } from "./css-declaration-view.js";
 type PublicDeclaration = ReturnType<ReturnType<typeof createDeclarationViews>["expose"]>;
-import {
-  hasOnlyDeclarations,
-  parseNestingStyleSheet,
-  normalizeNestingSelector,
-} from "./css-nesting.js";
+import { hasOnlyDeclarations, parseNestingStyleSheet } from "./css-nesting.js";
 import { defaultTreeAdapter as tree, html, type DefaultTreeAdapterTypes as Raw } from "parse5";
-import type { CssNode, Selector, Value, WalkOptionsNoVisit } from "css-tree";
+import type { CssNode, Value, WalkOptionsNoVisit } from "css-tree";
 import { createCSSNamespace, readSupportsCondition } from "./css-supports.js";
 import {
   functionalColorValue,
@@ -83,29 +80,59 @@ import {
   systemColor,
 } from "./css-colors.js";
 import {
-  parseSelectorList,
-  customStateIdentifier,
-  validSelectorCompounds,
-  purePseudoSelector,
-} from "./selector-syntax.js";
-import { compileSelector, compileSimpleSubject, compileTreeSelector } from "./selectors.js";
-import { queryDependsOnTreeOrFocus, queryDependsOnlyOnTree } from "./query-index.js";
+  absoluteSelectors,
+  compileDirectSelectors,
+  compileReferenceSelectors,
+  impliesAnchor,
+  neverMatchesElement,
+  referencePseudos,
+  scopeRootEntries,
+  specificityScore,
+  type ComplexSelector,
+  type SelectorEntry,
+  type SelectorEnvironment,
+} from "./selector-matcher.js";
+import { parseCanonicalSelector } from "./selector-parser.js";
+import { asciiFold, compileSimpleSubject, type StatePseudos } from "./selectors.js";
+import { focusPseudos, treePseudos } from "./query-index.js";
+import { shadowHosts } from "./shadow-trees.js";
 import { elementLocalName, xmlSpecial } from "./xml.js";
 import { createSlotTable } from "./slot-table.js";
 import { missingAliases } from "./css-aliases.js";
 import { remembered } from "./bounded-cache.js";
+import {
+  chooseColorScheme,
+  lightSchemes,
+  type ColorScheme,
+  type ColorSchemes,
+} from "./color-scheme.js";
+import { parseMediaQuery, sameMediaEnvironment, type MediaEnvironment } from "./media-query.js";
 import { iterateAsArray } from "./interface-members.js";
 
 const require = createRequire(import.meta.url);
-// State pseudo-classes whose answer changes only when a revision does, so frames may certify past
+// Pseudo-classes whose answer changes only when a revision does, so frames may certify past
 // them: pointer and history states never match, and these read only attributes (any write to
 // `disabled`, `href`, `lang`, `readonly`, `required`, `type` or `contenteditable` advances the
 // style revision), the tree, and `designMode`, which advances it too. Checkedness, values,
 // validity, `:defined`, `:target`, `:dir()`, `:open` and `:state()` change without one.
-const revisionedPseudos =
-  /:(?:hover|active|visited|link|any-link|enabled|disabled|required|optional|read-only|read-write|lang\([^()]*\))(?![\w-])/gi;
+const revisionedPseudos = new Set([
+  ...treePseudos,
+  "hover",
+  "active",
+  "visited",
+  "link",
+  "any-link",
+  "enabled",
+  "disabled",
+  "required",
+  "optional",
+  "read-only",
+  "read-write",
+  "lang",
+  "host",
+  "host-context",
+]);
 const arrayValues = Array.prototype.values;
-const setParsedOutline = Symbol();
 const setParsedDeclaration = Symbol();
 const storedPropertyValue = Symbol();
 const referenceShorthandValue = Symbol();
@@ -113,7 +140,6 @@ type Declaration = DeclarationFields &
   Iterable<string> & {
     readonly _length: number;
     [index: number]: string;
-    [setParsedOutline](value: string, priority: string, preserveImportant: boolean): void;
     [setParsedDeclaration](name: string, value: string, important: boolean): void;
   };
 type DeclarationFields = {
@@ -133,24 +159,20 @@ type DeclarationFields = {
 
 const stylesheetInstances = new WeakSet<object>();
 
-type SelectorEntry = {
-  part?: { names: string[]; local: boolean; origin: (node: Raw.Element) => boolean };
-  slot?: (node: Raw.Element, root?: Raw.ParentNode) => boolean;
-  pseudo?: { text: string; match: (node: Raw.Element, root?: Raw.ParentNode) => boolean };
-  match: (node: Raw.Element, root?: Raw.ParentNode) => boolean;
-  specificity: number;
-  hostOnly: boolean;
-  subjectKey?: string;
-  subjectType?: string;
-};
 type RuleSelection = {
   text: string;
-  entries: SelectorEntry[];
+  entries: readonly SelectorEntry[];
+  /** Parsed selectors, kept when the entries depend on more than the text. */
+  syntax?: {
+    readonly selectors: readonly ComplexSelector[];
+    readonly namespaces?: ReadonlyMap<string, string> | undefined;
+  };
+  /** A rule nested in a style rule: its entries exist only once bound to its parent's. */
   containsNesting?: boolean;
-  treeDependent?: boolean;
-  focusDependent?: boolean;
+  /** Matching changes only with a style revision, or, for `focusDependent`, with focus as well. */
+  treeDependent: boolean;
+  focusDependent: boolean;
 };
-type ParsedRuleSelection = { selection: RuleSelection; allMatchable: boolean };
 type DeclarationRule = {
   type: 1 | 5;
   selectorText?: string;
@@ -171,6 +193,7 @@ type ImportCondition = {
   resourceText?: string;
   layerName: string | null;
   supportsText: string | null;
+  scopeText?: string;
   media: string;
 };
 type GroupingRuleView = {
@@ -260,6 +283,13 @@ type ViewTransitionData = {
   readonly types: readonly string[];
   readonly cssText: string;
 };
+type FontPaletteValuesData = {
+  readonly name: string;
+  readonly fontFamily: string;
+  readonly basePalette: string;
+  readonly overrideColors: string;
+  readonly cssText: string;
+};
 type CounterStyleRule = Record<CounterDescriptor, string> & {
   readonly type: 11;
   name: string;
@@ -304,9 +334,13 @@ let calculationSources: WeakMap<object, Map<string, string>> | undefined;
 const inlineBaseReaders = new WeakMap<object, () => string>();
 let declarationBases: WeakMap<object, Map<string, string>> | undefined;
 const urlDependentValue = /(?:url|image-set|var)\(/i;
+/** A pending border or background overrides later longhands it covers, so it moves to the end. */
+function leavesPlace(name: string, value: string): boolean {
+  return (name === "background" || borderShorthands.has(name)) && /var\(/i.test(value);
+}
 const orderedStyles = new WeakMap<object, ReturnType<typeof orderedDeclaration>>();
 const logicalBoxName =
-  /^(?:(?:margin|padding|inset|border)-(?:block|inline)(?:-|$)|border-(?:start|end)-(?:start|end)-radius$)/;
+  /^(?:(?:margin|padding|inset|border|scroll-margin|scroll-padding|overflow|overflow-clip-margin|overscroll-behavior)-(?:block|inline)(?:-|$)|border-(?:start|end)-(?:start|end)-radius$|(?:min-|max-)?(?:block|inline)-size$)/;
 const computedGapRules = new WeakMap<object, SubstitutionFrame>();
 let shorthandSources: WeakMap<object, Map<string, ShorthandSource>> | undefined;
 function setShorthandSource(owner: object, child: string, value: ShorthandSource): void {
@@ -319,7 +353,8 @@ const unitlessLineHeights = new WeakMap<object, string>();
 const publicLineHeights = new WeakMap<object, string>();
 type QualifiedRule = DeclarationRule &
   GroupingRuleView & { readonly type: 1; selectorText: string };
-type NestingMode = "style" | "scope";
+/** What a nested rule is relative to; `scope-in-style` keeps the at-rule limits of style rules. */
+type NestingMode = "style" | "scope" | "scope-in-style";
 type StyleRule = (
   | MarginData
   | StartingStyleRule
@@ -329,6 +364,7 @@ type StyleRule = (
   | PropertyRule
   | FontFeatureValuesRule
   | (ViewTransitionData & { readonly type: 0 })
+  | (FontPaletteValuesData & { readonly type: 0 })
   | (FontFaceData & { readonly type: 5 })
   | (FunctionRuleData<RuleList> & { readonly type: 0 })
   | PositionTryRule
@@ -352,8 +388,6 @@ type RuleList = Iterable<StyleRule> & {
   item(index: number): StyleRule | null;
 };
 
-type Viewport = { width: number; height: number; resolution: number };
-type MediaPredicate = (viewport: Viewport) => boolean | null;
 type Rule =
   | {
       kind: "style";
@@ -363,7 +397,12 @@ type Rule =
     }
   | { kind: "nested-declarations"; view: NestedDeclarationsRule & RuleParents }
   | { kind: "declaration"; view: DeclarationRule & RuleParents; selectors: SelectorEntry[] }
-  | { kind: "import"; view: ImportRule & RuleParents; imported?: SheetRecord }
+  | {
+      kind: "import";
+      view: ImportRule & RuleParents;
+      imported?: SheetRecord;
+      scope?: ScopeSource;
+    }
   | { kind: "namespace"; view: NamespaceRule & RuleParents }
   | { kind: "keyframe"; view: KeyframeRule & RuleParents }
   | { kind: "keyframes"; view: KeyframesRule & RuleParents; rules: KeyframeEntry[] }
@@ -374,6 +413,10 @@ type Rule =
   | { kind: "font-face"; view: FontFaceData & { readonly type: 5 } & RuleParents }
   | { kind: "position-try"; view: PositionTryRule & RuleParents }
   | { kind: "view-transition"; view: ViewTransitionData & { readonly type: 0 } & RuleParents }
+  | {
+      kind: "font-palette-values";
+      view: FontPaletteValuesData & { readonly type: 0 } & RuleParents;
+    }
   | { kind: "counter-style"; view: CounterStyleRule & RuleParents }
   | {
       kind: "font-feature-values";
@@ -391,7 +434,7 @@ type Rule =
       kind: "scope";
       view: ScopeRule & RuleParents;
       rules: Rule[];
-      boundaries?: { parent: RuleSelection | undefined; value: ScopeBoundaries | null };
+      scope: ScopeSource;
     }
   | { kind: "container"; view: ContainerRule & RuleParents; rules: Rule[] }
   | { kind: "supports"; view: SupportsRule & RuleParents; rules: Rule[] };
@@ -506,13 +549,26 @@ function indexedSubjects<T>(index: SubjectIndex<T>, keys: ReadonlySet<string>): 
     .sort((a, b) => a.index - b.index)
     .map(({ value }) => value);
 }
-type ScopeBoundaries = { root: RuleSelection | undefined; limit: RuleSelection | undefined };
+/** The compiled boundaries of an `@scope` rule or a scoped `@import`; a missing start is implicit. */
+type ScopeBoundaries = {
+  start: readonly SelectorEntry[] | undefined;
+  end: readonly SelectorEntry[] | undefined;
+  treeDependent: boolean;
+};
+type ScopeSource = {
+  readonly selectors: ScopeSelectors;
+  readonly namespaces: ReadonlyMap<string, string> | undefined;
+  compiled?: {
+    parent: RuleSelection | undefined;
+    scoped: boolean;
+    quirks: boolean;
+    value: ScopeBoundaries;
+  };
+};
+/** A matched scoping root and its distance above the styled element. */
+type ScopedRoot = { root: Raw.ParentNode; proximity: number };
 type GroupOwner = {
-  parse: (
-    text: string,
-    namespaces?: Map<string, string>,
-    nesting?: NestingMode,
-  ) => Omit<SheetRecord, "sheet">;
+  parse: (text: string, namespaces?: Map<string, string>, nesting?: NestingMode) => ParsedSheet;
   namespaces: (sheet: Sheet | null) => Map<string, string> | undefined;
   nesting: (rule: object) => NestingMode | undefined;
   list: (rules: readonly Rule[]) => RuleList;
@@ -559,7 +615,7 @@ type SheetMedia = {
   appendMedium(medium: string): void;
   deleteMedium(medium: string): void;
 };
-type Sheet = {
+export type Sheet = {
   readonly type: string;
   get media(): SheetMedia;
   set media(value: string);
@@ -594,7 +650,14 @@ export function clearAdoptedStylesheets(root: Raw.ParentNode): void {
   if (state) state.values.length = 0;
 }
 
-type SheetRecord = { text: string; sheet: Sheet; rules: Rule[]; errors: string[] };
+type ParsedSheet = { text: string; rules: Rule[]; errors: string[] };
+type SheetRecord = {
+  text: string;
+  sheet: Sheet;
+  rules: Rule[];
+  /** Settles once every nested import has loaded or failed. */
+  imports?: Promise<boolean> | undefined;
+};
 
 const dimensionProperties = new Set([
   "width",
@@ -689,6 +752,27 @@ function outranks(candidate: CascadePriority, incumbent: CascadePriority): boole
   return (candidate.order ?? 0) > (incumbent.order ?? 0);
 }
 
+/** Whether the `revert`, `revert-layer` or `revert-rule` winner takes `candidate` out of the cascade. */
+function rollbackRemoves(
+  rollback: CascadePriority & { value: string },
+  candidate: CascadePriority,
+): boolean {
+  if (candidate === rollback) return true;
+  const keyword = rollback.value.toLowerCase();
+  if (keyword === "revert") return candidate.context > -1;
+  if (keyword === "revert-rule")
+    return rollback.block !== undefined && candidate.block === rollback.block;
+  if (candidate.context < 0) return false;
+  const sameContext =
+    (candidate.context === 0 || candidate.context === 3) ===
+    (rollback.context === 0 || rollback.context === 3);
+  if (!sameContext) return false;
+  if (rollback.layerIndex === Infinity) return candidate.layerIndex === Infinity;
+  // Important rollback removes the current layer and every normal/important
+  // declaration between its two levels in the cascade, including inline normals.
+  return (candidate.layerIndex ?? Infinity) >= (rollback.layerIndex ?? Infinity);
+}
+
 function physicalBorderSides(writingMode: string, rtl: boolean): readonly string[] {
   if (!writingMode || writingMode === "horizontal-tb") {
     return rtl ? ["top", "bottom", "right", "left"] : ["top", "bottom", "left", "right"];
@@ -760,6 +844,9 @@ function declarationProperties(): readonly StyleProperty[] {
             .replace(/^webkit-/, "-webkit-"),
   })));
 }
+const textDecorationLonghands = ["line", "thickness", "style", "color"].map(
+  (part) => `text-decoration-${part}`,
+);
 const deferredShorthandLonghands = new Map<string, readonly string[]>([
   ["margin", borderSides.map((side) => `margin-${side}`)],
   ["padding", borderSides.map((side) => `padding-${side}`)],
@@ -871,6 +958,18 @@ function computePositionAxis(value: string): string {
     .join(", ");
 }
 
+/** Computes a flow-relative position axis; `reversed` when its start is the right or bottom edge. */
+function computeFlowPositionAxis(value: string, reversed: boolean): string {
+  return cssLayers(value)
+    .map(([edge = "0%", offset]) => {
+      if (edge === "center") return "50%";
+      const fromEnd = edge === "end";
+      const distance = offset ?? (fromEnd || edge === "start" ? "0%" : edge);
+      return fromEnd === reversed ? distance : simplifyCSSCalculation(`calc(100% - ${distance})`);
+    })
+    .join(", ");
+}
+
 const computedInitialValues = new Map([
   ["background-color", "rgba(0, 0, 0, 0)"],
   ["display", "inline"],
@@ -927,56 +1026,6 @@ function unsetComputedValue(property: string): string | undefined {
   if (property.endsWith("-color") && (initial === "white" || initial === "black"))
     return initial === "white" ? "rgb(255, 255, 255)" : "rgb(0, 0, 0)";
   return initial;
-}
-
-function splitOutline(value: string): ReadonlyMap<string, string> | undefined {
-  const keyword = value.toLowerCase();
-  if (/^(?:initial|inherit|unset|revert(?:-layer)?)$/.test(keyword))
-    return new Map(outlineLonghands.map((name) => [name, keyword]));
-  const {
-    lexer,
-    parse,
-    generate,
-  }: Pick<typeof import("css-tree"), "parse" | "generate"> & {
-    lexer: {
-      matchProperty(
-        name: string,
-        value: CssNode,
-      ): {
-        error: unknown;
-        getTrace(node: CssNode): { type: string; name: string }[] | null;
-      };
-    };
-  } = require("./css-runtime.cjs").cssTree;
-  let syntax: CssNode;
-  try {
-    syntax = parse(value, { context: "value" });
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return;
-  }
-  if (syntax.type !== "Value") return;
-  const match = lexer.matchProperty("outline", syntax);
-  if (match.error !== null) return;
-  const components = new Map<string, string>();
-  for (const node of syntax.children) {
-    const trace = match.getTrace(node);
-    const name = outlineLonghands.find((property) =>
-      trace?.some((term) => term.type === "Property" && term.name === property),
-    );
-    if (!name) return;
-    const component = generate(node);
-    if (name === "outline-width" && Number.parseFloat(component) < 0) return;
-    components.set(name, name === "outline-width" && node.type === "Number" ? "0px" : component);
-  }
-  if (!components.has("outline-width")) components.set("outline-width", "medium");
-  if (!components.has("outline-style")) components.set("outline-style", "none");
-  if (!components.has("outline-color"))
-    components.set(
-      "outline-color",
-      components.get("outline-style") === "auto" ? "auto" : "currentcolor",
-    );
-  return components;
 }
 
 /** A CSS-wide keyword is one identifier token, including escaped spellings. */
@@ -1040,7 +1089,7 @@ function normalizeFontLineHeight(value: string): string {
 // CSSOM orders the interpolation method after the shape or direction.
 function serializeGradientImages(
   value: string,
-  context?: { currentColor: string; colorScheme: string },
+  context?: { currentColor: string; colorScheme: ColorScheme },
 ): string {
   const { resolveGradient, utils }: typeof import("@asamuzakjp/css-color") =
     require("./css-runtime.cjs").cssColor;
@@ -1081,7 +1130,7 @@ function serializeGradientImages(
             /^#|^[+.\-\d]|^(?:rgb|hsl)a?\([^)]*,/i.test(token) ||
             (/^[a-z]+$/i.test(token) &&
               token.toLowerCase() !== "currentcolor" &&
-              !systemColor(token, "normal"))
+              !systemColor(token, "light"))
           );
         });
         if (
@@ -1230,6 +1279,57 @@ function cssInput(value: unknown, replaceEscapedEOF = true): string {
     : normalized;
 }
 
+/** Trims CSS whitespace only: an identifier may end in any other space character. */
+function trimCSS(value: string): string {
+  return value.trim().length === value.length
+    ? value
+    : value.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "");
+}
+
+/** Whether a custom property's validity or stored text depends on its tokens. */
+function needsCustomGrammar(value: string): boolean {
+  if (!/[()[\]{}'"!;\\]|\/\*/.test(value)) return false;
+  if (/['"!;\\]|\/\*/.test(value) || substitutionFunction.test(value)) return true;
+  const open: string[] = [];
+  for (const [bracket] of value.matchAll(/[()[\]{}]/g)) {
+    if (bracket === "(") open.push(")");
+    else if (bracket === "[") open.push("]");
+    else if (bracket === "{") open.push("}");
+    else if (open.pop() !== bracket) return true;
+  }
+  return open.length !== 0;
+}
+
+/** The declared name behind its escapes, as CSSOM exposes it. */
+function declaredName(source: string): string {
+  if (!source.includes("\\")) return source;
+  const { ident }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
+  return ident.decode(source);
+}
+
+/** The identifier that parses back to a declared name. */
+function serializedName(name: string): string {
+  if (!name.startsWith("--") || /^[-\w\u0080-\uffff]+$/.test(name)) return name;
+  const { ident }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
+  return ident.encode(name);
+}
+
+/** Whether a declaration's source has a string or URL that a newline or stray quote ended. */
+function hasBadToken(source: string): boolean {
+  const {
+    tokenize,
+    tokenTypes,
+  }: typeof import("css-tree") & {
+    tokenTypes: { BadString: number; BadUrl: number };
+    tokenize(source: string, visit: (type: number) => void): void;
+  } = require("./css-runtime.cjs").cssTree;
+  let bad = false;
+  tokenize(source, (type) => {
+    bad ||= type === tokenTypes.BadString || type === tokenTypes.BadUrl;
+  });
+  return bad;
+}
+
 const cssNumericToken = /^[+-]?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?$/i;
 const alphaValueProperty = /^(?:(?:fill-|stroke-|flood-|stop-)?opacity|shape-image-threshold)$/;
 
@@ -1320,6 +1420,26 @@ const plainRescan = 2;
 // Longhands whose shorthand cssstyle stores without separate longhand entries.
 const unstoredLonghand = /^(?:overflow-[xy]|border-image-|background-(?:position|repeat)-[xy]$)/;
 
+// Physical border components keep cssstyle's setters, which recombine the border shorthands.
+const borderComponent = /^border-(?:top|right|bottom|left)-(?:width|style|color)$/;
+// An animation cannot animate itself; only its easing applies between keyframes.
+const keyframeExcluded = /^(?:-webkit-)?animation(?!-timing-function$)/;
+// Longhands whose lone keywords and numbers jsdom rewrites or judges differently from cssstyle.
+const grammarOwnedLonghand =
+  /^(?:counter-reset$|counter-increment$|counter-set$|(?:animation|transition)-timing-function$|grid-auto-flow$|grid-(?:column|row)-(?:start|end)$|paint-order$|color-scheme$|container-name$|grid-template-areas$|box-shadow$|vertical-align$|transform$|shape-outside$|scale$|object-position$|perspective-origin$|transform-origin$|list-style-image$|text-box-edge$|font-palette$|clip-path$|text-autospace$|text-spacing-|text-transform$|font-variation-settings$|font-synthesis-|font-family$|will-change$|content$|offset-path$|mask-|border-image-|white-space-|text-decoration-line$|position-area|row-rule-|column-rule-|view-transition-|corner-|text-box-|animation-range-|animation-delay-(?:start|end)|alignment-baseline$|zoom$|background-size$|box-shadow-offset$|break-(?:after|before)$|offset-(?:anchor|position)$|stroke-width$)/;
+const plainKeyword = /^[a-z][a-z-]*$/;
+const plainDimension = /^(?:0|(?:0|[1-9]\d{0,5})(?:\.\d{0,4}[1-9])?(?:[a-z]+|%)?)$/;
+const plainReference = /^var\(--[\w-]+\)$/i;
+/** Whether cssstyle's verdict and spelling of a lone keyword, number or reference match jsdom's. */
+function selfSerialized(name: string, value: string): boolean {
+  return (
+    (plainKeyword.test(value) && !(name === "display" && value === "flow")) ||
+    plainDimension.test(value) ||
+    plainReference.test(value) ||
+    ((name === "z-index" || name === "order") && /^-[1-9]\d{0,5}$/.test(value))
+  );
+}
+
 const flattenedCSSLonghands = new Map<string, readonly string[]>();
 function shorthandLonghands(
   name: string,
@@ -1345,12 +1465,43 @@ function shorthandLonghands(
   return result;
 }
 
+// How far cssstyle's store can answer for a block: completely, except for the parts of a shorthand
+// awaiting substitution, or not once declarations overlap in a family it cannot recombine.
+const exactBlock = 0;
+const pendingBlock = 1;
+const overlappingBlock = 2;
+type OverlapState = typeof exactBlock | typeof pendingBlock | typeof overlappingBlock;
+const recombinedFamily =
+  /^(?:border(?!-(?:collapse|spacing)$|.*radius$)|background|font|line-height$|flex|all$)/;
+
+const borderLonghands = ["width", "style", "color"].flatMap((part) =>
+  borderSides.map((side) => `border-${side}-${part}`),
+);
+const borderAxis =
+  /^border(?:-(?<side>top|right|bottom|left)(?<part>-\w+)?|-(?<component>width|style|color)|-(?<image>image).*)?$/;
+/** Whether two border names differ in grouping or importance, so their order decides the text. */
+function mixesBorderAxes(name: string, other: string, samePriority: boolean): boolean {
+  const left = borderAxis.exec(name)?.groups;
+  const right = borderAxis.exec(other)?.groups;
+  return (
+    !!left &&
+    !!right &&
+    (!samePriority ||
+      !left["side"] !== !right["side"] ||
+      !left["part"] !== !right["part"] ||
+      (left["side"] !== right["side"] && left["part"] !== right["part"]) ||
+      !left["component"] !== !right["component"] ||
+      !left["image"] !== !right["image"])
+  );
+}
+
 type DeclarationBlock = {
   values: ReadonlyMap<string, string>;
   priorities: ReadonlyMap<string, string>;
   properties: readonly string[];
   borderOrder: ReadonlyMap<string, number> | undefined;
   lastBorderOrder: number;
+  overlap: OverlapState;
 };
 
 type DeclarationViews = ReturnType<typeof createDeclarationViews>;
@@ -1370,6 +1521,8 @@ function createDeclarationInterface(key: symbol) {
     _ownerNode: object | null;
     _parentRule: object | null;
     _readonly: boolean;
+    /** Set on a computed declaration whose colors use the dark scheme. */
+    _dark?: boolean;
     _updating: boolean;
     _onChange: ((text: string) => void) | undefined;
     _setProperty(property: string, value: string, priority: string): void;
@@ -1578,11 +1731,6 @@ function createDeclarationInterface(key: symbol) {
   // A block's text is re-serialized after every write and repeats across renders; splicing a shorthand
   // into it depends only on these strings.
   const splicedBlocks = new Map<string, string>();
-  function serializeOutline(text: string, shorthand: string, priority: string): string {
-    return remembered(splicedBlocks, `o${priority}\0${shorthand}\0${text}`, 2048, () =>
-      spliceOutline(text, shorthand, priority),
-    );
-  }
   /** Replaces the block's physical border declarations with `declared` at the first one; "" when it has none. */
   function spliceBorder(text: string, declared: string): string {
     const { parse }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
@@ -1599,24 +1747,6 @@ function createDeclarationInterface(key: symbol) {
     }
     return emitted ? output.join(" ") : "";
   }
-  function spliceOutline(text: string, shorthand: string, priority: string): string {
-    const { parse }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
-    const list = parse(text, { context: "declarationList", parseValue: false, positions: true });
-    if (list.type !== "DeclarationList") return text;
-    const output: string[] = [];
-    let emitted = false;
-    for (const node of list.children) {
-      if (node.type !== "Declaration" || !node.loc) return text;
-      if (outlineProperties.has(node.property)) {
-        if (!emitted) output.push(`outline: ${shorthand}${priority ? " !important" : ""};`);
-        emitted = true;
-      } else {
-        output.push(text.slice(node.loc.start.offset, node.loc.end.offset) + ";");
-      }
-    }
-    return emitted ? output.join(" ") : text;
-  }
-
   class CSSStyleDeclaration extends Base {
     constructor(token: symbol, onChange?: (text: string) => void) {
       if (token !== key) throw new TypeError("Illegal constructor");
@@ -1726,6 +1856,7 @@ function createDeclarationInterface(key: symbol) {
         properties: Array.from({ length: this._length }, (_, index) => this[index] ?? ""),
         borderOrder: borderColorSourceOrder.get(this) && new Map(borderColorSourceOrder.get(this)),
         lastBorderOrder: this.#borderColorOrder,
+        overlap: this.#overlap,
       };
     }
 
@@ -1740,6 +1871,7 @@ function createDeclarationInterface(key: symbol) {
         this._propertyIndices.set(name, index);
       }
       this.#borderColorOrder = block.lastBorderOrder;
+      this.#overlap = block.overlap;
       if (block.borderOrder) borderColorSourceOrder.set(this, new Map(block.borderOrder));
     }
     override get cssText(): string {
@@ -1750,10 +1882,11 @@ function createDeclarationInterface(key: symbol) {
       // declaration and carry no private fields of their own.
       if (this._computed) return "";
       if (this.#serialized !== undefined) return this.#serialized;
-      const ordered = orderedStyles.get(this);
+      const ordered =
+        this.#overlap === overlappingBlock ? this.reference() : orderedStyles.get(this);
       if (ordered) return ordered.cssText;
       const plain = this.#plainBlockText();
-      let text = plain ?? super.cssText;
+      let text = plain ?? this.#dependencyText();
       const pending = shorthandSources?.get(this)?.size;
       if (pending || this.#completesShorthand()) {
         // CSSOM deliberately hides the value of a longhand with a pending shorthand.
@@ -1774,7 +1907,10 @@ function createDeclarationInterface(key: symbol) {
             ? "initial"
             : super.getPropertyValue(name);
           declarations.push(
-            name + ": " + value + (super.getPropertyPriority(name) ? " !important;" : ";"),
+            serializedName(name) +
+              ": " +
+              (value === " " ? "" : value) +
+              (super.getPropertyPriority(name) ? " !important;" : ";"),
           );
         }
         text = serializeDeclarationBlock(declarations.join(" "), shorthandSources?.get(this));
@@ -1830,12 +1966,75 @@ function createDeclarationInterface(key: symbol) {
             text = serializeDeclarationBlock(text);
         }
       }
-      if (!super.getPropertyValue("outline-width") || super.getPropertyValue("outline"))
-        return text;
-      const shorthand = this.getPropertyValue("outline");
-      return shorthand
-        ? serializeOutline(text, shorthand, this.getPropertyPriority("outline"))
-        : text;
+      return text;
+    }
+    #overlap: OverlapState = exactBlock;
+    // The block's authored text, for blocks parsed whole.
+    #source: (() => string) | undefined;
+    // While parsed declarations are stored, overlaps are only recorded.
+    #parsing = false;
+    #keyframe = false;
+    /** Limits the block to the declarations a keyframe accepts. */
+    restrictToKeyframe(): void {
+      this.#keyframe = true;
+    }
+    #rejects(name: string, important: boolean): boolean {
+      return this.#keyframe && (important || keyframeExcluded.test(name));
+    }
+    retainSource(read: () => string): void {
+      this.#source = read;
+    }
+    /** jsdom's declaration for a block cssstyle's store cannot answer for, built on first need. */
+    reference(): ReturnType<typeof orderedDeclaration> | undefined {
+      if (this._computed || this.#parsing) return undefined;
+      let ordered = orderedStyles.get(this);
+      if (ordered || this.#overlap === exactBlock) return ordered;
+      const source = this.#source;
+      if (!source) this.#overlap = exactBlock;
+      ordered = orderedDeclaration(source ? source() : this.cssText);
+      orderedStyles.set(this, ordered);
+      return ordered;
+    }
+    /** cssstyle folds four margins or paddings into one entry, which loses any order but its own. */
+    #foldsSidesOutOfOrder(name: string): boolean {
+      const [, box] = /^(margin|padding)(?:-(?:top|right|bottom|left))?$/.exec(name) ?? [];
+      if (!box) return false;
+      const sides = ["top", "right", "bottom", "left"].map((side) => `${box}-${side}`);
+      const stored = this.#storedNames();
+      const first = stored.findIndex((other) => sides.includes(other));
+      if (first < 0) return false;
+      const added = (name === box ? sides : [name]).filter((side) => !stored.includes(side));
+      stored.push(...added);
+      return (
+        sides.every((side) => stored.includes(side)) &&
+        !sides.every((side, index) => stored[first + index] === side)
+      );
+    }
+    /** The state a write of `name` leaves this block in. */
+    #overlapAfter(name: string, value: string, important: boolean): OverlapState {
+      if (this.#overlap === overlappingBlock) return overlappingBlock;
+      if (this._values.has("all") || (name === "all" && this._values.size)) return overlappingBlock;
+      if (value && this.#foldsSidesOutOfOrder(name)) return overlappingBlock;
+      if (!recombinedFamily.test(name)) return this.#overlap;
+      const written = writes(name);
+      let covered = false;
+      for (const other of this._values.keys()) {
+        if (other === name || !recombinedFamily.test(other)) continue;
+        const members = writes(other);
+        let shared = false;
+        let contained = true;
+        for (const member of members)
+          if (written.has(member)) shared = true;
+          else contained = false;
+        if (
+          !contained &&
+          (shared || mixesBorderAxes(name, other, important === this._priorities.has(other)))
+        )
+          return overlappingBlock;
+        covered ||= shared;
+      }
+      if (covered && !this._values.has(name)) return overlappingBlock;
+      return written.size > 1 && variableSyntax.test(value) ? pendingBlock : this.#overlap;
     }
     // Advances whenever the stored index list changes.
     #indexRevision = 0;
@@ -1855,6 +2054,9 @@ function createDeclarationInterface(key: symbol) {
      */
     publicNames(): readonly string[] | undefined {
       if (this._computed) return;
+      const reference = this.reference();
+      if (reference)
+        return Array.from({ length: reference.length }, (_, index) => reference.item(index));
       if (this.#publicNames?.revision === this.#indexRevision) return this.#publicNames.names;
       let names: string[] | undefined;
       for (let i = 0; i < this._length && !names; i++)
@@ -1885,6 +2087,19 @@ function createDeclarationInterface(key: symbol) {
       }
       return false;
     }
+    /** cssstyle's block text, with the custom properties it writes unescaped respelled. */
+    #dependencyText(): string {
+      let text = super.cssText;
+      for (let i = 0; i < this._length; i++) {
+        const name = this[i] ?? "";
+        if (!name.startsWith("--")) continue;
+        const value = this._values.get(name) ?? "";
+        const declared = serializedName(name);
+        if (declared !== name || value === " ")
+          text = text.replace(`${name}: ${value}`, () => `${declared}: ${value.trimStart()}`);
+      }
+      return text;
+    }
     // cssstyle's block serializer only rewrites shorthands and border declarations; a block
     // without them is its declarations in order, which skips its per-call normalization.
     // It also records in #plainRescan whether the text needs jsdom's block serializer, which
@@ -1907,7 +2122,7 @@ function createDeclarationInterface(key: symbol) {
           this.getPropertyValue(name);
         rescan ||= !!(kind & plainRescan) || value.includes("; ");
         const priority = this._priorities.get(name);
-        text += `${text ? " " : ""}${name}: ${value}${priority ? ` !${priority}` : ""};`;
+        text += `${text ? " " : ""}${serializedName(name)}: ${value === " " ? "" : value}${priority ? ` !${priority}` : ""};`;
       }
       if (rescan) rescan = blockSerializedDeclaration.test(text);
       this.#plainRescan = rescan;
@@ -1933,13 +2148,27 @@ function createDeclarationInterface(key: symbol) {
         changed(after);
       return result;
     }
+    /** Hands the block to jsdom's declaration before a write cssstyle's store cannot represent. */
+    #trackWrite(name: string, value: string, important: boolean): void {
+      if (this.#parsing || orderedStyles.has(this)) return;
+      const overlap = this.#overlapAfter(name, value, important);
+      if (overlap === overlappingBlock || (this._onChange && logicalBoxName.test(name))) {
+        if (this.#overlap !== overlappingBlock) this.#source = undefined;
+        this.#serialized = undefined;
+        this.#overlap = overlappingBlock;
+        this.reference();
+      } else if (overlap !== this.#overlap || this.#source) {
+        this.#source = undefined;
+        this.#overlap = overlap;
+      }
+    }
     override removeProperty(property: string): string {
       const owner = styleMutationOwners.get(this);
       if (owner !== mutationOperations) {
         if (!owner) throw new TypeError("Illegal invocation");
         return owner.removeProperty.call(this, property);
       }
-      const name = canonicalProperty(cssInput(property));
+      const name = canonicalProperty(cssInput(property, false));
       if (this._readonly)
         throw new this._global.DOMException(
           `Cannot remove property "${property}" from a read-only style declaration.`,
@@ -1949,6 +2178,7 @@ function createDeclarationInterface(key: symbol) {
       // Native shorthand setters remove their serialized entry while rebuilding
       // longhands. Only a public removal expands to the complete declaration.
       if (requestedStyleWrites.has(this)) return super.removeProperty(name);
+      this.#trackWrite(name, "", false);
       return this.#updateStyle(() => {
         orderedStyles.get(this)?.removeProperty(name);
         return this.#removeProperty(name);
@@ -1961,7 +2191,10 @@ function createDeclarationInterface(key: symbol) {
         owner.setText.call(this, text);
         return;
       }
-      const value = cssInput(text);
+      let value = String(text ?? "")
+        .toWellFormed()
+        .replace(/\0/g, "\uFFFD");
+      if (value.endsWith("\\")) value = value.slice(0, -1) + "\uFFFD";
       if (this._readonly) {
         throw new this._global.DOMException(
           "Cannot set cssText on a read-only style declaration.",
@@ -1971,13 +2204,18 @@ function createDeclarationInterface(key: symbol) {
       this.#serialized = undefined;
       const trackOrder =
         this._onChange &&
-        /(?:margin|inset|border|padding)-(?:block|inline|start|end)-?/i.test(value);
+        /(?:margin|inset|border|padding|overflow|overscroll-behavior)-(?:block|inline|start|end)-?|(?:block|inline)-size/i.test(
+          value,
+        );
       this.#updateStyle(() => {
         orderedStyles.delete(this);
         declarationBases?.delete(this);
         calculationSources?.delete(this);
+        this.#overlap = exactBlock;
+        this.#source = undefined;
         this.#setCSSText(value);
-        if (trackOrder) orderedStyles.set(this, orderedDeclaration(value));
+        if (trackOrder) this.#overlap = overlappingBlock;
+        if (this.#overlap !== exactBlock && !this.#keyframe) this.#source = () => value;
         // Priorities must refer to entries in the finite parsed declaration block.
         for (const name of this._priorities.keys())
           if (!this._values.has(name)) this._priorities.delete(name);
@@ -1991,10 +2229,16 @@ function createDeclarationInterface(key: symbol) {
       // Clear through the dependency, then own declaration ordering and importance.
       shorthandSources?.get(this)?.clear();
       super.cssText = "";
-      const { parse, generate }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
+      const { parse, generate, ident }: typeof import("css-tree") =
+        require("./css-runtime.cjs").cssTree;
       let list: CssNode;
+      const mayBreakString = /["'(][^]*[\n\r\f]/.test(text);
       try {
-        list = parse(text, { context: "declarationList", parseValue: false });
+        list = parse(text, {
+          context: "declarationList",
+          parseValue: false,
+          positions: mayBreakString,
+        });
       } catch (error) {
         if (!(error instanceof SyntaxError)) throw error;
         return;
@@ -2013,11 +2257,20 @@ function createDeclarationInterface(key: symbol) {
           return;
         }
         if (node.type !== "Declaration") return;
-        const name = node.property.startsWith("--")
-          ? node.property
-          : canonicalProperty(node.property.toLowerCase());
-        const value = generate(node.value).trim();
-        if (!value && name.startsWith("--") && name !== "--") {
+        if (
+          typeof node.important === "string" &&
+          ident.decode(node.important).toLowerCase() !== "important"
+        )
+          return;
+        if (node.loc && hasBadToken(text.slice(node.loc.start.offset, node.loc.end.offset + 1)))
+          return;
+        const property = declaredName(node.property);
+        const custom = property.startsWith("--");
+        const name = custom ? property : canonicalProperty(property.toLowerCase());
+        const source = trimCSS(generate(node.value));
+        const value = custom ? source : cssInput(source, false);
+        if (name === "--") return;
+        if (!value && custom) {
           if (node.important || this._priorities.get(name) !== "important")
             this._setProperty(name, " ", node.important ? "important" : "");
           return;
@@ -2029,6 +2282,16 @@ function createDeclarationInterface(key: symbol) {
     // never replaces an earlier important one, including the longhands a later shorthand covers.
     [setParsedDeclaration](name: string, value: string, important: boolean): void {
       if (!name.startsWith("--")) name = canonicalProperty(name);
+      if (this.#rejects(name, important)) return;
+      this.#overlap = this.#overlapAfter(name, value, important);
+      this.#parsing = true;
+      try {
+        this.#storeParsed(name, value, important);
+      } finally {
+        this.#parsing = false;
+      }
+    }
+    #storeParsed(name: string, value: string, important: boolean): void {
       if (unstoredLonghand.test(name)) this.#releaseStoredShorthands(name, true);
       if (!value || (!important && this._priorities.get(name) === "important")) return;
       const covered = grammarLonghands(name) ?? shorthandLonghands(name, propertyDefinitions);
@@ -2039,7 +2302,7 @@ function createDeclarationInterface(key: symbol) {
           );
       // A redeclared name moves to the end. Longhands of a stored background stay, since its
       // serialization reads that entry.
-      const background = this._values.has("background");
+      const background = this._values.has("background") && !/var\(/i.test(value);
       const moved = [name, ...covered].flatMap((child) => {
         const previous = this._values.get(child);
         return previous === undefined ||
@@ -2073,34 +2336,6 @@ function createDeclarationInterface(key: symbol) {
       super.removeProperty(name);
     }
     declare [Symbol.iterator]: () => ArrayIterator<string>;
-    [setParsedOutline](value: string, priority: string, preserveImportant: boolean): void {
-      const normalized = priority.toLowerCase();
-      if (normalized && normalized !== "important") return;
-      const pending = variableSyntax.test(value);
-      const components = pending ? undefined : splitOutline(value);
-      if (!pending && !components) return;
-      this.#serialized = undefined;
-      const changed = this._onChange;
-      const original = changed && !this._updating ? this.cssText : undefined;
-      this._onChange = undefined;
-      try {
-        if (!preserveImportant || normalized || !super.getPropertyPriority("outline"))
-          super.removeProperty("outline");
-        for (const name of outlineLonghands) {
-          if (preserveImportant && !normalized && super.getPropertyPriority(name)) continue;
-          super.removeProperty(name);
-          const component = components?.get(name);
-          if (component === undefined) continue;
-          if (name === "outline-color" && component.toLowerCase() !== "auto")
-            super.setProperty(name, component, normalized);
-          if (!super.getPropertyValue(name)) this._setProperty(name, component, normalized);
-        }
-        if (pending) this._setProperty("outline", value, normalized);
-      } finally {
-        this._onChange = changed;
-      }
-      if (original !== undefined && original !== this.cssText) changed?.(this.cssText);
-    }
     #removeProperty(property: string): string {
       this.#serialized = undefined;
       const name = property.toLowerCase();
@@ -2109,16 +2344,14 @@ function createDeclarationInterface(key: symbol) {
       const longhands =
         name === "background-repeat"
           ? ["background-repeat-x", "background-repeat-y"]
-          : name === "outline"
-            ? outlineLonghands
-            : name === "border"
-              ? // The border shorthand also resets border-image, which its setter stores.
-                [
-                  ...shorthandLonghands(name, propertyDefinitions),
-                  "border-image",
-                  ...(grammarLonghands("border-image") ?? []),
-                ]
-              : (grammarLonghands(name) ?? shorthandLonghands(name, propertyDefinitions));
+          : name === "border"
+            ? // The border shorthand also resets border-image, which its setter stores.
+              [
+                ...shorthandLonghands(name, propertyDefinitions),
+                "border-image",
+                ...(grammarLonghands("border-image") ?? []),
+              ]
+            : (grammarLonghands(name) ?? shorthandLonghands(name, propertyDefinitions));
       if (this._readonly) return super.removeProperty(property);
       if (name.startsWith("background-") && super.getPropertyValue(name))
         super.removeProperty("background");
@@ -2195,19 +2428,24 @@ function createDeclarationInterface(key: symbol) {
     }
     override getPropertyPriority(property: string): string {
       property = canonicalProperty(property);
-      const children =
-        property === "overflow" && !this._values.has(property)
-          ? ["overflow-x", "overflow-y"]
-          : isUserAgentLonghand(property)
-            ? undefined
-            : grammarLonghands(property);
-      if (children)
-        return children.every((child) => super.getPropertyPriority(child) === "important")
-          ? "important"
-          : "";
-      if (property !== "outline" || super.getPropertyValue(property))
-        return super.getPropertyPriority(property);
-      return this.getPropertyValue(property) ? super.getPropertyPriority("outline-color") : "";
+      const own = super.getPropertyPriority(property);
+      if (own || this._computed || !this._priorities.size) return own;
+      if (unstoredLonghand.test(property) && !this._values.has(property)) {
+        for (let i = 0; i < this._length; i++) {
+          const shorthand = this[i] ?? "";
+          if (this._priorities.get(shorthand) && writes(shorthand).has(property))
+            return "important";
+        }
+        return "";
+      }
+      if (this._values.has(property) || isUserAgentLonghand(property)) return "";
+      const children = mayBeReferenceShorthand(property)
+        ? (referenceShorthands().get(property)?.flat() ?? [])
+        : (grammarLonghands(property) ?? []);
+      return children.length &&
+        children.every((child) => this.getPropertyPriority(child) === "important")
+        ? "important"
+        : "";
     }
     #specifiedBackground(): string | undefined {
       const blend = super.getPropertyValue("background-blend-mode");
@@ -2262,6 +2500,8 @@ function createDeclarationInterface(key: symbol) {
           clip = read("background-clip");
         if (origin === clip) {
           output.push(origin);
+        } else if (origin === "border-box" && clip.startsWith("border-area")) {
+          output.push(clip);
         } else if (origin !== "padding-box" || clip !== "border-box") output.push(origin, clip);
         const color = read("background-color");
         if (index === count - 1 && color !== "transparent") output.push(color);
@@ -2293,6 +2533,15 @@ function createDeclarationInterface(key: symbol) {
       if (!referenceShorthands().has(property)) property = canonical;
       const members = referenceShorthands().get(property)?.flat();
       if (!members || property === "all") return "";
+      const pending = shorthandSources?.get(this);
+      if (pending?.size && members.some((member) => pending.get(member)?.pending)) {
+        // A shorthand awaiting substitution serializes only as its own authored text.
+        const source = pending.get(members[0] ?? "");
+        return source?.shorthand === property &&
+          members.every((member) => pending.get(member)?.text === source.text)
+          ? source.text
+          : "";
+      }
       let text = "";
       let important = false;
       for (const member of members) {
@@ -2331,7 +2580,7 @@ function createDeclarationInterface(key: symbol) {
       if (property === "border-image" && this._values.has(property))
         return super.getPropertyValue(property);
       const children =
-        (property === "font" && this._computed) ||
+        ((property === "font" || property === "text-decoration") && this._computed) ||
         (property === "size" && !(this instanceof CSSStyleProperties)) ||
         // A longhand of jsdom's sheet has no components; this skips loading the grammar's shorthand map.
         isUserAgentLonghand(property)
@@ -2354,27 +2603,12 @@ function createDeclarationInterface(key: symbol) {
           children,
           (child) => this.getPropertyValue(child),
           (child) => super.getPropertyPriority(child),
+          this._computed && (property === "outline" || property === "animation"),
         );
       const value = super.getPropertyValue(property);
       if (!value && !this._computed && unstoredLonghand.test(property)) {
         const expanded = this.#expandedLonghand(property);
         if (expanded) return expanded;
-      }
-      if (!value && !this._computed && /^(?:margin|inset)(?:-block|-inline)?$/.test(property)) {
-        const children = propertyDefinitions.get(property)?.longhands;
-        if (children?.length) {
-          const parts = children.map((name) => super.getPropertyValue(name));
-          const priority = super.getPropertyPriority(children[0]!);
-          if (
-            parts.every(Boolean) &&
-            children.every((name) => super.getPropertyPriority(name) === priority)
-          ) {
-            if (parts.length === 4 && parts[3] === parts[1]) parts.pop();
-            if (parts.length === 3 && parts[2] === parts[0]) parts.pop();
-            if (parts.length === 2 && parts[1] === parts[0]) parts.pop();
-            return parts.join(" ");
-          }
-        }
       }
       if (!this._computed && property === "background") {
         const background = this.#specifiedBackground();
@@ -2406,36 +2640,6 @@ function createDeclarationInterface(key: symbol) {
         /^(inherit|initial|unset|revert(?:-layer)?)(?:\s+\1)+$/.test(value)
       )
         return value.split(" ")[0] ?? "";
-      if (property === "outline" && this._computed) {
-        return serializeShorthand(
-          "outline",
-          outlineLonghands,
-          (name) => this.getPropertyValue(name),
-          () => "",
-          true,
-        );
-      }
-      if (property === "outline" && !value) {
-        const [width, style, color] = outlineLonghands.map((name) => super.getPropertyValue(name));
-        if (!width || !style || !color) return "";
-        const priority = super.getPropertyPriority("outline-color");
-        if (outlineLonghands.some((name) => super.getPropertyPriority(name) !== priority))
-          return "";
-        if (width === style && style === color) return color;
-        if (
-          [width, style, color].some((item) =>
-            /^(?:inherit|initial|unset|revert(?:-layer)?)$/.test(item),
-          )
-        )
-          return "";
-        const omitColor = style === "auto" ? color === "auto" : color === "currentcolor";
-        const omitStyle = style === "none" && color !== "auto";
-        return (
-          [omitColor ? "" : color, omitStyle ? "" : style, width === "medium" ? "" : width]
-            .filter(Boolean)
-            .join(" ") || "none"
-        );
-      }
       if (
         !this._computed &&
         !requestedStyleWrites.has(this) &&
@@ -2483,7 +2687,11 @@ function createDeclarationInterface(key: symbol) {
           if (size !== "auto") parts.push("/", size);
           if (repeat !== "repeat") parts.push(repeat);
           if (attachment !== "scroll") parts.push(attachment);
-          if (origin !== "padding-box" || clip !== "border-box") parts.push(origin);
+          if (
+            (origin !== "padding-box" || clip !== "border-box") &&
+            !(origin === "border-box" && clip?.startsWith("border-area"))
+          )
+            parts.push(origin);
           if (clip !== "border-box") parts.push(clip);
           if (index === count - 1) parts.push(this.getPropertyValue("background-color"));
           return parts.join(" ") || "none";
@@ -2493,11 +2701,15 @@ function createDeclarationInterface(key: symbol) {
         const read = (side: string) => this.getPropertyValue(`${property}-${side}`);
         return serializeBox(read("top"), read("right"), read("bottom"), read("left"));
       }
-      if (property === "font" && this._computed) {
+      if ((property === "font" || property === "text-decoration") && this._computed) {
         return serializeShorthand(
-          "font",
-          grammarLonghands("font")!,
-          (child) => this.getPropertyValue(child),
+          property,
+          property === "font" ? grammarLonghands(property)! : textDecorationLonghands,
+          (child) =>
+            // The shorthand omits a color that computes to currentcolor, whatever its used value.
+            child === "text-decoration-color"
+              ? super.getPropertyValue(child) || "currentcolor"
+              : this.getPropertyValue(child),
           () => "",
           true,
         );
@@ -2518,6 +2730,7 @@ function createDeclarationInterface(key: symbol) {
       if (borderSideShorthands.has(property) && this._computed) {
         return ["width", "style", "color"]
           .map((suffix) => this.getPropertyValue(`${property}-${suffix}`))
+          .filter((value) => value !== "none")
           .join(" ");
       }
       if (
@@ -2550,6 +2763,10 @@ function createDeclarationInterface(key: symbol) {
         const simplified = value.replace(/calc\(([+-]?(?:\d*\.)?\d+(?:%|[a-z]+))\)/gi, "$1");
         if (simplified !== value) return specifiedDeclaration(property, simplified) ?? value;
       }
+      if (property === "animation-duration" && (!value || value.includes("auto")))
+        return (super.getPropertyValue("animation-timeline") || "auto") === "auto"
+          ? (value || "auto").replaceAll("auto", "0s")
+          : value || "auto";
       if (property === "position-area" && value)
         return value === "initial" || value === "unset" ? "none" : computedPositionArea(value);
       const colorPair = logicalBorderColorShorthands.get(property);
@@ -2582,14 +2799,23 @@ function createDeclarationInterface(key: symbol) {
         return value
           ? resolveColor(value, {
               currentColor,
-              colorScheme: super.getPropertyValue("color-scheme") || "normal",
+              colorScheme: this._dark ? "dark" : "light",
             })
           : currentColor;
+      }
+      if (property === "caret-color" && value) {
+        // A computed auto inherits as auto, and each element uses its own color for it.
+        const currentColor = completedForegrounds.get(this) ?? super.getPropertyValue("color");
+        const colorScheme = this._dark ? "dark" : "light";
+        const [caret = "", text = "auto"] = value.split(/ (?![^(]*\))/);
+        const used = (part: string) =>
+          part === "auto" ? currentColor : resolveColor(part, { currentColor, colorScheme });
+        return text === "auto" ? used(caret) : `${used(caret)} ${used(text)}`;
       }
       if (value && usedColorProperties.has(property) && /currentcolor/i.test(value))
         return resolveColor(value, {
           currentColor: completedForegrounds.get(this) ?? super.getPropertyValue("color"),
-          colorScheme: super.getPropertyValue("color-scheme") || "normal",
+          colorScheme: this._dark ? "dark" : "light",
         });
       if (value) return value;
       const unset = unsetComputedValue(property);
@@ -2601,26 +2827,6 @@ function createDeclarationInterface(key: symbol) {
       }
       return completedForegrounds.get(this) ?? super.getPropertyValue("color");
     }
-    #setOutlineLonghand(name: string, value: string, priority: string): void {
-      const normalized = priority.toLowerCase();
-      if (normalized && normalized !== "important") return;
-      if (variableSyntax.test(value)) {
-        this._setProperty(name, value, normalized);
-        return;
-      }
-      const { lexer }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
-      if (lexer.matchProperty(name, value).error !== null) return;
-      if (name === "outline-width" && Number.parseFloat(value) < 0) return;
-      const keyword = value.toLowerCase();
-      if (name === "outline-color" && keyword === "auto") {
-        this._setProperty(name, keyword, normalized);
-        return;
-      }
-      // The base setter changes priority before it checks whether it accepts a value.
-      const parsed = new Base();
-      parsed.setProperty(name, value);
-      this._setProperty(name, parsed.getPropertyValue(name) || value, normalized);
-    }
     override setProperty(property: string, value: string, priority = ""): void {
       const owner = styleMutationOwners.get(this);
       if (owner !== mutationOperations) {
@@ -2628,11 +2834,16 @@ function createDeclarationInterface(key: symbol) {
         owner.setProperty.call(this, property, value, priority);
         return;
       }
-      const inputName = cssInput(property);
+      const inputName = cssInput(property, false);
       const name = inputName.startsWith("--")
         ? inputName
         : canonicalProperty(inputName.toLowerCase());
-      const text = cssInput(value, false);
+      if (inputName === "--") return;
+      // A custom property keeps its source text, line endings included.
+      const text =
+        inputName.startsWith("--") && typeof value === "string"
+          ? value.toWellFormed().replace(/\0/g, "\uFFFD")
+          : cssInput(value, false);
       const importance = cssInput(priority).toLowerCase();
       if (this._readonly)
         throw new this._global.DOMException(
@@ -2640,13 +2851,14 @@ function createDeclarationInterface(key: symbol) {
           "NoModificationAllowedError",
         );
       if (text && importance && importance !== "important") return;
-      let ordered = orderedStyles.get(this);
+      if (this.#rejects(name, importance !== "")) return;
+      const tracked = orderedStyles.has(this);
       // Frameworks rewrite whole style objects: a plain longhand already holding this exact value and
       // priority would serialize to the same block, so nothing is written or published.
       if (
         text &&
         this._onChange &&
-        !ordered &&
+        !tracked &&
         this._values.get(name) === text &&
         (this._priorities.get(name) ?? "") === importance &&
         !(plainNameKind(name) & (plainShorthand | plainGeneral)) &&
@@ -2655,42 +2867,70 @@ function createDeclarationInterface(key: symbol) {
         !calculationSources?.get(this)?.size
       )
         return;
-      if (!ordered && this._onChange && logicalBoxName.test(name)) {
-        ordered = orderedDeclaration(this.cssText);
-        orderedStyles.set(this, ordered);
-        this.#serialized = undefined;
-      }
+      if (!tracked) this.#trackWrite(name, text, importance !== "");
+      const ordered = orderedStyles.get(this);
       this.#updateStyle(() => {
         const previous = requestedStyleWrites.get(this);
+        const order = this.#storedNames();
         requestedStyleWrites.set(this, { property: name.toLowerCase(), priority: importance });
         try {
           this.#setPropertyValue(name, text, importance);
           ordered?.setProperty(name, text, importance);
+          // jsdom moves a rewritten side behind its flow-relative counterpart.
+          const written = ordered?.length ? new Set([name, ...writes(name)]) : undefined;
+          const moved = ordered && written?.has(ordered.item(ordered.length - 1));
+          if (!leavesPlace(name, text))
+            this.#restoreOrder(name, moved ? order.filter((each) => !written?.has(each)) : order);
         } finally {
           if (previous) requestedStyleWrites.set(this, previous);
           else requestedStyleWrites.delete(this);
         }
       });
     }
+    #storedNames(): string[] {
+      return Array.from({ length: this._length }, (_, index) => this[index] ?? "");
+    }
+    /** A rewritten declaration keeps its place; cssstyle's shorthand setters append theirs anew. */
+    #restoreOrder(written: string, previous: readonly string[]): void {
+      const current = this.#storedNames();
+      // cssstyle stores background under changing component names, which take its whole place.
+      const isPart = (name: string) => written === "background" && name.startsWith("background");
+      const parts = current.filter(isPart);
+      const names = new Set<string>();
+      for (const name of previous) {
+        if (!this._values.has(name)) continue;
+        if (isPart(name)) for (const part of parts) names.add(part);
+        names.add(name);
+      }
+      for (const name of current) names.add(name);
+      let index = 0;
+      for (const name of names) {
+        if (this[index] !== name) {
+          this.#indexRevision++;
+          this[index] = name;
+          this._propertyIndices.set(name, index);
+        }
+        index++;
+      }
+    }
     #setPropertyValue(property: string, value: string, priority: string): void {
-      if (
-        value.endsWith("\\") ||
-        (property.startsWith("--") &&
-          (value.includes("/*") ||
-            /['"]/u.test(value) ||
-            (/[([{]/u.test(value) && !/[)\]}]$/u.test(value))))
-      ) {
+      const custom = property.startsWith("--");
+      if (value.endsWith("\\") || (custom && needsCustomGrammar(value))) {
         const serialized = specifiedDeclaration(property, value);
         if (serialized !== undefined) this._setProperty(property, serialized, priority);
         return;
       }
-      if (property.startsWith("--") && value && /^(?:\s|\/\*[\s\S]*?\*\/)*$/.test(value)) {
-        this._setProperty(property, " ", priority);
+      if (custom && value) {
+        this._setProperty(property, trimCSS(value) || value, priority);
         return;
       }
-      if (!property.startsWith("--")) value = canonicalWideKeyword(value);
+      value = canonicalWideKeyword(value);
       if (property.toLowerCase() === "page" && value.toLowerCase() === "auto") value = "auto";
       const name = property.toLowerCase();
+      // A pending shorthand leaves none of its longhands' earlier values, and moves to the end.
+      if (this._values.has(name) && leavesPlace(name, value))
+        if (name === "background") this.#removeProperty(name);
+        else super.removeProperty(name);
       // jsdom stores overflow as its two axes, so a later axis write updates the shorthand.
       if (name === "overflow" && value && !variableSyntax.test(value)) {
         const parsed = expandedDeclaration(name, value);
@@ -2740,7 +2980,7 @@ function createDeclarationInterface(key: symbol) {
         value.includes("(") &&
         (substitutionFunction.test(value) ||
           usesTypedValueGrammar(name, value) ||
-          (!name.startsWith("--") && /var\(\s*(?:[{},)]|[^)]*\{)/i.test(value))) &&
+          (!name.startsWith("--") && /\{|var\(\s*[,)]/i.test(value))) &&
         !propertyDefinitions.get(name)?.longhands &&
         !grammarLonghands(name)
       ) {
@@ -2749,14 +2989,11 @@ function createDeclarationInterface(key: symbol) {
           this._setProperty(property, serialized, priority);
           if (
             value !== serialized &&
-            /[0-9](?:dpi|dpcm|rad|cm|mm|q|pt)\b/i.test(value) &&
-            /\d\.\d+/.test(serialized)
+            ((/[0-9](?:dpi|dpcm|rad|cm|mm|q|pt)\b/i.test(value) && /\d\.\d+/.test(serialized)) ||
+              // The grammar serializes a surplus mix share as a negative one it cannot read.
+              (/color-mix\(/i.test(value) && / -[\d.]+%/.test(serialized)))
           ) {
-            calculationSources ??= new WeakMap();
-            let source = calculationSources.get(this);
-            if (!source) calculationSources.set(this, (source = new Map()));
-            source.set(name, value);
-            this.#precisionRevision++;
+            this.#retainCalculation(name, value);
           }
         }
         return;
@@ -2770,6 +3007,7 @@ function createDeclarationInterface(key: symbol) {
       ) {
         const parsed = expandedDeclaration(name, value, priority === "important");
         if (!parsed) return;
+        if (name === "background") this.#removeProperty(name);
         for (const [child, component] of parsed.entries) {
           this._setProperty(child, component, priority);
         }
@@ -2798,7 +3036,6 @@ function createDeclarationInterface(key: symbol) {
       if (!name.startsWith("--") && value.trim() === "") {
         if (name.startsWith("background-")) super.removeProperty("background");
         if (
-          name === "outline" ||
           name === "background-repeat" ||
           grammarLonghands(name) ||
           isPhysicalBorder(name) ||
@@ -2877,6 +3114,7 @@ function createDeclarationInterface(key: symbol) {
             for (const axis of backgroundPositionAxes)
               this._setProperty(axis, value.toLowerCase(), priority);
         }
+        this._setProperty("background-blend-mode", value.toLowerCase(), priority);
         this._setProperty(name, value.toLowerCase(), priority);
         return;
       }
@@ -2898,11 +3136,8 @@ function createDeclarationInterface(key: symbol) {
         /^(?:inherit|initial|unset|revert(?:-layer)?)$/i.test(value)
       ) {
         this.#invalidatePendingBorder(name);
-        const leaves = new Set(
-          shorthandLonghands(name, propertyDefinitions).filter(
-            (child) => !propertyDefinitions.get(child)?.longhands,
-          ),
-        );
+        const written = new Set(shorthandLonghands(name, propertyDefinitions));
+        const leaves = new Set(borderLonghands.filter((child) => written.has(child)));
         if (name === "border") {
           leaves.add("border-image");
           for (const child of grammarLonghands("border-image") ?? []) leaves.add(child);
@@ -2915,7 +3150,10 @@ function createDeclarationInterface(key: symbol) {
       }
       if (
         !this._readonly &&
-        (name === "color" || name.endsWith("-color") || name === "fill" || name === "stroke") &&
+        (name === "color" ||
+          (name.endsWith("-color") && name !== "scrollbar-color") ||
+          name === "fill" ||
+          name === "stroke") &&
         propertyDefinitions.has(name) &&
         !propertyDefinitions.get(name)?.longhands
       ) {
@@ -2926,13 +3164,6 @@ function createDeclarationInterface(key: symbol) {
           this._setProperty(name, serialized, priority);
           return;
         }
-      }
-      if (!this._readonly && outlineProperties.has(name)) {
-        const text = value == null ? "" : `${value}`.trim();
-        if (!text) this.removeProperty(name);
-        else if (name === "outline") this[setParsedOutline](text, priority, this._updating);
-        else this.#setOutlineLonghand(name, text, priority);
-        return;
       }
       if (
         !this._readonly &&
@@ -3014,13 +3245,10 @@ function createDeclarationInterface(key: symbol) {
         value &&
         !property.startsWith("--") &&
         !propertyDefinitions.get(name)?.longhands &&
-        (/^(?:counter-reset$|counter-increment$|counter-set$|transition-timing-function$|grid-auto-flow$|grid-(?:column|row)-(?:start|end)$|paint-order$|color-scheme$|container-name$|grid-template-areas$|box-shadow$|vertical-align$|transform$|shape-outside$|scale$|object-position$|perspective-origin$|transform-origin$|list-style-image$|text-box-edge$|font-palette$|clip-path$|text-autospace$|text-spacing-|text-transform$|font-variation-settings$|font-synthesis-|font-family$|will-change$|content$|offset-path$|mask-|border-image-|white-space-|text-decoration-line$|position-area|row-rule-|column-rule-|view-transition-|corner-|text-box-|animation-range-|animation-delay-(?:start|end))/.test(
-          name,
-        ) ||
-          (name.startsWith("grid-template-") && value.includes("calc(")))
+        !borderComponent.test(name) &&
+        (grammarOwnedLonghand.test(name) || !selfSerialized(name, value))
       ) {
-        const serialized = specifiedDeclaration(name, value);
-        if (serialized !== undefined) this._setProperty(name, serialized, priority);
+        this.#setSpecified(name, value, priority);
         return;
       }
       if (value && !property.startsWith("--")) {
@@ -3030,16 +3258,27 @@ function createDeclarationInterface(key: symbol) {
               propertyDefinitions.has(name) && !propertyDefinitions.get(name)?.longhands
                 ? unresolvedMathValue(name, value)
                 : undefined;
-            const serialized =
-              unresolved ??
-              (!propertyDefinitions.get(name)?.longhands
-                ? specifiedDeclaration(name, value)
-                : undefined);
-            if (serialized !== undefined) this._setProperty(name, serialized, priority);
+            if (unresolved !== undefined) this._setProperty(name, unresolved, priority);
+            else this.#setSpecified(name, value, priority);
             return;
           }
         } catch (error) {
           if (!(error instanceof SyntaxError)) throw error;
+          return;
+        }
+      }
+      if (
+        value &&
+        !property.startsWith("--") &&
+        propertyDefinitions.has(name) &&
+        !propertyDefinitions.get(name)?.longhands &&
+        !borderComponent.test(name)
+      ) {
+        // Only a bare zero is ambiguous: a length prints it with its unit, a number without.
+        const text = value === "0" ? directSpecifiedValue(name, value) : value;
+        if (text !== undefined) {
+          this.#releaseStoredShorthands(name, true);
+          this._setProperty(name, text, priority);
           return;
         }
       }
@@ -3063,13 +3302,43 @@ function createDeclarationInterface(key: symbol) {
         name === "font" && typeof value === "string" ? normalizeFontLineHeight(value) : value,
         priority,
       );
+      // cssstyle resets border-image along with border, but without its importance.
+      if (name === "border" && priority && this._values.has("border-image"))
+        this._priorities.set("border-image", priority);
       if (this.#writeRevision === revision) {
         if (replacedPriorities)
           for (const [child, importance] of replacedPriorities)
             this._priorities.set(child, importance);
         if (previousPriority === undefined) this._priorities.delete(name);
         else this._priorities.set(name, previousPriority);
+        if (value && !name.startsWith("--")) this.#setSpecified(name, value, priority);
       }
+    }
+    #retainCalculation(name: string, value: string): void {
+      calculationSources ??= new WeakMap();
+      let source = calculationSources.get(this);
+      if (!source) calculationSources.set(this, (source = new Map()));
+      source.set(name, value);
+      this.#precisionRevision++;
+    }
+    /** Stores jsdom's parse of a value cssstyle would reject or keep in the author's spelling. */
+    #setSpecified(name: string, value: string, priority: string): void {
+      if (propertyDefinitions.get(name)?.longhands) {
+        const expanded = expandedDeclaration(name, value, priority === "important");
+        if (!expanded) return;
+        this.#removeProperty(name);
+        for (const [child, component] of expanded.entries)
+          this._setProperty(child, component, priority);
+        this._setProperty(name, expanded.text, priority);
+        return;
+      }
+      const serialized = specifiedDeclaration(name, value);
+      if (serialized === undefined) return;
+      this.#releaseStoredShorthands(name, true);
+      this._setProperty(name, serialized, priority);
+      // `block math` prints as `math` but computes to block outside MathML.
+      if (name === "display" && serialized === "math" && value !== serialized)
+        this.#retainCalculation(name, value.toLowerCase());
     }
   }
 
@@ -3231,7 +3500,7 @@ function createRuleInterfaces(
     text: string,
     namespaces?: Map<string, string>,
     nesting?: NestingMode,
-  ) => Omit<SheetRecord, "sheet">,
+  ) => ParsedSheet,
   Exception: typeof DOMException,
   mediaList: (text: string) => SheetMedia,
   matchesMedia: (media: SheetMedia) => boolean,
@@ -3256,6 +3525,20 @@ function createRuleInterfaces(
 ) {
   const key = Symbol();
   const listMembers = new WeakMap<CSSRuleList, readonly Rule[]>();
+
+  /** Rethrows the reference's own DOMException as this Window's. */
+  function editReference<Result>(edit: () => Result): Result {
+    try {
+      return edit();
+    } catch (error) {
+      // Its wrapper has no Error prototype in the reference's bare global.
+      if (error && typeof error === "object" && !(error instanceof Error)) {
+        const { message, name } = error as DOMException;
+        throw new Exception(message, name);
+      }
+      throw error;
+    }
+  }
 
   function members(list: CSSRuleList): readonly Rule[] {
     const entries = listMembers.get(list);
@@ -3464,6 +3747,11 @@ function createRuleInterfaces(
     get style(): PublicDeclaration {
       return exposeDeclaration(ruleDeclaration(this));
     }
+    set style(value: string) {
+      const style = ruleDeclaration(this);
+      style.cssText = `${value}`;
+      edited(style);
+    }
     get keyText(): string {
       return this.#keyText;
     }
@@ -3474,7 +3762,8 @@ function createRuleInterfaces(
       edited();
     }
     get cssText(): string {
-      return `${this.#keyText} { ${this.style.cssText} }`;
+      const text = this.style.cssText;
+      return `${this.#keyText} { ${text}${text ? " " : ""}}`;
     }
     get [Symbol.toStringTag](): string {
       return "CSSKeyframeRule";
@@ -3574,7 +3863,8 @@ function createRuleInterfaces(
       const name = reservedKeyframesName.test(state.name)
         ? string.encode(state.name)
         : ident.encode(state.name);
-      return `@keyframes ${name} { ${state.rules.map((rule) => rule.view.cssText).join(" ")} }`;
+      const body = state.rules.map((rule) => `${rule.view.cssText}\n`).join("");
+      return `@keyframes ${name} {\n${body}}`;
     }
     get [Symbol.toStringTag](): string {
       return "CSSKeyframesRule";
@@ -3638,6 +3928,32 @@ function createRuleInterfaces(
     }
     get [Symbol.toStringTag]() {
       return "CSSViewTransitionRule";
+    }
+  }
+  class CSSFontPaletteValuesRule extends CSSRule<0> {
+    #rule: FontPaletteValuesData;
+    constructor(token: symbol, parsed: BoundRule<FontPaletteValuesData>) {
+      super(token, 0);
+      this.#rule = parsed.data;
+      parsed.bind(this);
+    }
+    get name() {
+      return this.#rule.name;
+    }
+    get fontFamily() {
+      return this.#rule.fontFamily;
+    }
+    get basePalette() {
+      return this.#rule.basePalette;
+    }
+    get overrideColors() {
+      return this.#rule.overrideColors;
+    }
+    get cssText() {
+      return this.#rule.cssText;
+    }
+    get [Symbol.toStringTag]() {
+      return "CSSFontPaletteValuesRule";
     }
   }
   class CSSNamespaceRule extends CSSRule<10> implements NamespaceRule {
@@ -3714,6 +4030,7 @@ function createRuleInterfaces(
       ];
       if (this.layerName !== null)
         parts.push(this.layerName ? `layer(${this.layerName})` : "layer");
+      if (this.#condition.scopeText !== undefined) parts.push(this.#condition.scopeText);
       if (this.supportsText !== null) parts.push(`supports(${this.supportsText})`);
       if (this.media.mediaText) parts.push(this.media.mediaText);
       return parts.join(" ") + ";";
@@ -3753,18 +4070,23 @@ function createRuleInterfaces(
         if (
           ordinary.rules.length === 1 &&
           entry &&
-          !["media", "supports", "container", "scope", "layer-block"].includes(entry.kind)
+          (mode === "scope"
+            ? ["import", "namespace"].includes(entry.kind)
+            : ![
+                "media",
+                "supports",
+                "container",
+                "scope",
+                "starting-style",
+                "layer-block",
+              ].includes(entry.kind))
         )
           throw new Exception(
             "This at-rule is not allowed inside a style rule",
             "HierarchyRequestError",
           );
       }
-      const parsed = group.owner.parse(
-        text,
-        group.owner.namespaces(sheet),
-        group.owner.nesting(this),
-      );
+      const parsed = group.owner.parse(text, group.owner.namespaces(sheet), mode);
       const { rules } = parsed;
       const errors = parsed.errors.filter((message) => message !== "Colon is expected");
       const entry = rules[0];
@@ -3807,16 +4129,17 @@ function createRuleInterfaces(
   }
 
   function nestingMode(rule: object): NestingMode | undefined {
+    let isScoped = false;
     // Every parent step leaves a node in the finite, acyclic CSSOM rule tree.
     for (
       let current: object | null = rule;
       current;
       current = ruleRecord(current).parentRule ?? null
     ) {
-      if (current instanceof CSSStyleRule) return "style";
-      if (current instanceof CSSScopeRule) return "scope";
+      if (current instanceof CSSStyleRule) return isScoped ? "scope-in-style" : "style";
+      if (current instanceof CSSScopeRule) isScoped = true;
     }
-    return undefined;
+    return isScoped ? "scope" : undefined;
   }
   class CSSStyleRule extends CSSGroupingRule<1> implements DeclarationRule {
     constructor(
@@ -3953,7 +4276,8 @@ function createRuleInterfaces(
       return this.#data.cssText;
     }
     override insertRule(text: string, index = 0) {
-      const position = this.#data.insertRule(text, index);
+      if (!arguments.length) throw new TypeError("CSS rule text is required");
+      const position = editReference(() => this.#data.insertRule(text, index));
       const entry: Rule = {
         kind: "margin",
         view: new CSSMarginRule(key, this.#data.cssRules[position]!),
@@ -3965,7 +4289,7 @@ function createRuleInterfaces(
     }
     override deleteRule(index: number) {
       const position = +index >>> 0;
-      this.#data.deleteRule(position);
+      editReference(() => this.#data.deleteRule(position));
       const [removed] = this.#rules.splice(position, 1);
       if (removed) detach(removed);
       edited();
@@ -3998,12 +4322,12 @@ function createRuleInterfaces(
       return this.#data.cssRules;
     }
     override insertRule(...args: [string, number?]) {
-      const position = this.#data.insertRule(...args);
+      const position = editReference(() => this.#data.insertRule(...args));
       edited();
       return position;
     }
     override deleteRule(...args: [number]) {
-      this.#data.deleteRule(...args);
+      editReference(() => this.#data.deleteRule(...args));
       edited();
     }
     get [Symbol.toStringTag]() {
@@ -4056,11 +4380,12 @@ function createRuleInterfaces(
       return this.media.mediaText;
     }
     get matches(): boolean {
-      return matchesMedia(this.media);
+      let sheet = this.parentStyleSheet;
+      while (sheet?.parentStyleSheet) sheet = sheet.parentStyleSheet;
+      return !!sheet?.ownerNode && matchesMedia(this.media);
     }
     get cssText(): string {
-      const heading = this.conditionText ? `@media ${this.conditionText}` : "@media";
-      return groupingText(this, heading);
+      return groupingText(this, `@media ${this.conditionText}`);
     }
   }
 
@@ -4252,6 +4577,7 @@ function createRuleInterfaces(
     CSSPositionTryRule,
     descriptor,
     CSSViewTransitionRule,
+    CSSFontPaletteValuesRule,
     parseFontFace,
     parseFunction,
     CSSFunctionRule,
@@ -4313,106 +4639,43 @@ export function invalidateStyleSource(node: Raw.ParentNode): boolean {
   return true;
 }
 
-type InlineStyle = { text: string; style: Declaration; syncing: boolean };
+type InlineStyle = {
+  style: Declaration;
+  /** `written` holds more than the attribute says, such as the order of a shorthand's parts. */
+  state: "parsed" | "written" | "stale";
+  /** Whether `style` is parsing the attribute, which must not echo back to it. */
+  parsing: boolean;
+  /** The text `style` is writing to the attribute. */
+  publishing: string | undefined;
+};
 let inlineStyles: ReturnType<typeof createSlotTable<Raw.Element, InlineStyle>> | undefined;
 
 let publicInlineViews:
   | ReturnType<typeof createSlotTable<Raw.Element, PublicDeclaration>>
   | undefined;
 
-/** Updates an existing inline declaration after its content attribute changes. */
-export function syncInlineStyle(node: Raw.Element): void {
+/** Marks an existing inline declaration for parsing after its content attribute changes. */
+/** `unchanged` when the attribute was set to the text it had, which keeps the declarations and their URL bases. */
+export function syncInlineStyle(node: Raw.Element, unchanged: boolean): void {
   const entry = inlineStyles?.get(node);
   if (!entry) return;
-  const text = node.attrs.find((attr) => !attr.namespace && attr.name === "style")?.value ?? "";
-  if (entry.text === text) return;
-  entry.syncing = true;
+  // Reactions to this write may set the attribute again, so its text is claimed once.
+  if (entry.publishing === styleAttribute(node)) entry.state = "written";
+  else if (!unchanged) entry.state = "stale";
+  entry.publishing = undefined;
+}
+
+const styleAttribute = (node: Raw.Element) =>
+  node.attrs.find((attr) => !attr.namespace && attr.name === "style")?.value ?? "";
+
+function refreshInlineStyle(node: Raw.Element, entry: InlineStyle): void {
+  entry.state = "parsed";
+  entry.parsing = true;
   try {
-    entry.style.cssText = text;
-    entry.text = text;
+    entry.style.cssText = styleAttribute(node);
   } finally {
-    entry.syncing = false;
+    entry.parsing = false;
   }
-}
-
-type Specificity = { readonly ids: number; readonly classes: number; readonly types: number };
-const zeroSpecificity: Specificity = { ids: 0, classes: 0, types: 0 };
-const specificityBase = 131_072;
-
-function specificityScore(value: Specificity): number {
-  // Three clamped 17-bit components fit exactly in a Number without carrying between columns.
-  return (value.ids * specificityBase + value.classes) * specificityBase + value.types;
-}
-
-function selectorSpecificity(selector: Selector, nesting = zeroSpecificity): Specificity {
-  const result = { ids: 0, classes: 0, types: 0 };
-  // Recursive calls enter proper AST descendants; depth is bounded by the parsed token count.
-  selector.children.forEach((node) => {
-    const part = partSpecificity(node, nesting);
-    result.ids = Math.min(specificityBase - 1, result.ids + part.ids);
-    result.classes = Math.min(specificityBase - 1, result.classes + part.classes);
-    result.types = Math.min(specificityBase - 1, result.types + part.types);
-  });
-  return result;
-}
-
-function argumentSpecificity(
-  node: CssNode | null | undefined,
-  nesting = zeroSpecificity,
-): Specificity {
-  if (node?.type === "Selector") return selectorSpecificity(node, nesting);
-  if (node?.type === "Nth") return argumentSpecificity(node.selector ?? undefined, nesting);
-  if (node?.type !== "SelectorList") return zeroSpecificity;
-  let result = zeroSpecificity;
-  node.children.forEach((selector) => {
-    const candidate = argumentSpecificity(selector, nesting);
-    if (specificityScore(candidate) > specificityScore(result)) result = candidate;
-  });
-  return result;
-}
-
-const wildcardPseudo =
-  /^::(?:highlight|view-transition-(?:group(?:-children)?|image-pair|old|new))\(\*\)$/i;
-
-function partSpecificity(node: CssNode, nesting = zeroSpecificity): Specificity {
-  if (node.type === "NestingSelector") return nesting;
-  if (node.type === "IdSelector") return { ids: 1, classes: 0, types: 0 };
-  if (node.type === "ClassSelector" || node.type === "AttributeSelector")
-    return { ids: 0, classes: 1, types: 0 };
-  if (node.type === "TypeSelector")
-    return { ids: 0, classes: 0, types: node.name === "*" || node.name.endsWith("|*") ? 0 : 1 };
-  if (node.type !== "PseudoClassSelector" && node.type !== "PseudoElementSelector")
-    return zeroSpecificity;
-  const name = node.name.toLowerCase();
-  if (name === "where") return zeroSpecificity;
-  if (name === "is" || name === "not" || name === "has")
-    return argumentSpecificity(node.children?.first, nesting);
-  const hasSelectorArgument =
-    name === "host" ||
-    name === "host-context" ||
-    name === "nth-child" ||
-    name === "nth-last-child" ||
-    name === "slotted";
-  const argument = hasSelectorArgument
-    ? argumentSpecificity(node.children?.first, nesting)
-    : zeroSpecificity;
-  const isElement = node.type === "PseudoElementSelector";
-  if (
-    isElement &&
-    node.children?.first?.type === "Raw" &&
-    node.children.first.value.trim() === "*" &&
-    wildcardPseudo.test(`::${name}(*)`)
-  )
-    return zeroSpecificity;
-  return {
-    ids: argument.ids,
-    classes: Math.min(specificityBase - 1, argument.classes + (isElement ? 0 : 1)),
-    types: Math.min(specificityBase - 1, argument.types + (isElement ? 1 : 0)),
-  };
-}
-
-function specificity(selector: Selector, nesting = zeroSpecificity): number {
-  return specificityScore(selectorSpecificity(selector, nesting));
 }
 
 const maximumCachedSyntaxLength = 4096;
@@ -4469,38 +4732,11 @@ function sourceReads(record: SheetRecord): SourceReads {
   return reads;
 }
 
-let userAgentNames: readonly string[] | undefined;
-/**
- * The attribute names jsdom's default stylesheet's selectors read, lowercased. Its `:link` and
- * `:dir()` also read `href` and `dir`, which scoped style invalidation never skips anyway.
- */
-function userAgentAttributeNames(): readonly string[] {
-  if (userAgentNames) return userAgentNames;
-  const names = new Set<string>();
-  // The table's :is()/:not() nesting is finite.
-  const visit = (selectors: readonly UserAgentSelector[]): void => {
-    for (const { compounds } of selectors)
-      for (const { attributes, pseudos } of compounds) {
-        for (const [name] of attributes ?? []) names.add(name.toLowerCase());
-        for (const pseudo of pseudos ?? [])
-          if (pseudo[0] === "is" || pseudo[0] === "not") visit(pseudo[1]);
-      }
-  };
-  for (const rule of userAgentTable().rules) visit(rule.selectors);
-  return (userAgentNames = [...names]);
-}
-
-const statelessSelections = new Map<string, ParsedRuleSelection>();
-const windowSelections = new WeakMap<
-  Parameters<typeof compileSelector>[0]["statePseudos"],
-  Map<string, ParsedRuleSelection>
->();
+const statelessSelections = new Map<string, RuleSelection>();
+const windowSelections = new WeakMap<StatePseudos, Map<string, RuleSelection>>();
 // Each Window's structure counter, keyed like its selection cache, so stepped `:nth-*(An+B)` in
 // stylesheet matching reads cached sibling positions.
-const windowStructures = new WeakMap<
-  Parameters<typeof compileSelector>[0]["statePseudos"],
-  NonNullable<Parameters<typeof compileSelector>[0]["structure"]>
->();
+const windowStructures = new WeakMap<StatePseudos, NonNullable<SelectorEnvironment["structure"]>>();
 
 function rememberSyntax<T>(
   cache: Map<string, T>,
@@ -4549,955 +4785,111 @@ function parseStyleSheetSyntax(text: string, recent?: Map<string, WeakRef<CssNod
   return { ast, errors, reused: false };
 }
 
-function mediaLength(text: string): number | undefined {
-  const match = /^([+-]?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?)(px|em|rem)?$/.exec(text);
-  if (!match) return;
-  const [, amount, unit] = match;
-  const length = Number(amount);
-  if (!Number.isFinite(length) || (!unit && length !== 0)) return;
-  return length * (unit === "em" || unit === "rem" ? 16 : 1);
-}
-
-function compareMediaLength(left: number, operator: string, right: number): boolean {
-  switch (operator) {
-    case "<":
-      return left < right;
-    case "<=":
-      return left <= right;
-    case ">":
-      return left > right;
-    case ">=":
-      return left >= right;
-    case "=":
-      return left === right;
-    default:
-      return false;
-  }
-}
-
-function mediaRange(text: string): MediaPredicate | undefined {
-  const match =
-    /^\(\s*([^<=>\s]+)\s*(<=|>=|<|>|=)\s*([^<=>\s]+)(?:\s*(<=|>=|<|>)\s*([^<=>\s]+))?\s*\)$/.exec(
-      text,
-    );
-  if (!match) return;
-  const [, left = "", operator = "", middle = "", upperOperator, right] = match;
-  if (left === "width" || left === "height") {
-    const bound = mediaLength(middle);
-    if (bound !== undefined && !upperOperator)
-      return (viewport) => compareMediaLength(viewport[left], operator, bound);
-    return;
-  }
-  if (middle !== "width" && middle !== "height") return;
-  const bound = mediaLength(left);
-  if (bound === undefined) return;
-  if (!upperOperator) return (viewport) => compareMediaLength(bound, operator, viewport[middle]);
-  if (operator[0] !== upperOperator[0]) return;
-  const upper = mediaLength(right ?? "");
-  if (upper === undefined) return;
-  return (viewport) =>
-    compareMediaLength(bound, operator, viewport[middle]) &&
-    compareMediaLength(viewport[middle], upperOperator, upper);
-}
-
-function mediaResolution(text: string): number | undefined {
-  const match = /^([+-]?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?)(dppx|dpi|dpcm|x)$/i.exec(text);
-  if (!match) return;
-  const value = Number(match[1]);
-  if (!Number.isFinite(value)) return;
-  const unit = match[2]?.toLowerCase();
-  if (unit === "dpi") return value / 96;
-  if (unit === "dpcm") return (value * 2.54) / 96;
-  return value;
-}
-
-function mediaFeature(text: string): MediaPredicate {
-  const range = mediaRange(text);
-  if (range) return range;
-  const match = /^\(\s*(?:(min|max)-)?(width|height)\s*(?::\s*([^\s)]+)\s*)?\)$/.exec(text);
-  if (match) {
-    const [, bound, axis, amount] = match;
-    const dimension = axis === "width" ? "width" : "height";
-    if (amount === undefined) return (viewport) => bound === undefined && viewport[dimension] > 0;
-    const pixels = mediaLength(amount);
-    if (pixels === undefined) return () => null;
-    const operator = bound === "min" ? ">=" : bound === "max" ? "<=" : "=";
-    return (viewport) => compareMediaLength(viewport[dimension], operator, pixels);
-  }
-  const resolution =
-    /^\(\s*(?:(min|max)-)?resolution\s*(?::\s*(?:calc\(([^()]+)\)|([^()\s]+))\s*)?\)$/.exec(text);
-  if (resolution) {
-    const [, bound, calculated, dimension] = resolution;
-    const value = calculated ?? dimension;
-    if (value === undefined) return (viewport) => bound === undefined && viewport.resolution > 0;
-    const dppx = mediaResolution(value.trim());
-    if (dppx === undefined) return () => null;
-    const operator = bound === "min" ? ">=" : bound === "max" ? "<=" : "=";
-    return (viewport) => compareMediaLength(viewport.resolution, operator, dppx);
-  }
-  const ratio =
-    /^\(\s*(?:(min|max)-)?aspect-ratio\s*:\s*(\d+(?:\.\d+)?)(?:\s*\/\s*(\d+(?:\.\d+)?))?\s*\)$/.exec(
-      text,
-    );
-  if (ratio) {
-    const [, bound, numerator, denominator = "1"] = ratio;
-    const width = Number(numerator);
-    const height = Number(denominator);
-    if (!height) return () => null;
-    return (viewport) => {
-      const actual = viewport.width * height;
-      const expected = viewport.height * width;
-      if (bound === "min") return actual >= expected;
-      if (bound === "max") return actual <= expected;
-      return actual === expected;
-    };
-  }
-  const orientation = /^\(\s*orientation\s*:\s*(portrait|landscape)\s*\)$/.exec(text)?.[1];
-  if (orientation) return ({ width, height }) => width > height === (orientation === "landscape");
-  if (/^\(\s*orientation\s*\)$/.test(text)) return () => true;
-  if (/^\(\s*aspect-ratio\s*\)$/.test(text)) return ({ width, height }) => width > 0 && height > 0;
-  return () => null;
-}
-
-// css-tree's installed declarations describe its older media query AST.
-type MediaConditionNode = {
-  type: string;
-  name?: string;
-  children?: { toArray(): MediaConditionNode[] };
-};
-type MediaQueryNode = {
-  type: string;
-  mediaType: string | null;
-  modifier: string | null;
-  condition: MediaConditionNode | null;
-};
-
-function compileMediaCondition(
-  node: MediaConditionNode,
-  render: (node: MediaConditionNode) => string,
-  allowOr = true,
-): MediaPredicate | undefined {
-  if (node.type !== "Condition") return mediaFeature(render(node).toLowerCase());
-  const children = node.children?.toArray() ?? [];
-  const [first, second] = children;
-  if (!first) return;
-  if (first.type === "Identifier" && first.name?.toLowerCase() === "not") {
-    if (!second || children.length !== 2 || second.type === "Identifier") return;
-    const match = compileMediaCondition(second, render);
-    return (
-      match &&
-      ((viewport) => {
-        const value = match(viewport);
-        return value === null ? null : !value;
-      })
-    );
-  }
-
-  const operator = second?.name?.toLowerCase();
-  if (children.length > 1 && operator !== "and" && !(allowOr && operator === "or")) return;
-  const predicates: MediaPredicate[] = [];
-  for (const [index, child] of children.entries()) {
-    if (index % 2) {
-      if (child.type !== "Identifier" || child.name?.toLowerCase() !== operator) return;
-    } else {
-      if (child.type === "Identifier") return;
-      const predicate = compileMediaCondition(child, render);
-      if (!predicate) return;
-      predicates.push(predicate);
-    }
-  }
-  if (children.length % 2 === 0) return;
-  const decisive = operator === "or";
-  return (viewport) => {
-    let unknown = false;
-    for (const predicate of predicates) {
-      const value = predicate(viewport);
-      if (value === decisive) return decisive;
-      if (value === null) unknown = true;
-    }
-    return unknown ? null : !decisive;
-  };
-}
-
 type CSSTokenizer = {
   tokenTypes: Record<string, number>;
   tokenize: (text: string, token: (type: number, start: number, end: number) => void) => void;
 };
 
-function mediaQueryMembers(query: string, { tokenize, tokenTypes }: CSSTokenizer): string[] {
-  const members: string[] = [];
-  const closers: { token: number | undefined; text: string }[] = [];
-  let start = 0;
-  let hasContent = false;
-  let unclosedComment = false;
-  tokenize(query, (type, offset, end) => {
-    if (type === tokenTypes.Comment) {
-      unclosedComment = end === query.length && !query.endsWith("*/");
-      return;
-    }
-    if (type === tokenTypes.WhiteSpace) return;
-    if (type === tokenTypes.Comma && closers.length === 0) {
-      members.push(hasContent ? query.slice(start, offset).trim() : "");
-      start = end;
-      hasContent = false;
-      return;
-    }
-    hasContent = true;
-    if (type === tokenTypes.Function || type === tokenTypes.LeftParenthesis) {
-      closers.push({ token: tokenTypes.RightParenthesis, text: ")" });
-    } else if (type === tokenTypes.LeftSquareBracket) {
-      closers.push({ token: tokenTypes.RightSquareBracket, text: "]" });
-    } else if (type === tokenTypes.LeftCurlyBracket) {
-      closers.push({ token: tokenTypes.RightCurlyBracket, text: "}" });
-    } else if (type === closers.at(-1)?.token) {
-      closers.pop();
-    }
-  });
-  if (hasContent) {
-    // CSS component values implicitly close open blocks at the end of the input.
-    const closing = closers
-      .reverse()
-      .map(({ text }) => text)
-      .join("");
-    members.push(query.slice(start).trim() + (unclosedComment ? "*/" : "") + closing);
-  } else if (members.length) members.push("");
-  return members;
-}
-
-function simplifyResolutionCalculations(
-  item: CssNode,
-  css: typeof import("css-tree") & CSSTokenizer,
-): void {
-  css.walk(item, (node) => {
-    const feature = node as unknown as { type: string; name?: string; value?: CssNode };
-    if (
-      feature.type !== "Feature" ||
-      !/^(?:(?:min|max)-)?resolution$/i.test(feature.name ?? "") ||
-      feature.value?.type !== "Function" ||
-      feature.value.name.toLowerCase() !== "calc"
-    )
-      return;
-    const expression = css.generate(feature.value);
-    let normalized = "";
-    let cursor = 0;
-    css.tokenize(expression, (type, start, end) => {
-      if (type !== css.tokenTypes.Dimension) return;
-      const resolution = mediaResolution(expression.slice(start, end));
-      if (resolution === undefined) return;
-      normalized += expression.slice(cursor, start) + `${resolution}dppx`;
-      cursor = end;
-    });
-    normalized += expression.slice(cursor);
-    const { utils }: typeof import("@asamuzakjp/css-color") = require("./css-runtime.cjs").cssColor;
-    const result = utils.cssCalc(normalized);
-    const resolution = mediaResolution(result);
-    if (resolution === undefined) return;
-    const simplified = css.parse(`calc(${resolution}dppx)`, { context: "value" });
-    if (simplified.type === "Value" && simplified.children.first)
-      feature.value = simplified.children.first;
-  });
-}
-
-/** Parses a CSSOM media query and shares its evaluator with stylesheet media rules. */
-type ParsedMediaQuery = {
-  media: string;
-  queries: string[];
-  matches: (viewport: Viewport) => boolean;
-};
-// Parsing depends only on the text, and matches() reads the viewport on every call, so one
-// shared, never-mutated parse serves every MediaList, rule and matchMedia list with that text.
-const parsedMediaQueries = new Map<string, ParsedMediaQuery>();
-export function parseMediaQuery(query: string): ParsedMediaQuery {
-  const known = parsedMediaQueries.get(query);
-  if (known) return known;
-  const parsed = readMediaQuery(query);
-  if (query.length <= 1024) rememberSyntax(parsedMediaQueries, query, parsed, 256);
-  return parsed;
-}
-
-function readMediaQuery(query: string): ParsedMediaQuery {
-  const css: typeof import("css-tree") & CSSTokenizer = require("./css-runtime.cjs").cssTree;
-  const { parse, generate } = css;
-  const render = (node: MediaConditionNode) => generate(node as CssNode);
-  const predicates: MediaPredicate[] = [];
-  const serialized = mediaQueryMembers(query, css).map((member) => {
-    if (!member) return "not all";
-    const reference = member.includes("(") ? defaultMediaQuery(member) : undefined;
-    const fallback = () => {
-      if (reference?.matches !== undefined) predicates.push(() => reference.matches!);
-      return reference?.media ?? specifiedMediaQuery(member);
-    };
-    let item: CssNode;
-    try {
-      item = parse(member, { context: "mediaQuery" });
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      return fallback();
-    }
-    if (/resolution\s*:/i.test(member) && /calc\(/i.test(member))
-      simplifyResolutionCalculations(item, css);
-    const node = item as CssNode & MediaQueryNode;
-    if (node.type !== "MediaQuery") return fallback();
-    const type = node.mediaType?.toLowerCase();
-    const modifier = node.modifier?.toLowerCase();
-    node.mediaType = type ?? null;
-    node.modifier = modifier ?? null;
-    const match = node.condition && compileMediaCondition(node.condition, render, !type);
-    if ((node.condition && !match) || type === "and" || type === "or" || type === "layer")
-      return fallback();
-    const screen = !type || type === "all" || type === "screen";
-    predicates.push((viewport) => {
-      if (
-        reference?.matches !== undefined &&
-        viewport.width === 1024 &&
-        viewport.height === 768 &&
-        viewport.resolution === 1
-      )
-        return reference.matches;
-      const value = screen ? (match ? match(viewport) : true) : false;
-      return value === null ? null : value !== (modifier === "not");
-    });
-    return (
-      reference?.media ??
-      generate(item)
-        .replace(/^all and /i, "")
-        .replace(/:(?=\S)/g, ": ")
-        .replace(/\s*(<=|>=|<|>|=)\s*/g, " $1 ")
-    );
-  });
+function selectorDependencies(names: ReadonlySet<string>): {
+  treeDependent: boolean;
+  focusDependent: boolean;
+} {
+  const live = [...names].filter((name) => !name.startsWith(":") && !revisionedPseudos.has(name));
   return {
-    media: serialized.join(", "),
-    queries: serialized,
-    matches: (viewport) =>
-      !serialized.length || predicates.some((match) => match(viewport) === true),
+    treeDependent: live.length === 0,
+    focusDependent: live.every((name) => focusPseudos.has(name)),
   };
 }
 
-const legacyPseudoElements = new Set(["after", "before", "first-letter", "first-line"]);
-const simplePseudoElements = new Set([
-  ...legacyPseudoElements,
-  "file-selector-button",
-  "marker",
-  "placeholder",
-  "selection",
-  "target-text",
-  "grammar-error",
-  "spelling-error",
-  "highlight",
-]);
-const detailsContentStates = new Set(["active", "dir", "focus", "focus-within", "hover", "lang"]);
-
-function pseudoElementName(node: CssNode | undefined): string | undefined {
-  if (node?.type !== "PseudoClassSelector" && node?.type !== "PseudoElementSelector") return;
-  if (node.children !== null) return;
-  const name = node.name.toLowerCase();
-  if (legacyPseudoElements.has(name)) return name;
-  if (node.type === "PseudoElementSelector" && simplePseudoElements.has(name)) return name;
-}
-
-function detailsContentIndex(parts: CssNode[]): number {
-  return parts.findIndex(
-    (part) =>
-      part.type === "PseudoElementSelector" &&
-      part.children === null &&
-      part.name.toLowerCase() === "details-content",
-  );
-}
-
-const neverMatchesElement = () => false;
-
-function serializeSelectorPart(part: CssNode, relationalDepth = 0): string {
-  const { generate, ident, walk }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
-  return generate(part, {
-    decorator: (handlers) => ({
-      ...handlers,
-      node(node) {
-        if (node.type === "PseudoClassSelector") {
-          const name = ident.decode(node.name).toLowerCase();
-          if (name === "has") {
-            relationalDepth++;
-            handlers.node(node);
-            relationalDepth--;
-            return;
-          }
-          const list = node.children?.first;
-          if (
-            relationalDepth &&
-            (name === "is" || name === "where") &&
-            list?.type === "SelectorList"
-          ) {
-            const branches = list.children.toArray().map((branch) => {
-              let invalid = false;
-              walk(branch, (part) => {
-                if (
-                  part.type === "PseudoClassSelector" &&
-                  ident.decode(part.name).toLowerCase() === "has"
-                )
-                  invalid = true;
-              });
-              // Invalid forgiving branches remain raw tokens in CSSOM. They never
-              // acquire the canonical combinator spacing of a valid selector.
-              return invalid ? generate(branch) : serializeSelectorPart(branch, relationalDepth);
-            });
-            handlers.node({ type: "Raw", value: `:${node.name}(${branches.join(", ")})` });
-            return;
-          }
-        }
-        if (node.type === "SelectorList") {
-          handlers.node({
-            type: "Raw",
-            value: node.children
-              .toArray()
-              .map((child) => serializeSelectorPart(child, relationalDepth))
-              .join(", "),
-          });
-          return;
-        }
-        if (node.type === "Combinator" && node.name !== " ") {
-          handlers.node({ type: "Raw", value: ` ${node.name} ` });
-          return;
-        }
-        if (
-          node.type === "PseudoClassSelector" &&
-          ident.decode(node.name).toLowerCase() === "state"
-        ) {
-          let name: string;
-          try {
-            name = customStateIdentifier(node);
-          } catch (error) {
-            if (!(error instanceof SyntaxError)) throw error;
-            // Keep invalid syntax for the selector validator, which owns rule/forgiving-branch rejection.
-            handlers.node(node);
-            return;
-          }
-          handlers.node({ type: "Raw", value: `:state(${ident.encode(name)})` });
-          return;
-        }
-        if (node.type === "AttributeSelector" && node.flags) {
-          const text = generate({ ...node, flags: null });
-          handlers.node({
-            type: "Raw",
-            value: `${text.slice(0, -1)} ${ident.decode(node.flags).toLowerCase()}]`,
-          });
-        } else handlers.node(node);
-      },
-    }),
-  });
-}
-
+/** Parses a style rule's selectors, or returns undefined when they make the rule invalid. */
 function parseRuleSelection({
   text,
   isXML,
   statePseudos,
-  requireMatchable,
-  featureQuery = false,
   namespaces,
   nesting,
-  parentSelection,
-  quirks = false,
 }: {
   text: string;
   isXML: boolean;
-  /** Match ids and classes ASCII case-insensitively, as in a quirks-mode document. */
-  quirks?: boolean;
-  statePseudos: Parameters<typeof compileSelector>[0]["statePseudos"];
-  requireMatchable: boolean;
+  statePseudos: StatePseudos;
   nesting?: NestingMode | undefined;
-  parentSelection?: RuleSelection | undefined;
-  featureQuery?: boolean;
   namespaces?: ReadonlyMap<string, string> | undefined;
 }): RuleSelection | undefined {
-  const { parse, generate, walk, ident }: typeof import("css-tree") =
-    require("./css-runtime.cjs").cssTree;
-  const selectorText = normalizeNestingSelector(cssInput(text, false).trim(), nesting);
-  if (!selectorText) return;
-  if (
-    !nesting &&
-    /::(?:highlight|selection|grammar-error|spelling-error|target-text)\b/i.test(selectorText) &&
-    !validPseudoSelectorList(selectorText, namespaces)
-  )
-    return;
-  let canonicalText: string | undefined;
-  if (!nesting && (selectorText.includes(":") || selectorText.includes("\\"))) {
-    canonicalText = canonicalSelectorList(selectorText, namespaces);
-    if (canonicalText === undefined) return;
-  }
-  // State-independent functional selectors and pseudo-elements can share the
-  // same compiled matchers across Windows. Unknown or escaped pseudos stay local.
-  if (!nesting && !namespaces?.size) {
-    const pure = /::(?:slotted|part)\(/i.test(selectorText)
-      ? undefined
-      : purePseudoSelector(selectorText);
-    if (pure === null) return;
-    if (pure) {
-      const [ids, classes, types] = pure.specificity;
-      return {
-        text: canonicalText ?? pure.text,
-        entries: [
-          {
-            match: neverMatchesElement,
-            pseudo: { text: pure.text, match: () => true },
-            hostOnly: false,
-            specificity: specificityScore({ ids, classes, types }),
-          },
-        ],
-      };
-    }
-  }
-  let selections: Map<string, ParsedRuleSelection> | undefined;
-  if (
-    !featureQuery &&
-    !namespaces?.size &&
-    selectorText.length <= maximumCachedSyntaxLength &&
-    !selectorText.includes("&")
-  ) {
-    const stateless =
-      !selectorText.includes("\\") &&
-      !/:(?!:|(?:where|is|not|has|before|after)(?![\w-]))/i.test(selectorText);
-    if (stateless) {
-      selections = statelessSelections;
-    } else {
-      selections = windowSelections.get(statePseudos);
-      if (!selections) {
-        selections = new Map();
-        windowSelections.set(statePseudos, selections);
-      }
-    }
-  }
-  const cacheKey = `${isXML}:${quirks}:${selectorText}`;
-  const cached = selections?.get(cacheKey);
-  if (cached) return !requireMatchable || cached.allMatchable ? cached.selection : undefined;
+  const source = trimCSS(cssInput(text, false));
+  if (!source) return;
+  const isPlain = !nesting && !namespaces?.size;
   // A single unescaped class or ID is already in CSSOM serialization form.
-  const simple = !namespaces?.size && !quirks && compileSimpleSubject(selectorText);
-  if (simple) {
-    const selection = {
-      text: selectorText,
+  const simple = isPlain && compileSimpleSubject(source);
+  if (simple)
+    return {
+      text: source,
       treeDependent: true,
+      focusDependent: true,
       entries: [
         {
           match: simple,
-          hostOnly: false,
-          subjectKey: selectorText,
-          specificity: selectorText.startsWith("#") ? specificityBase ** 2 : specificityBase,
+          host: false,
+          subjectKey: asciiFold(source),
+          specificity: specificityScore(source.startsWith("#") ? [1, 0, 0] : [0, 1, 0]),
         },
       ],
     };
-    return selection;
+  // Selectors that read no Window state share their compiled matchers across Windows.
+  const isStateless =
+    !source.includes("\\") && !/:(?!:|(?:where|is|not|has|before|after)(?![\w-]))/i.test(source);
+  let selections: Map<string, RuleSelection> | undefined;
+  if (!namespaces?.size && source.length <= maximumCachedSyntaxLength) {
+    selections = isStateless ? statelessSelections : windowSelections.get(statePseudos);
+    if (!selections) windowSelections.set(statePseudos, (selections = new Map()));
   }
-  let prelude: CssNode;
-  try {
-    prelude = featureQuery
-      ? parse(selectorText, { context: "selectorList" })
-      : parseSelectorList(selectorText);
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return;
-  }
-  if (prelude.type !== "SelectorList" || (featureQuery && prelude.children.size !== 1)) return;
-  let invalidCompound = false;
-  walk(prelude, {
-    visit: "Selector",
-    enter(selector) {
-      if (!validSelectorCompounds(selector)) invalidCompound = true;
-    },
-  });
-  if (invalidCompound) return;
-  if (featureQuery) {
-    let logicalDepth = 0;
-    let invalid = false;
-    const logical = (node: CssNode) =>
-      node.type === "PseudoClassSelector" &&
-      /^(?:is|where|has|not)$/.test(ident.decode(node.name).toLowerCase());
-    walk(prelude, {
-      enter(node: CssNode) {
-        if (logical(node)) logicalDepth++;
-        if (
-          logicalDepth &&
-          (node.type === "PseudoElementSelector" ||
-            (node.type === "PseudoClassSelector" &&
-              legacyPseudoElements.has(ident.decode(node.name).toLowerCase())))
-        )
-          invalid = true;
-      },
-      leave(node: CssNode) {
-        if (logical(node)) logicalDepth--;
-      },
-    });
-    if (invalid) return;
-  }
-  let containsNesting = false;
-  walk(prelude, {
-    enter(node: CssNode) {
-      if (node.type === "NestingSelector") containsNesting = true;
-    },
-  });
-  let nestingScore = 0;
-  for (const entry of parentSelection?.entries ?? [])
-    nestingScore = Math.max(nestingScore, entry.specificity);
-  const nestingSpecificity = {
-    ids: Math.floor(nestingScore / specificityBase / specificityBase),
-    classes: Math.floor(nestingScore / specificityBase) % specificityBase,
-    types: nestingScore % specificityBase,
-  };
-  let alias = "run-dom-css-nesting";
-  const decodedSelector = ident.decode(selectorText).toLowerCase();
-  // Each collision adds a character, bounded by the finite authored selector's length.
-  while (decodedSelector.includes(alias) || Object.hasOwn(statePseudos, alias)) alias += "-";
-  function matcherSource(selector: CssNode): string {
-    if (!containsNesting) return generate(selector);
-    return generate(selector, {
-      decorator: (handlers) => ({
-        ...handlers,
-        node(node) {
-          if (node.type === "NestingSelector")
-            handlers.node({ type: "Raw", value: parentSelection ? `:${alias}` : ":where(:scope)" });
-          else handlers.node(node);
-        },
-      }),
-    });
-  }
-  const structure =
-    selections === statelessSelections ? undefined : windowStructures.get(statePseudos);
-  const compileOptions = {
+  const cacheKey = `${isXML}:${nesting ?? ""}:${source}`;
+  const cached = selections?.get(cacheKey);
+  if (cached) return cached;
+  const environment: SelectorEnvironment = {
     isXML,
-    statePseudos: selections === statelessSelections ? {} : statePseudos,
-    strictSyntax: featureQuery,
     namespaces,
-    quirks,
-    ...(structure && { structure }),
+    statePseudos: isStateless ? {} : statePseudos,
+    structure: isStateless ? undefined : windowStructures.get(statePseudos),
   };
-  const selectors: SelectorEntry[] = [];
-  const serializedSelectors: string[] = [];
-  let treeOnly = true;
-  prelude.children.forEach((selector) => {
-    if (selector.type !== "Selector") return;
-    const parts = selector.children.toArray();
-    const partIndex = parts.findIndex(
-      (n) => n.type === "PseudoElementSelector" && n.name.toLowerCase() === "part",
-    );
-    if (partIndex !== -1) {
-      const part = parts[partIndex];
-      if (part?.type !== "PseudoElementSelector" || !part.children?.first) return;
-      const syntax = parse(generate(part.children.first), { context: "value" });
-      if (
-        syntax.type !== "Value" ||
-        syntax.children.isEmpty ||
-        syntax.children.some((n) => n.type !== "Identifier")
-      )
-        return;
-      const names = syntax.children
-        .toArray()
-        .map((n) => ident.decode((n as { name: string }).name));
-      const head = parts.slice(0, partIndex);
-      if (head.some((n) => n.type === "PseudoElementSelector")) return;
-      const single = head.length === 1 ? head[0] : undefined;
-      const host =
-        single?.type === "PseudoClassSelector" && single.name.toLowerCase() === "host"
-          ? single
-          : undefined;
-      const nested =
-        single?.type === "NestingSelector" && parentSelection?.entries.some((e) => e.hostOnly);
-      const from = host
-        ? host.children?.first
-          ? generate(host.children.first)
-          : "*"
-        : head.map((n) => generate(n)).join("") || "*";
-      const origin = nested
-        ? (node: Raw.Element) => parentSelection!.entries.some((e) => e.hostOnly && e.match(node))
-        : compileSelector({ selector: from, ...compileOptions });
-      const suffix = parts.slice(partIndex + 1);
-      const last = suffix.at(-1);
-      const pseudo =
-        last?.type === "PseudoElementSelector" ? computedPseudoTarget(generate(last)) : undefined;
-      if (pseudo) suffix.pop();
-      if (suffix.some((n) => n.type !== "PseudoClassSelector")) return;
-      const match = compileSelector({
-        selector:
-          "*" +
-          suffix
-            .map((n) =>
-              generate(n, {
-                decorator: (handlers) => ({
-                  ...handlers,
-                  node(child) {
-                    if (
-                      child.type === "PseudoClassSelector" &&
-                      /^(?:empty|root|scope|has|host|host-context|(?:first|last|only|nth|nth-last)-(?:child|of-type))$/i.test(
-                        ident.decode(child.name),
-                      )
-                    )
-                      handlers.node({ type: "Raw", value: ":not(*)" });
-                    else handlers.node(child);
-                  },
-                }),
-              }),
-            )
-            .join(""),
-        ...compileOptions,
-      });
-      selectors.push({
-        part: { names, local: !!host || !!nested, origin },
-        match: pseudo ? neverMatchesElement : match,
-        ...(pseudo && { pseudo: { text: pseudo, match } }),
-        specificity: specificity(selector, nestingSpecificity),
-        hostOnly: false,
-      });
-      serializedSelectors.push(serializeSelectorPart(selector));
-      treeOnly = false;
-      return;
-    }
-    const slotIndex = parts.findIndex(
-      (n) => n.type === "PseudoElementSelector" && n.name.toLowerCase() === "slotted",
-    );
-    const slotted = parts[slotIndex];
-    if (slotted?.type === "PseudoElementSelector") {
-      const suffix = parts.slice(slotIndex + 1);
-      const pseudo =
-        suffix.length === 1 && suffix[0]?.type === "PseudoElementSelector"
-          ? computedPseudoTarget(generate(suffix[0]))
-          : undefined;
-      if (suffix.length && !pseudo) return;
-      const argument = slotted.children?.first;
-      if (
-        argument?.type !== "Selector" ||
-        slotted.children?.size !== 1 ||
-        argument.children.some(
-          (part) => part.type === "Combinator" || part.type === "PseudoElementSelector",
-        )
-      )
-        return;
-      try {
-        const origin = parts
-          .slice(0, slotIndex)
-          .map((part) => generate(part))
-          .join("");
-        const match = compileSelector({ selector: generate(argument), ...compileOptions });
-        const slot = compileSelector({ selector: origin || "*", ...compileOptions });
-        selectors.push({
-          match: pseudo ? neverMatchesElement : match,
-          ...(pseudo && { pseudo: { text: pseudo, match } }),
-          slot,
-          hostOnly: true,
-          specificity: specificity(selector, nestingSpecificity),
-        });
-        serializedSelectors.push(serializeSelectorPart(selector));
-        treeOnly = false;
-      } catch (error) {
-        if (!(error instanceof SyntaxError)) throw error;
-      }
-      return;
-    }
-    const detailsIndex = detailsContentIndex(parts);
-    const tail = parts.at(-1);
-    const trailingPseudo =
-      pseudoElementName(tail) ??
-      (tail?.type === "PseudoElementSelector"
-        ? (wildcardPseudo.test(generate(tail))
-            ? generate(tail).toLowerCase()
-            : computedPseudoTarget(generate(tail))
-          )?.slice(2)
-        : undefined);
-    let pseudoText = "";
-    let detailsStates = "";
-    let validPseudo = true;
-    if (detailsIndex !== -1) {
-      const suffix = parts.splice(detailsIndex).slice(1);
-      pseudoText = "::details-content";
-      for (const [index, part] of suffix.entries()) {
-        const child = pseudoElementName(part);
-        if (child && legacyPseudoElements.has(child) && index === suffix.length - 1) {
-          pseudoText += `::${child}`;
-        } else if (
-          part.type === "PseudoClassSelector" &&
-          detailsContentStates.has(part.name.toLowerCase())
-        ) {
-          const state = generate(part);
-          pseudoText += state;
-          detailsStates += state;
-        } else {
-          pseudoText += generate(part);
-          validPseudo = false;
-        }
-      }
-    } else if (trailingPseudo) {
-      parts.pop();
-      pseudoText = `::${trailingPseudo}`;
-      if (trailingPseudo === "marker") {
-        const parent = pseudoElementName(parts.at(-1));
-        if (parent === "before" || parent === "after") {
-          parts.pop();
-          pseudoText = `::${parent}::marker`;
-        }
-      }
-    }
-    let serialized = parts
-      .map((part, index) => {
-        if (part.type === "TypeSelector") {
-          const separator = part.name.indexOf("|");
-          const prefix = separator < 0 ? undefined : part.name.slice(0, separator);
-          const local = part.name.slice(separator + 1);
-          const hasDefault = namespaces?.has("") === true;
-          const redundant =
-            prefix === undefined ||
-            (prefix === "*"
-              ? !hasDefault
-              : !!prefix &&
-                namespaces?.has(prefix) &&
-                namespaces.get(prefix) === namespaces.get(""));
-          if (redundant) {
-            const next = parts[index + 1];
-            if (local === "*" && (next ? next.type !== "Combinator" : !!pseudoText)) return "";
-            return generate({ ...part, name: local });
-          }
-        }
-        if (part.type === "AttributeSelector" && part.name.name.startsWith("|"))
-          return generate({ ...part, name: { ...part.name, name: part.name.name.slice(1) } });
-        const text = serializeSelectorPart(part);
-        return text;
-      })
-      .join("");
-    serializedSelectors.push((serialized + pseudoText).trim());
-    if (!validPseudo) return;
-    try {
-      if (pseudoText) {
-        // Validate the originating selector while keeping pseudo-elements out of element matching.
-        const origin = parts.map((part) => generate(part)).join("");
-        const subject = parts.at(-1)?.type === "Combinator" ? `${origin}*` : origin || "*";
-        const originMatches = compileSelector({ selector: subject, ...compileOptions });
-        if (detailsStates) compileSelector({ selector: `*${detailsStates}`, ...compileOptions });
-        selectors.push({
-          match: neverMatchesElement,
-          pseudo: { text: pseudoText, match: originMatches },
-          specificity: specificity(selector, nestingSpecificity),
-          hostOnly: false,
-        });
-        return;
-      }
-      const host = selector.children.first;
-      if (host?.type === "PseudoClassSelector" && host.name.toLowerCase() === "host") {
-        treeOnly = false;
-        if (selector.children.size !== 1) return;
-        const argument = host.children?.first;
-        if (
-          host.children &&
-          (host.children.size !== 1 ||
-            argument?.type !== "Selector" ||
-            argument.children.some((part) => part.type === "Combinator"))
-        )
-          return;
-        const match =
-          argument?.type === "Selector"
-            ? compileSelector({ selector: generate(argument), ...compileOptions })
-            : () => true;
-        selectors.push({
-          match,
-          hostOnly: true,
-          specificity: specificity(selector, nestingSpecificity),
-        });
-        return;
-      }
-      const source = matcherSource(selector);
-      function compile(root?: Raw.ParentNode) {
-        const state =
-          parentSelection && containsNesting
-            ? {
-                ...compileOptions.statePseudos,
-                [alias]: (node: Raw.Element) =>
-                  parentSelection.entries.some((entry) => entry.match(node, root)),
-              }
-            : compileOptions.statePseudos;
-        return compileSelector({
-          ...compileOptions,
-          selector: source,
-          statePseudos: state,
-          ...(root ? { scope: root } : {}),
-        });
-      }
-      const treeMatcher =
-        !namespaces?.size && !featureQuery && !quirks && !/[\\&]/.test(source)
-          ? compileTreeSelector(parts, isXML, compileOptions.statePseudos)
-          : undefined;
-      treeOnly &&= treeMatcher !== undefined && !source.includes(":");
-      const unscoped = treeMatcher ?? compile();
-      let scoped: WeakMap<Raw.ParentNode, (node: Raw.Element) => boolean> | undefined;
-      const match: SelectorEntry["match"] =
-        /:scope\b/i.test(source) || (containsNesting && parentSelection !== undefined)
-          ? (node, root) => {
-              if (!root) return unscoped(node);
-              const cache = (scoped ??= new WeakMap());
-              let matcher = cache.get(root);
-              if (!matcher) {
-                matcher = compile(root);
-                cache.set(root, matcher);
-              }
-              return matcher(node);
-            }
-          : unscoped;
-      // Only direct, positive tests in the subject compound constrain candidates.
-      let subjectKey: string | undefined;
-      let subjectType: string | undefined;
-      for (const part of selector.children) {
-        if (part.type === "Combinator") {
-          subjectKey = undefined;
-          subjectType = undefined;
-        } else if (part.type === "TypeSelector" && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(part.name)) {
-          subjectType = part.name.toLowerCase();
-          // Quirks-mode keys would need case folding on both sides; such entries are not indexed.
-        } else if (part.type === "IdSelector" && !quirks)
-          subjectKey = `#${ident.decode(part.name.toWellFormed())}`;
-        else if (part.type === "ClassSelector" && subjectKey === undefined && !quirks)
-          subjectKey = `.${ident.decode(part.name.toWellFormed())}`;
-      }
-      selectors.push({
-        match,
-        specificity: specificity(selector, nestingSpecificity),
-        hostOnly: false,
-        ...(subjectKey === undefined ? {} : { subjectKey }),
-        ...(subjectType === undefined ? {} : { subjectType }),
-      });
-    } catch (error) {
-      if (!(error instanceof DOMException) || error.name !== "SyntaxError") throw error;
-    }
-  });
-  let serializedText = serializedSelectors.join(", ");
-  if (/:(?:is|where)\(/i.test(selectorText)) {
-    try {
-      parse(selectorText, { context: "selectorList" });
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      serializedText = selectorText;
-      // Native grammar has already validated the surviving forgiving branches.
-      const css: typeof import("css-tree") & {
-        tokenTypes: { Comma: number };
-        tokenize: (text: string, visit: (type: number, start: number, end: number) => void) => void;
-      } = require("./css-runtime.cjs").cssTree;
-      let cursor = 0,
-        formatted = "";
-      css.tokenize(selectorText, (type, start, end) => {
-        if (type !== css.tokenTypes.Comma) return;
-        formatted += selectorText.slice(cursor, start).trimEnd() + ", ";
-        cursor = end;
-        while (cursor < selectorText.length && /[\t\n\f\r ]/.test(selectorText[cursor] ?? ""))
-          cursor++;
-      });
-      serializedText = formatted + selectorText.slice(cursor);
-    }
+  let selection: RuleSelection | undefined;
+  const direct = isPlain ? parseCanonicalSelector(source) : undefined;
+  const entries = direct && compileDirectSelectors(direct.selector.list, environment);
+  if (entries) {
+    selection = {
+      text: direct.text,
+      entries,
+      ...selectorDependencies(direct.selector.pseudos),
+    };
+  } else {
+    if (hasUndefinedVendorPseudo(source)) return;
+    const parsed = parseReferenceSelectors(source, namespaces, nesting !== undefined);
+    if (!parsed) return;
+    const isNested = nesting === "style";
+    const selectors = nesting && !isNested ? absoluteSelectors(parsed, true) : parsed;
+    selection = {
+      text: isNested
+        ? parsed
+            .map((selector) => {
+              const text = serializeReferenceSelectors([selector], namespaces);
+              return impliesAnchor(selector, false) ? `& ${text}` : text;
+            })
+            .join(", ")
+        : serializeReferenceSelectors(parsed, namespaces),
+      entries: isNested ? [] : compileReferenceSelectors(selectors, environment),
+      syntax: { selectors, namespaces },
+      ...(isNested && { containsNesting: true }),
+      ...selectorDependencies(referencePseudos(selectors)),
+    };
   }
-  const selection = {
-    text: canonicalText ?? serializedText,
-    entries: selectors,
-    containsNesting,
-    ...(treeOnly && !containsNesting && { treeDependent: true }),
-  };
-  const allMatchable = selectors.length === prelude.children.size;
-  if (!containsNesting && selections)
-    rememberSyntax(selections, cacheKey, { selection, allMatchable }, 128);
-  return !requireMatchable || allMatchable ? selection : undefined;
+  if (selections) rememberSyntax(selections, cacheKey, selection, 128);
+  return selection;
 }
 
 type StylesheetDeclaration = Declaration & {
   snapshotBlock: (limit?: number, characterLimit?: number) => DeclarationBlock | undefined;
   restoreBlock: (block: DeclarationBlock) => void;
+  retainSource: (read: () => string) => void;
+  restrictToKeyframe: () => void;
 };
 
 function readStylesheetDeclaration(
@@ -5506,15 +4898,16 @@ function readStylesheetDeclaration(
   generate: (typeof import("css-tree"))["generate"],
 ): void {
   const priority = entry.important ? "important" : "";
-  if (!priority && style.getPropertyPriority(entry.property) === "important") return;
-  const value = generate(entry.value);
-  if (entry.property.toLowerCase() === "outline") style[setParsedOutline](value, priority, true);
-  else
-    style[setParsedDeclaration](
-      entry.property.startsWith("--") ? entry.property : entry.property.toLowerCase(),
-      value,
-      Boolean(entry.important),
-    );
+  const property = declaredName(entry.property);
+  if (property === "--") return;
+  if (!priority && style.getPropertyPriority(property) === "important") return;
+  // The generator separates a final backslash from the next token, but none follows at EOF.
+  const value = entry.value.type === "Raw" ? entry.value.value : generate(entry.value);
+  style[setParsedDeclaration](
+    property.startsWith("--") ? property : property.toLowerCase(),
+    value,
+    Boolean(entry.important),
+  );
 }
 
 // Lean blocks: the entries cssstyle would store for declarations whose result is known without it.
@@ -5633,7 +5026,10 @@ function leanEntries(
 ): readonly (readonly [string, string])[] | undefined {
   if (value.length > 256 || value !== value.trim() || /[\\\0\r\f]|\/\*|url\(|var\(/i.test(value))
     return undefined;
-  if (name.startsWith("--")) return value && !/["'([{]/.test(value) ? [[name, value]] : undefined;
+  if (name.startsWith("--"))
+    return value && name.length > 2 && !name.includes("\\") && !/["'([{]/.test(value)
+      ? [[name, value]]
+      : undefined;
   if (leanKeywords.get(name)?.has(value))
     return name === "overflow"
       ? [
@@ -5769,6 +5165,7 @@ function leanDeclarationBlock(
     properties: [...values.keys()],
     borderOrder: undefined,
     lastBorderOrder: 0,
+    overlap: exactBlock,
   };
   leanBlocks.add(lean);
   return lean;
@@ -5832,6 +5229,7 @@ function deferredDeclaration(
       if (known) return known;
       const style = declaration();
       style.restoreBlock(snapshot);
+      style.retainSource(() => generate(block).slice(1, -1));
       cache?.set(snapshot, new WeakRef(style));
       return style;
     }
@@ -5855,6 +5253,7 @@ function deferredDeclaration(
     const style = declaration();
     for (const child of block.children)
       if (child.type === "Declaration") readStylesheetDeclaration(style, child, generate);
+    style.retainSource(() => generate(block).slice(1, -1));
     const large = retainedSource && block.children.size > 64 && block.children.size <= 512;
     if (large || key !== undefined) {
       const snapshot = large ? style.snapshotBlock(512, 16_384) : style.snapshotBlock();
@@ -5887,7 +5286,7 @@ function prepareFlatRules(input: {
   generate: (typeof import("css-tree"))["generate"];
   declaration: () => StylesheetDeclaration;
   isXML: boolean;
-  statePseudos: Parameters<typeof compileSelector>[0]["statePseudos"];
+  statePseudos: StatePseudos;
 }): readonly FlatStyleRule[] | null {
   const { ast, generate, declaration, isXML, statePseudos } = input;
   if (
@@ -5902,7 +5301,6 @@ function prepareFlatRules(input: {
       text: preludeText(node.prelude, generate),
       isXML,
       statePseudos,
-      requireMatchable: false,
     });
     if (selection)
       plan.push({
@@ -5913,20 +5311,76 @@ function prepareFlatRules(input: {
   return plan;
 }
 
+/** Splits `scope` or `scope(...)` from the modifiers of an `@import` prelude, which css-tree rejects. */
+function importScope(prelude: string): { argument: string | undefined; rest: string } | undefined {
+  if (!/scope/i.test(prelude)) return;
+  const {
+    tokenize,
+    tokenTypes,
+    ident,
+  }: typeof import("css-tree") & {
+    tokenTypes: Record<string, number>;
+    tokenize: (source: string, visit: (type: number, start: number, end: number) => void) => void;
+  } = require("./css-runtime.cjs").cssTree;
+  let depth = 0;
+  let isModifier = true;
+  let found: { start: number; content?: number; end?: number } | undefined;
+  tokenize(prelude, (type, start, end) => {
+    if (type === tokenTypes.WhiteSpace || type === tokenTypes.Comment) return;
+    const isFunction = type === tokenTypes.Function;
+    if (depth === 0 && isModifier && start > 0) {
+      const name = ident.decode(prelude.slice(start, isFunction ? end - 1 : end)).toLowerCase();
+      const isWord = isFunction || type === tokenTypes.Ident;
+      if (isWord && name === "scope" && !found)
+        found = isFunction ? { start, content: end } : { start, end };
+      else if (!isWord || (name !== "layer" && (name !== "supports" || !isFunction)))
+        isModifier = false;
+    }
+    if (isFunction || type === tokenTypes.LeftParenthesis) depth++;
+    else if (type === tokenTypes.RightParenthesis && --depth === 0 && found) found.end ??= end;
+  });
+  if (!found) return;
+  const { start, content, end = prelude.length } = found;
+  return {
+    argument: content === undefined ? undefined : prelude.slice(content, end - 1).trim(),
+    rest: `${prelude.slice(0, start)} ${prelude.slice(end)}`,
+  };
+}
+
+/** Parses the argument of `@import`'s `scope()`: boundaries, or a bare selector list as the start. */
+function parseImportScope(
+  argument: string | undefined,
+  namespaces: ReadonlyMap<string, string> | undefined,
+): { text: string; selectors: ScopeSelectors } | undefined {
+  if (!argument) return { text: argument === undefined ? "scope" : "scope()", selectors: {} };
+  const start = parseReferenceSelectors(argument, namespaces);
+  if (start && ![...referencePseudos(start)].some((name) => name.startsWith(":")))
+    return {
+      text: `scope(${serializeReferenceSelectors(start, namespaces)})`,
+      selectors: { start },
+    };
+  const selectors = parseScopeBoundaries(argument, namespaces);
+  if (!selectors) return;
+  const parts = [
+    ...(selectors.start ? [`(${serializeReferenceSelectors(selectors.start, namespaces)})`] : []),
+    ...(selectors.end ? [`to (${serializeReferenceSelectors(selectors.end, namespaces)})`] : []),
+  ];
+  return { text: `scope(${parts.join(" ")})`, selectors };
+}
+
 let sheetSyntaxEngine: typeof import("css-tree") | undefined;
 function parseSheet(
   text: string,
   isXML: boolean,
-  statePseudos: Parameters<typeof compileSelector>[0]["statePseudos"],
+  statePseudos: StatePseudos,
   interfaces: ReturnType<typeof createRuleInterfaces>,
   declaration: () => StylesheetDeclaration,
-  supports: (condition: string) => ReturnType<typeof readSupportsCondition>,
   flatPlans: WeakMap<CssNode, readonly FlatStyleRule[] | null>,
   recentSyntax: Map<string, WeakRef<CssNode>>,
   namespaces?: Map<string, string>,
   nesting?: NestingMode,
   syntax?: ReturnType<typeof parseStyleSheetSyntax>,
-): Omit<SheetRecord, "sheet"> {
+): ParsedSheet {
   const { parse, generate, ident } = (sheetSyntaxEngine ??= require("./css-runtime.cjs")
     .cssTree as typeof import("css-tree"));
   // The parser retains its latest recovery callback. That callback captures only the error list.
@@ -5978,12 +5432,22 @@ function parseSheet(
     mode?: NestingMode,
     leading?: Declaration,
   ): void {
-    let current = leading;
+    let current: { style: Declaration; nodes: CssNode[] } | undefined = leading && {
+      style: leading,
+      nodes: [],
+    };
+    function open() {
+      const style = declaration();
+      const nodes: CssNode[] = [];
+      style.retainSource(() => nodes.map((node) => generate(node)).join(";"));
+      return { style, nodes };
+    }
     function publish(): void {
-      if (current && current !== leading && current.length)
+      const style = current?.style;
+      if (style && style !== leading && style.length)
         target.push({
           kind: "nested-declarations",
-          view: new interfaces.CSSNestedDeclarations(interfaces.key, current),
+          view: new interfaces.CSSNestedDeclarations(interfaces.key, style),
         });
       current = undefined;
     }
@@ -5991,8 +5455,9 @@ function parseSheet(
     for (const child of block.children) {
       if (child.type === "Declaration") {
         if (!mode) continue;
-        current ??= declaration();
-        readStylesheetDeclaration(current, child, generate);
+        current ??= open();
+        current.nodes.push(child);
+        readStylesheetDeclaration(current.style, child, generate);
       } else if (child.type === "Rule" || child.type === "Atrule") {
         const children: Rule[] = [];
         readRule(child, children, mode);
@@ -6018,53 +5483,33 @@ function parseSheet(
     }
     if (
       mode &&
+      mode !== "scope" &&
       node.type === "Atrule" &&
-      !(mode === "scope" && node.name === "property") &&
       !["media", "supports", "container", "layer", "scope", "import", "namespace"].includes(
         node.name,
       )
     )
       return;
-    if (mode === "style" && node.type === "Atrule" && node.name === "layer" && !node.block) return;
+    if (mode && mode !== "scope" && node.type === "Atrule" && node.name === "layer" && !node.block)
+      return;
     if (node.type === "Atrule" && node.name === "scope" && node.block) {
-      const bounds: { start: string | null; end: string | null } = { start: null, end: null };
-      if (node.prelude) {
-        const text = generate(node.prelude).trim();
-        let prelude: CssNode;
-        try {
-          prelude = parse(text, { context: "atrulePrelude", atrule: "scope", positions: true });
-        } catch (error) {
-          if (!(error instanceof SyntaxError)) throw error;
-          return;
-        }
-        if (prelude.type !== "AtrulePrelude") return;
-        // CSS-tree supplies Scope nodes that are absent from its declaration package.
-        type ScopePrelude = { type: "Scope"; root: CssNode | null; limit: CssNode | null };
-        const parsed = prelude.children.first as CssNode | ScopePrelude | null;
-        if (parsed?.type !== "Scope") return;
-        for (const boundary of [parsed.root, parsed.limit]) {
-          if (!boundary) continue;
-          if (boundary.type !== "SelectorList" || !boundary.children.size) return;
-          const invalid = boundary.children
-            .toArray()
-            .some(
-              (selector) =>
-                selector.type !== "Selector" ||
-                !selector.children.toArray().some((part) => part.type !== "Combinator") ||
-                selector.children.toArray().some((part) => part.type === "PseudoElementSelector"),
-            );
-          if (invalid) return;
-        }
-        const root = parsed.root?.loc;
-        const limit = parsed.limit?.loc;
-        if (root) bounds.start = text.slice(root.start.offset, root.end.offset);
-        if (limit) bounds.end = text.slice(limit.start.offset, limit.end.offset);
-      }
+      const boundaries = parseScopeBoundaries(
+        node.prelude ? generate(node.prelude).trim() : "",
+        namespaces,
+        mode && (mode === "style" ? mode : "scope"),
+      );
+      if (!boundaries) return;
+      const { start, end } = boundaries;
+      const bounds = {
+        start: start ? serializeReferenceSelectors(start, namespaces) : null,
+        end: end ? serializeReferenceSelectors(end, namespaces) : null,
+      };
       const nested: Rule[] = [];
-      readContents(node.block, nested, "scope");
+      readContents(node.block, nested, mode && mode !== "scope" ? "scope-in-style" : "scope");
       target.push({
         kind: "scope",
         rules: nested,
+        scope: { selectors: boundaries, namespaces },
         view: new interfaces.CSSScopeRule(interfaces.key, bounds, nested),
       });
       return;
@@ -6093,8 +5538,13 @@ function parseSheet(
         // url() values keep eager parsing because their base is captured when they are set.
         const build = (): Declaration => {
           const style = declaration();
+          style.restrictToKeyframe();
           for (const entry of child.block.children) {
-            if (entry.type === "Declaration" && !entry.important)
+            if (
+              entry.type === "Declaration" &&
+              !entry.important &&
+              !/^animation(?!-(?:timing-function|composition)$)/i.test(entry.property)
+            )
               style.setProperty(entry.property, generate(entry.value));
           }
           return style;
@@ -6145,6 +5595,18 @@ function parseSheet(
         });
       return;
     }
+    if (node.type === "Atrule" && node.name === "font-palette-values" && node.block) {
+      const rule = interfaces.descriptor<FontPaletteValuesData>(
+        "CSSFontPaletteValuesRule",
+        generate(node),
+      );
+      if (rule)
+        target.push({
+          kind: "font-palette-values",
+          view: new interfaces.CSSFontPaletteValuesRule(interfaces.key, rule),
+        });
+      return;
+    }
     if (node.type === "Atrule" && node.name === "namespace" && node.prelude && !node.block) {
       if (target !== rules) return;
       let prelude: CssNode;
@@ -6155,9 +5617,10 @@ function parseSheet(
         return;
       }
       if (prelude.type !== "AtrulePrelude") return;
-      const [first, second] = prelude.children.toArray();
+      const [first, second, ...rest] = prelude.children.toArray();
       const prefix = first?.type === "Identifier" ? ident.decode(first.name) : "";
       const uri = prefix ? second : first;
+      if (rest.length || (!prefix && second)) return;
       if (uri?.type === "String" || uri?.type === "Url") {
         (namespaces ??= new Map()).set(prefix, uri.value);
         target.push({
@@ -6227,7 +5690,7 @@ function parseSheet(
       return;
     }
     if (node.type === "Atrule" && node.name === "supports" && node.prelude && node.block) {
-      const condition = supports(generate(node.prelude));
+      const condition = readSupportsCondition(generate(node.prelude));
       if (!condition) return;
       const nested: Rule[] = [];
       readContents(node.block, nested, mode);
@@ -6255,6 +5718,10 @@ function parseSheet(
           source = string.encode(resource.href) + source.slice(resource.end);
         }
       }
+      const scoped = importScope(source);
+      if (scoped) source = scoped.rest;
+      const scope = scoped && parseImportScope(scoped.argument, namespaces);
+      if (scoped && !scope) return;
       let prelude: CssNode;
       try {
         prelude = parse(source, { context: "atrulePrelude", atrule: "import", positions: true });
@@ -6268,6 +5735,7 @@ function parseSheet(
       if (resource?.type !== "String" && resource?.type !== "Url") return;
       const condition: ImportCondition = { layerName: null, supportsText: null, media: "" };
       if (resourceText) condition.resourceText = resourceText;
+      if (scope) condition.scopeText = scope.text;
       // Native parsing owns modifier position and recovery. Invalid layer() remains
       // the beginning of the media tail; later functions cannot become modifiers.
       for (const item of prelude.children) {
@@ -6287,7 +5755,7 @@ function parseSheet(
             condition.layerName = layer.name;
           } else {
             const tail = item.loc ? source.slice(item.loc.start.offset) : generate(item);
-            condition.media = specifiedMediaQuery(tail);
+            condition.media = parseMediaQuery(tail).media;
             break;
           }
         }
@@ -6297,11 +5765,13 @@ function parseSheet(
             : generate(item);
           condition.supportsText = raw.slice(raw.indexOf("(") + 1, -1).trim();
         }
-        if (item.type === "MediaQueryList") condition.media = generate(item);
+        if (item.type === "MediaQueryList")
+          condition.media = item.loc ? source.slice(item.loc.start.offset) : generate(item);
       }
       target.push({
         kind: "import",
         view: new interfaces.CSSImportRule(interfaces.key, resource.value, condition),
+        ...(scope && { scope: { selectors: scope.selectors, namespaces } }),
       });
       return;
     }
@@ -6366,11 +5836,17 @@ function parseSheet(
       return;
     }
     if (node.type !== "Rule") return;
+    const prelude = preludeText(node.prelude, generate);
+    // Such a prelude may be a broken declaration: a custom one is never a rule, and any other is one
+    // only when its pseudo-class exists.
+    if (/^[-\w\\\u0080-\uffff]+\s*:(?!:)/.test(prelude)) {
+      if (declaredName(prelude).startsWith("--")) return;
+      if (mode && parseReferenceSelectors(prelude, namespaces) === undefined) return;
+    }
     const parsed = parseRuleSelection({
-      text: preludeText(node.prelude, generate),
+      text: prelude,
       isXML,
       statePseudos,
-      requireMatchable: false,
       namespaces,
       nesting: mode,
     });
@@ -6401,6 +5877,14 @@ function parseSheet(
   if (nesting && container?.type === "Rule") readContents(container.block, rules, nesting);
   else ast.children.forEach((node) => readRule(node, rules));
   return { text, rules, errors };
+}
+
+/** An initial URL resolves where its property is registered, not where the property is read. */
+function withInitialBase(registration: RegisteredProperty, base: string): RegisteredProperty {
+  const { initialValue, syntax } = registration;
+  return initialValue !== undefined && syntax.trim() !== "*" && /url\(/i.test(initialValue)
+    ? { ...registration, initialValue: resolveCSSURLs(initialValue, base) }
+    : registration;
 }
 
 function resolveCSSURLs(value: string, base: string): string {
@@ -6450,11 +5934,29 @@ function simplifyCSSCalculation(value: string): string {
 // These dimensions need font metrics or a writing mode from the element's cascade.
 // These longhands normalize lists, coordinates or ratios using the element's style context.
 const contextualLonghand =
-  /^(?:box-shadow(?:-(?:blur|color|spread|position|offset))?|(?:column|row)-rule-(?:style|color|width)|aspect-ratio|translate|transition-timing-function|counter-reset|counter-increment|counter-set|border-spacing|grid-auto-flow|font-style|rotate|background-size|grid-auto-rows|grid-auto-columns|zoom|scale|shape-outside|object-position|perspective-origin|transform-origin|offset-(?:anchor|path|position|rotate)|list-style-image|overflow-clip-margin(?:-|$)|text-box-edge|background-position-[xy])$/;
+  /^(?:box-shadow(?:-(?:blur|color|spread|position|offset))?|(?:column|row)-rule-(?:style|color|width)|aspect-ratio|translate|transition-timing-function|counter-reset|counter-increment|counter-set|border-spacing|grid-auto-flow|font-style|rotate|background-size|grid-auto-rows|grid-auto-columns|zoom|scale|shape-outside|object-position|perspective-origin|transform-origin|offset-(?:anchor|path|position|rotate)|text-shadow|scrollbar-color|font-variation-settings|image-resolution|link-parameters|mask-position|text-decoration-inset|border-shape|list-style-image|overflow-clip-margin(?:-|$)|text-box-edge|background-position-[xy])$/;
 // The pinned evaluator has a fixed viewport. RunDOM resolves physical viewport
 // math against the dimensions captured for the declaration, including var() input.
 function usesDynamicViewportMath(value: string): boolean {
-  return /calc\(/i.test(value) && /[0-9](?:[sld])?v(?:w|h|min|max)\b/i.test(value);
+  return (
+    /^calc\((?!.*sibling-)[^,]*\)$/i.test(value) && /[0-9](?:[sld])?v(?:w|h|min|max)\b/i.test(value)
+  );
+}
+
+/** The color evaluator RunDOM owns mixes exactly two colors. */
+function mixesOtherThanTwoColors(text: string): boolean {
+  const start = text.search(/color-mix\(/i);
+  if (start < 0) return false;
+  let depth = 0;
+  let commas = 0;
+  for (let index = text.indexOf("(", start); index < text.length; index++) {
+    const character = text[index];
+    if (character === "(") depth++;
+    else if (character === ")" && --depth === 0) break;
+    else if (character === "," && depth === 1) commas++;
+  }
+  // Without an interpolation method the first comma already separates colors.
+  return commas !== (/^color-mix\(\s*in\s/i.test(text.slice(start)) ? 2 : 1);
 }
 
 function usesTypedValueGrammar(name: string, text: string): boolean {
@@ -6467,11 +5969,12 @@ function usesTypedValueGrammar(name: string, text: string): boolean {
       name === "clip-path" ||
       name === "opacity" ||
       /\bcalc\(/i.test(text) ||
+      mixesOtherThanTwoColors(text) ||
       name === "mask-image" ||
       name === "filter" ||
       name === "backdrop-filter" ||
       (name === "transform" && /[0-9](?:grad|rad|turn)\b/i.test(text)) ||
-      /(?:^|[^\w-])(?:src|alpha|palette-mix|light-dark|random-item|calc-size|sibling-count|sibling-index|image|image-set|min|max|clamp|acos|asin|atan2?|cos|sin|tan|hypot|pow|sqrt|log|exp|round|mod|rem|abs|sign|progress)\(/i.test(
+      /(?:^|[^\w-])(?:src|alpha|palette-mix|light-dark|cross-fade|random-item|calc-size|sibling-count|sibling-index|image|image-set|min|max|clamp|acos|asin|atan2?|cos|sin|tan|hypot|pow|sqrt|log|exp|round|mod|rem|abs|sign|progress)\(/i.test(
         text,
       ) ||
       ((name === "transform" || /[/*]|\b(?:nan|infinity)\b/i.test(text)) && /calc\(/i.test(text)))
@@ -6481,7 +5984,7 @@ function usesTypedValueGrammar(name: string, text: string): boolean {
 const elementDimension =
   /^[+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?(?:r?(?:ex|cap|ch|ic|lh)|[sld]?v[ib]|cq(?:w|h|i|b|min|max)|grad|rad|turn|dpi|dpcm|dppx)$/i;
 
-function computeNumericValue(value: string, readViewport: () => Viewport): string {
+function computeNumericValue(value: string, readViewport: () => MediaEnvironment): string {
   if (value.endsWith("ms") && /^[+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?ms$/i.test(value))
     return `${Number((Number.parseFloat(value) / 1000).toPrecision(12))}s`;
   const math = /^(?:calc|min|max|clamp)\(/i.test(value);
@@ -6521,7 +6024,7 @@ function computeFontSize(
   value: string | undefined,
   parentSize: number,
   rootSize: number,
-  readViewport: () => Viewport,
+  readViewport: () => MediaEnvironment,
 ) {
   if (!value || /^(?:inherit|unset|revert(?:-layer)?)$/i.test(value)) return parentSize;
   if (/^initial$/i.test(value)) return initialFontSize;
@@ -6586,14 +6089,25 @@ function resolveFontRelativeLengths(
 }
 
 const variableSyntax = /var\(|\\/i;
+// A var() whose name is itself substituted.
+const computedVariableName = /var\(\s*(?!--|\s)/;
+// Custom property text that only the token-preserving evaluator substitutes: tokens that would merge,
+// comments, and CSS-wide keywords that take effect after substitution.
+const exactCustomSubstitution =
+  /\)(?:var\(|[-\w%\\\u0080-\uffff])|\/\*|var\(\s*(?!--|\s)|(?:^|[\s,)])(?:initial|inherit|unset|revert(?:-layer|-rule)?)(?=[\s,)]|$)/i;
 // Only the resolver's serialized primitive output is shared across computations.
 const literalSubstitutions = new Map<string, string>();
 const directVariable = /^var\((--[-_a-zA-Z0-9]+)\)$/;
 const maximumVariableDepth = 128;
 const maximumExpandedValueLength = 1_000_000;
+// jsdom's bound on what doubling references can build.
+const maximumExpandedTokens = 65_536;
 
 function createVariableResolver(lookup: (name: string) => string | undefined) {
-  const css: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
+  // css-tree's type declarations omit its tokenizer.
+  const css: typeof import("css-tree") & {
+    tokenize(text: string, onToken: () => void): void;
+  } = require("./css-runtime.cjs").cssTree;
   const active: string[] = [];
   const cyclic = new Set<string>();
   const resolved = new Map<string, { ast: Value; text: string } | undefined>();
@@ -6656,8 +6170,15 @@ function createVariableResolver(lookup: (name: string) => string | undefined) {
         return this.skip;
       },
     };
+    const sourceLength = length;
     css.walk(ast, substitution);
-    return invalid ? undefined : css.generate(ast);
+    if (invalid) return;
+    const text = css.generate(ast);
+    // Every token has at least one character, so ordinary values are never counted.
+    if (length === sourceLength || text.length <= maximumExpandedTokens) return text;
+    let tokens = 0;
+    css.tokenize(text, () => tokens++);
+    return tokens > maximumExpandedTokens ? undefined : text;
   }
 
   return (name: string, source: string): string | undefined => {
@@ -6711,7 +6232,7 @@ function serializeHexColor(value: string): string | undefined {
 const resolvedColors = new Map<string, string>();
 function resolveColor(
   value: string,
-  options: { currentColor: string; colorScheme: string; fallback?: string | undefined },
+  options: { currentColor: string; colorScheme: ColorScheme; fallback?: string | undefined },
 ): string {
   const { currentColor, colorScheme, fallback } = options;
   if (value.length > 256 || /random/i.test(value))
@@ -6728,7 +6249,7 @@ function resolveColor(
 function resolveColorValue(
   value: string,
   currentColor: string,
-  colorScheme: string,
+  colorScheme: ColorScheme,
   fallback: string | undefined,
 ): string {
   const system = systemColor(value, colorScheme);
@@ -6752,8 +6273,8 @@ function resolveColorValue(
 function computedBoxShadow(
   value: string,
   currentColor: string,
-  colorScheme: string,
-  viewport: () => Viewport,
+  colorScheme: ColorScheme,
+  viewport: () => MediaEnvironment,
 ): string | undefined {
   if (value.toLowerCase() === "none") return "none";
   const { parse, generate, lexer }: typeof import("css-tree") =
@@ -6810,7 +6331,7 @@ function computedBoxShadow(
 function computedTextColor(
   value: string | undefined,
   inheritedColor: string,
-  colorScheme: string,
+  colorScheme: ColorScheme,
   substituted: boolean,
 ): string {
   switch (value?.toLowerCase()) {
@@ -6937,8 +6458,6 @@ const fontWidths = new Map([
   ["ultra-expanded", "200%"],
 ]);
 
-const fontWidthKeywords = new Map([...fontWidths].map(([keyword, width]) => [width, keyword]));
-
 // Defined outside the cascade so the reader's closure context holds only the captured map.
 function capturedParentValues(captured: ReadonlyMap<string, string>) {
   return { getPropertyValue: (name: string) => captured.get(name) ?? "" };
@@ -6952,9 +6471,14 @@ export function createStyles(input: {
   assignedSlot: (node: Raw.Element) => Raw.Element | undefined;
   shadowRoot: (node: Raw.Element) => Raw.DocumentFragment | undefined;
   shadowHost: (root: Raw.ParentNode) => Raw.Element | undefined;
-  isConnected: (node: Raw.Element) => boolean;
+  shadowTrees: () => Raw.DocumentFragment[];
+  hasShadowTrees: () => boolean;
+  isConnected: (node: Raw.ParentNode) => boolean;
   styleScope: (node: Raw.Element) => Raw.ParentNode | undefined;
-  viewport: () => Viewport;
+  viewport: () => MediaEnvironment;
+  colorSchemes: () => ColorSchemes;
+  /** Runs after every stylesheet or rule change, which can resize frames and change media queries. */
+  styleEdited: () => void;
   /** Tree-order descendants of root (the document by default), including every style and link element. */
   sheetOwnerCandidates: (root?: Raw.ParentNode) => Iterable<Raw.ChildNode>;
   treeRevision: (root: Raw.ParentNode) => number | undefined;
@@ -6963,12 +6487,13 @@ export function createStyles(input: {
   isXML: boolean;
   /** Whether `node`'s document is in quirks mode (jsdom's `compatMode` "BackCompat"). */
   quirks: (node: Raw.Node) => boolean;
-  statePseudos: Parameters<typeof compileSelector>[0]["statePseudos"];
+  statePseudos: StatePseudos;
   directionality: (node: Raw.Element) => "ltr" | "rtl";
   DOMException: typeof globalThis.DOMException;
   objectPrototype: object;
   functionPrototype: object;
   arrayValues: typeof Array.prototype.values;
+  Promise: PromiseConstructor;
   report: (text: string, error: SyntaxError) => void;
   baseURL: (owner?: Raw.Document) => string;
   reportInvalidImport: (url: string, base: string) => void;
@@ -6986,31 +6511,26 @@ export function createStyles(input: {
   queueInlineLoad: (owner: Raw.Element) => void;
   importCompleted: (owner: Raw.Element, type: "load" | "error") => void;
   writeInlineStyle: (node: Raw.Element, text: string) => void;
+  /** This Window's own intrinsic of that name. */
+  realm: <Name extends "Array" | "TypeError" | "RangeError">(
+    name: Name,
+  ) => (typeof globalThis)[Name];
   exposeInterface: <T extends Function>(name: string, real: T) => T;
-  structure: NonNullable<Parameters<typeof compileSelector>[0]["structure"]>;
+  structure: NonNullable<SelectorEnvironment["structure"]>;
+  changes: ChangeEpochs["dependency"];
 }) {
   windowStructures.set(input.statePseudos, input.structure);
   // Adopted sheets change without a DOM mutation, so computed-style frame reuse stops in this Window.
   let didAdoptStylesheets = false;
-  function supportsSelector(selector: string): boolean {
-    if (selector.includes(":") && !selector.includes("::details-content"))
-      return selectorFeatureSupported(selector);
-    return (
-      parseRuleSelection({
-        text: selector,
-        isXML: input.isXML,
-        statePseudos: input.statePseudos,
-        requireMatchable: true,
-        featureQuery: true,
-      }) !== undefined
-    );
-  }
-
+  let adoptionRevision = 0;
   let cssNamespace: ReturnType<typeof createCSSNamespace> | undefined;
   let scriptRegistrations: Map<string, RegisteredProperty> | undefined;
   function css() {
-    return (cssNamespace ??= createCSSNamespace(supportsSelector, (inputValue) => {
-      const result = registeredProperty(inputValue, scriptRegistrations, input.DOMException);
+    return (cssNamespace ??= createCSSNamespace((inputValue) => {
+      const result = withInitialBase(
+        registeredProperty(inputValue, scriptRegistrations, input.DOMException),
+        input.baseURL(),
+      );
       (scriptRegistrations ??= new Map()).set(result.name, result);
       linkedSheetChanged();
     }));
@@ -7023,6 +6543,7 @@ export function createStyles(input: {
       linkedSheetChanged,
       () => views().CSSStyleDeclaration.prototype,
       input.exposeInterface,
+      (name) => (name === "MediaList" ? MediaList : ruleInterfaces()[name]).prototype,
     ));
   }
   // Built on first use: a Window that never parses a sheet or reads a rule interface skips its classes.
@@ -7038,7 +6559,6 @@ export function createStyles(input: {
           text,
           isXML: input.isXML,
           statePseudos: input.statePseudos,
-          requireMatchable: true,
           namespaces,
           nesting,
         }),
@@ -7098,7 +6618,6 @@ export function createStyles(input: {
       input.statePseudos,
       ruleInterfaces(),
       declaration,
-      (condition) => readSupportsCondition(condition, supportsSelector),
       flatPlans,
       recentSyntax,
       namespaces,
@@ -7122,6 +6641,7 @@ export function createStyles(input: {
 
   type SheetState = {
     attached?: true;
+    disabled?: boolean;
     mayHaveNamespace?: true;
     modificationDisallowed?: boolean;
     rules: Rule[];
@@ -7134,11 +6654,15 @@ export function createStyles(input: {
     base?: string;
     encoding?: string;
   };
-  const sheetStates = new WeakMap<Sheet, SheetState>();
+  const sheetStates = new WeakMap<object, SheetState>();
   const attachedOptions = { disabled: false };
 
+  function convertAdopted(value: unknown): Sheet {
+    if (typeof value === "object" && value && stylesheetInstances.has(value)) return value as Sheet;
+    throw new (input.realm("TypeError"))("Expected a CSSStyleSheet");
+  }
+
   function checkAdoption(root: Raw.ParentNode, sheet: Sheet): void {
-    if (!stylesheetInstances.has(sheet)) throw new TypeError("Expected a CSSStyleSheet");
     if (constructedSheetDocuments.get(sheet) !== input.ownerDocument(root))
       throw new input.DOMException(
         "Only constructed stylesheets from the same document may be adopted",
@@ -7148,35 +6672,83 @@ export function createStyles(input: {
     anyAdoptedStylesheets = true;
   }
 
+  /** Web IDL's observable array: `values` is the list, and the proxy's target holds only expandos. */
   function adoption(root: Raw.ParentNode) {
     const existing = adopted.get(root);
     if (existing) return existing;
     const values: Sheet[] = [];
-    const view = new Proxy(values, {
-      set(target, key, value: Sheet | number) {
-        if (key === "length") {
-          if (Number(value) > target.length) return false;
-          return Reflect.set(target, key, value);
-        }
-        if (typeof key === "string" && /^(?:0|[1-9]\d*)$/.test(key) && Number(key) < 0xffffffff) {
-          if (Number(key) > target.length) return false;
-          checkAdoption(root, value as Sheet);
-        }
-        return Reflect.set(target, key, value);
+    function changed(): void {
+      declaringTrees.delete(root);
+      adoptionRevision++;
+    }
+    function setLength(value: unknown): boolean {
+      const length = Number(value);
+      if (length >>> 0 !== length) throw new (input.realm("RangeError"))("Invalid array length");
+      if (length > values.length) return false;
+      values.length = length;
+      changed();
+      return true;
+    }
+    function setIndex(index: number, value: unknown): boolean {
+      if (index > values.length) return false;
+      const sheet = convertAdopted(value);
+      checkAdoption(root, sheet);
+      values.splice(index, 1, sheet);
+      changed();
+      return true;
+    }
+    const target: Sheet[] = Object.setPrototypeOf([], input.realm("Array").prototype);
+    const view = new Proxy(target, {
+      get(_, key, receiver) {
+        if (key === "length") return values.length;
+        const index = sheetIndex(key);
+        return index === undefined ? Reflect.get(target, key, receiver) : values[index];
       },
-      deleteProperty(target, key) {
+      set(_, key, value, receiver) {
+        if (key === "length") return setLength(value);
+        const index = sheetIndex(key);
+        return index === undefined
+          ? Reflect.set(target, key, value, receiver)
+          : setIndex(index, value);
+      },
+      has(_, key) {
+        const index = sheetIndex(key);
+        return index === undefined ? Reflect.has(target, key) : index < values.length;
+      },
+      ownKeys: () => [...values.keys()].map(String).concat(Reflect.ownKeys(target) as string[]),
+      getOwnPropertyDescriptor(_, key) {
+        if (key === "length")
+          return { value: values.length, writable: true, enumerable: false, configurable: false };
+        const index = sheetIndex(key);
+        if (index === undefined) return Reflect.getOwnPropertyDescriptor(target, key);
+        return index < values.length
+          ? { value: values[index], writable: true, enumerable: true, configurable: true }
+          : undefined;
+      },
+      defineProperty(_, key, descriptor) {
+        const index = sheetIndex(key);
+        if (key !== "length" && index === undefined)
+          return Reflect.defineProperty(target, key, descriptor);
+        // Items and the length keep their attributes; only a value can be defined.
+        const fixed = key !== "length";
         if (
-          typeof key === "string" &&
-          /^(?:0|[1-9]\d*)$/.test(key) &&
-          Number(key) < target.length
-        ) {
-          if (Number(key) !== target.length - 1) return false;
-          target.length--;
-          return true;
-        }
-        return Reflect.deleteProperty(target, key);
+          Object.hasOwn(descriptor, "get") ||
+          Object.hasOwn(descriptor, "set") ||
+          descriptor.configurable === !fixed ||
+          descriptor.enumerable === !fixed ||
+          descriptor.writable === false
+        )
+          return false;
+        if (!Object.hasOwn(descriptor, "value")) return true;
+        return index === undefined
+          ? setLength(descriptor.value)
+          : setIndex(index, descriptor.value);
       },
-      defineProperty: () => false,
+      deleteProperty(_, key) {
+        const index = sheetIndex(key);
+        if (key !== "length" && index === undefined) return Reflect.deleteProperty(target, key);
+        return index === values.length - 1 && setLength(index);
+      },
       preventExtensions: () => false,
     });
     const entry = { values, view };
@@ -7184,15 +6756,19 @@ export function createStyles(input: {
     return entry;
   }
 
-  function setAdopted(root: Raw.ParentNode, sheets: Iterable<Sheet>): void {
-    const replacement = [...sheets];
-    for (const sheet of replacement) checkAdoption(root, sheet);
+  function setAdopted(root: Raw.ParentNode, sheets: Iterable<unknown>): void {
+    const replacement = Array.from(sheets, convertAdopted);
     const { values } = adoption(root);
+    declaringTrees.delete(root);
+    adoptionRevision++;
     values.length = 0;
-    for (const sheet of replacement) values.push(sheet);
+    for (const sheet of replacement) {
+      checkAdoption(root, sheet);
+      values.push(sheet);
+    }
   }
 
-  function sheetState(sheet: Sheet): SheetState {
+  function sheetState(sheet: object): SheetState {
     const state = sheetStates.get(sheet);
     if (!state) throw new TypeError("Illegal invocation");
     return state;
@@ -7241,12 +6817,14 @@ export function createStyles(input: {
     }
     appendMedium(medium: string): void {
       const state = mediaListState(this);
+      if (!arguments.length) throw new TypeError("A medium is required");
       const [entry, extra] = parseMediaQuery(`${medium}`).queries;
       if (!entry || extra || state.queries.includes(entry)) return;
       this.mediaText = [...state.queries, entry].join(", ");
     }
     deleteMedium(medium: string): void {
       const state = mediaListState(this);
+      if (!arguments.length) throw new TypeError("A medium is required");
       const [entry, extra] = parseMediaQuery(`${medium}`).queries;
       if (!entry || extra) return;
       if (!state.queries.includes(entry))
@@ -7264,6 +6842,12 @@ export function createStyles(input: {
     constructor(key: symbol) {
       if (key !== styleSheetKey) throw new TypeError("Illegal constructor");
     }
+    get disabled(): boolean {
+      return sheetState(this).disabled ?? false;
+    }
+    set disabled(value: boolean) {
+      sheetState(this).disabled = Boolean(value);
+    }
     get type(): string {
       return "text/css";
     }
@@ -7277,7 +6861,6 @@ export function createStyles(input: {
   }
 
   class CSSStyleSheet extends StyleSheet implements Sheet {
-    disabled = false;
     constructor(options?: {
       baseURL?: string | null;
       disabled?: boolean;
@@ -7295,9 +6878,9 @@ export function createStyles(input: {
         return;
       }
       constructedSheetDocuments.set(this, input.document);
-      this.disabled = Boolean(options?.disabled);
       sheetStates.set(this, {
         rules: [],
+        disabled: Boolean(options?.disabled),
         ...(base === undefined ? {} : { base }),
       });
       const media = options?.media;
@@ -7313,7 +6896,7 @@ export function createStyles(input: {
     }
     get ownerNode(): object | null {
       const owner = sheetState(this).owner;
-      return owner ? input.wrapOwner(owner) : null;
+      return owner && input.isConnected(owner) ? input.wrapOwner(owner) : null;
     }
     get ownerRule(): (ImportRule & RuleParents) | null {
       return sheetState(this).importRule ?? null;
@@ -7475,26 +7058,35 @@ export function createStyles(input: {
         throw new input.DOMException("This stylesheet cannot be replaced", "NotAllowedError");
       replaceSheetContents(this, String(text));
     }
-    async replace(text: string): Promise<this> {
-      const state = sheetState(this);
-      if (arguments.length === 0) throw new TypeError("Stylesheet text is required");
-      if (state.attached || state.modificationDisallowed)
-        throw new input.DOMException("This stylesheet cannot be replaced", "NotAllowedError");
-      const source = String(text);
-      state.modificationDisallowed = true;
-      try {
-        await Promise.resolve();
-        replaceSheetContents(this, source);
-      } finally {
-        state.modificationDisallowed = false;
-      }
-      return this;
+    replace(text: string): Promise<this> {
+      const missing = arguments.length === 0;
+      return new input.Promise((resolve) => resolve(replaceSheet(this, text, missing)));
     }
   }
   Object.defineProperty(CSSStyleSheet.prototype, Symbol.toStringTag, {
     value: "CSSStyleSheet",
     configurable: true,
   });
+
+  async function replaceSheet<Target extends Sheet>(
+    sheet: Target,
+    text: string,
+    missing: boolean,
+  ): Promise<Target> {
+    const state = sheetState(sheet);
+    if (missing) throw new TypeError("Stylesheet text is required");
+    if (state.attached || state.modificationDisallowed)
+      throw new input.DOMException("This stylesheet cannot be replaced", "NotAllowedError");
+    const source = String(text);
+    state.modificationDisallowed = true;
+    try {
+      await Promise.resolve();
+      replaceSheetContents(sheet, source);
+    } finally {
+      state.modificationDisallowed = false;
+    }
+    return sheet;
+  }
 
   function replaceSheetContents(sheet: Sheet, text: string): void {
     const state = sheetState(sheet);
@@ -7525,14 +7117,14 @@ export function createStyles(input: {
     syntax?: ReturnType<typeof parseStyleSheetSyntax>,
   ) {
     const state = sheetState(sheet);
-    if (text === "") return { text, errors: [], rules: state.rules, sheet, sourceVersion };
-    const { errors, rules } = parseRules(text, undefined, undefined, syntax);
+    if (text === "") return { text, rules: state.rules, sheet, sourceVersion };
+    const { rules } = parseRules(text, undefined, undefined, syntax);
     for (const rule of rules) {
       if (rule.kind === "namespace") state.mayHaveNamespace = true;
       ruleInterfaces().attach(rule, sheet);
       state.rules.push(rule);
     }
-    return { text, errors, rules: state.rules, sheet, sourceVersion };
+    return { text, rules: state.rules, sheet, sourceVersion };
   }
 
   function deferAttachedRules(
@@ -7543,7 +7135,6 @@ export function createStyles(input: {
   ) {
     const state = sheetState(sheet);
     const storage = state.rules;
-    const errors = syntax.errors;
     let pending: typeof syntax | undefined = syntax;
     // The first CSSOM access publishes the original mutable array, also used by rule lists.
     Object.defineProperty(state, "rules", {
@@ -7563,7 +7154,6 @@ export function createStyles(input: {
       sheet,
       text,
       sourceVersion,
-      errors,
       get rules() {
         return state.rules;
       },
@@ -7571,7 +7161,7 @@ export function createStyles(input: {
   }
 
   function reportErrors(record: SheetRecord): void {
-    for (const message of record.errors) input.report(record.text, new SyntaxError(message));
+    for (const error of stylesheetErrors(record.text)) input.report(record.text, error);
   }
 
   function loadImports(
@@ -7619,6 +7209,7 @@ export function createStyles(input: {
       sheetState(importedSheet).encoding = resource.encoding ?? encoding;
       const imported = populateSheet(importedSheet, resource.code);
       rule.imported = imported;
+      cssomEdited();
       reportErrors(imported);
       return (
         loadImports(
@@ -7665,7 +7256,7 @@ export function createStyles(input: {
     const defer =
       syntax?.ast.type === "StyleSheet" &&
       !syntax.ast.children.some((node) => node.type === "Atrule" && node.name === "import");
-    const record = defer
+    const record: SheetRecord & { sourceVersion: number } = defer
       ? deferAttachedRules(sheet, text, sourceVersion, syntax)
       : populateSheet(sheet, text, sourceVersion, syntax);
     sheets.set(node, record);
@@ -7677,9 +7268,10 @@ export function createStyles(input: {
         ? (href ?? base ?? input.baseURL())
         : undefined;
     reportErrors(record);
-    if (importBase !== undefined)
-      trackImportTree(node, loadImports(node, record, importBase, new Set([importBase]), encoding));
-    else if (node.tagName === "style") input.queueInlineLoad(node);
+    if (importBase !== undefined) {
+      record.imports = loadImports(node, record, importBase, new Set([importBase]), encoding);
+      trackImportTree(node, record.imports);
+    } else if (node.tagName === "style") input.queueInlineLoad(node);
     return record.sheet;
   }
 
@@ -7695,56 +7287,65 @@ export function createStyles(input: {
   function inlineStyle(node: Raw.Element, base?: string): Declaration {
     const inline = (inlineStyles ??= createSlotTable());
     const existing = inline.get(node);
-    if (existing) return existing.style;
-    const state = {
-      text: "",
-      style: declaration((text) => {
-        if (state.syncing) return;
-        state.text = text;
-        writeInlineAttribute(node, text);
-      }),
-      syncing: false,
-    };
+    if (existing) {
+      if (existing.state === "stale") refreshInlineStyle(node, existing);
+      return existing.style;
+    }
+    const style = declaration((text) => {
+      if (state.parsing) return;
+      state.publishing = text;
+      writeInlineAttribute(node, text);
+    });
+    const state: InlineStyle = { style, state: "parsed", parsing: false, publishing: undefined };
     inline.set(node, state);
     const liveBase = () => input.baseURL(input.ownerDocument(node));
     inlineBaseReaders.set(state.style, base === undefined ? liveBase : () => base);
     const text = node.attrs.find((attr) => !attr.namespace && attr.name === "style")?.value;
     if (text) {
       const block = parseInlineBlock(text);
-      if (block) {
+      if (block?.isSpelled && !block.hasShorthand) {
         // These disjoint longhands already own CSSOM's exact specified values.
         // Seed the fresh indices in source order without issuing a second attribute mutation.
-        state.style._updating = true;
+        style._updating = true;
         try {
-          for (const [name, value] of block.entries) state.style._setProperty(name, value);
-          state.text = text;
+          for (const [name, value] of block.entries) style._setProperty(name, value);
         } finally {
-          state.style._updating = false;
+          style._updating = false;
         }
-      } else syncInlineStyle(node);
+      } else refreshInlineStyle(node, state);
     }
     if (base !== undefined) inlineBaseReaders.set(state.style, liveBase);
-    const view = publicInlineViews?.get(node);
-    if (view) views().materializedInline(view, state.style);
     return state.style;
   }
 
   const inlineAccess = {
     source(node: Raw.Element) {
-      if (inlineStyles?.get(node)) return;
-      return node.attrs.find((attr) => !attr.namespace && attr.name === "style")?.value ?? "";
+      return inlineStyles?.get(node)?.state === "written" ? undefined : styleAttribute(node);
     },
     update: writeInlineAttribute,
     materialize: inlineStyle,
+    store(name: string, value: string): string | undefined {
+      const style = declaration(() => {});
+      style.setProperty(name, value);
+      if (shorthandSources?.get(style)?.size || calculationSources?.get(style)?.size) return;
+      return style.cssText;
+    },
   };
   function publicInlineStyle(node: Raw.Element): PublicDeclaration {
-    const pending = publicInlineViews?.get(node);
-    if (pending) return pending;
-    const view = inlineStyles?.get(node)
-      ? views().expose(inlineStyle(node))
-      : views().inlineView(new InlineDeclaration(node, inlineAccess));
+    const existing = publicInlineViews?.get(node);
+    if (existing) return existing;
+    const view = views().inlineView(new InlineDeclaration(node, inlineAccess));
     (publicInlineViews ??= createSlotTable()).set(node, view);
     return view;
+  }
+
+  function sourceText(node: Raw.Element): string {
+    let text = "";
+    for (const child of node.childNodes) {
+      if (tree.isTextNode(child)) text += child.value;
+      else if (tree.isCommentNode(child) && xmlSpecial(child)?.kind === "cdata") text += child.data;
+    }
+    return text;
   }
 
   function applyInline(node: Raw.Element, base?: string): Sheet | null {
@@ -7752,12 +7353,7 @@ export function createStyles(input: {
     if (node.namespaceURI !== html.NS.HTML || (type && type.toLowerCase() !== "text/css")) {
       return null;
     }
-    let text = "";
-    for (const child of node.childNodes) {
-      if (tree.isTextNode(child)) text += child.value;
-      else if (tree.isCommentNode(child) && xmlSpecial(child)?.kind === "cdata") text += child.data;
-    }
-    return applySheet(node, text, base);
+    return applySheet(node, sourceText(node), base);
   }
 
   type CollectionSnapshot = {
@@ -7765,6 +7361,9 @@ export function createStyles(input: {
     linkedRevision: number;
     entries: SheetRecord[];
   };
+  let propertyTrees: PropertyTrees | undefined;
+  // Whether each document or shadow tree declares `@property`, so a new component scans only itself.
+  let declaringTrees = new WeakMap<Raw.Node, boolean>();
   let documentSheets: CollectionSnapshot | undefined;
   // What the current document sheet set reads; see `readsOf`.
   let sheetReads:
@@ -7772,7 +7371,10 @@ export function createStyles(input: {
     | undefined;
   let scopedSheets: WeakMap<Raw.ParentNode, CollectionSnapshot> | undefined;
 
-  function invalidateSheetMembership(): void {
+  /** Drops what was collected; `root` names the only tree whose sheet owners changed. */
+  function invalidateSheetMembership(root?: Raw.Node): void {
+    if (root) declaringTrees.delete(root);
+    else declaringTrees = new WeakMap();
     // Sheet owners can keep an entire detached tree alive until the next CSS read.
     documentSheets = undefined;
     scopedSheets = undefined;
@@ -7782,6 +7384,26 @@ export function createStyles(input: {
   function linkedSheetChanged(): void {
     linkedSheetRevision++;
     invalidateSheetMembership();
+    input.styleEdited();
+  }
+
+  // Metadata and the embedding frame choose these without touching a sheet, so each read compares them.
+  let colorSchemes: ColorSchemes | undefined;
+  function pollColorSchemes(): void {
+    const current = input.colorSchemes();
+    if (
+      current.page.used === (colorSchemes?.page.used ?? "light") &&
+      current.page.preferred === (colorSchemes?.page.preferred ?? "light") &&
+      current.preference === (colorSchemes?.preference ?? "light")
+    )
+      return;
+    colorSchemes = current;
+    userAgentSnapshots = undefined;
+    linkedSheetRevision++;
+  }
+  function usedColorScheme(specified: string): ColorScheme {
+    if (specified === "normal" || !specified) return colorSchemes?.page.used ?? "light";
+    return chooseColorScheme(specified, colorSchemes?.preference ?? "light").used;
   }
 
   let exposedStylesheets: WeakSet<Sheet> | undefined;
@@ -7789,10 +7411,17 @@ export function createStyles(input: {
   // Advanced by every CSSOM edit. Revisions after `declarationEdits.base` were each an edit of one
   // of its style rule declarations, which changes only the elements whose frames take it.
   let cssomRevision = 0;
-  let declarationEdits: { base: number; edited: Set<DeclarationImplementation> } | undefined;
+  let declarationEdits: { base: number; edited: Set<number> } | undefined;
   const ruleDeclarations = new WeakSet<DeclarationImplementation>();
-  // `disabled` is a plain field, so exposed sheets' flags are compared on each read instead.
+  // `disabled` writes advance no revision, so exposed sheets' flags are compared on each read instead.
   const seenDisabled = new WeakMap<Sheet, boolean>();
+
+  let declarationCount = 0;
+  function declarationIdentity(style: DeclarationImplementation): number {
+    return (style._identity ??= ruleDeclarations.has(style)
+      ? ++declarationCount
+      : -++declarationCount);
+  }
 
   function cssomEdited(declaration?: DeclarationImplementation): void {
     if (declaration && !ruleDeclarations.has(declaration)) {
@@ -7801,10 +7430,15 @@ export function createStyles(input: {
       declaration = undefined;
     }
     cssomRevision++;
+    input.styleEdited();
     if (!declaration) declarationEdits = undefined;
     else if (declarationEdits && declarationEdits.edited.size < 16)
-      declarationEdits.edited.add(declaration);
-    else declarationEdits = { base: cssomRevision - 1, edited: new Set([declaration]) };
+      declarationEdits.edited.add(declarationIdentity(declaration));
+    else
+      declarationEdits = {
+        base: cssomRevision - 1,
+        edited: new Set([declarationIdentity(declaration)]),
+      };
   }
 
   function pollDisabledSheets(): void {
@@ -7873,6 +7507,79 @@ export function createStyles(input: {
     return result;
   }
 
+  type PropertyTrees = {
+    tree: number | undefined;
+    linked: number;
+    cssom: number;
+    adoption: number;
+    roots: Raw.ParentNode[];
+  };
+
+  function holdsProperty(rules: readonly Rule[]): boolean {
+    return rules.some(
+      (rule) =>
+        rule.kind === "property" ||
+        (rule.kind === "import" && rule.imported && holdsProperty(rule.imported.rules)) ||
+        ("rules" in rule && rule.kind !== "keyframes" && holdsProperty(rule.rules)),
+    );
+  }
+
+  /**
+   * The document and connected shadow trees whose sheets hold `@property` rules, which register for
+   * the whole document wherever they are. Undefined when `scope` alone decides its registrations.
+   */
+  function registeringTrees(scope: Raw.ParentNode | undefined): Raw.ParentNode[] | undefined {
+    if (!input.hasShadowTrees()) return;
+    const membership = input.treeRevision(input.document);
+    if (
+      !propertyTrees ||
+      propertyTrees.tree !== membership ||
+      propertyTrees.linked !== linkedSheetRevision ||
+      propertyTrees.cssom !== cssomRevision ||
+      propertyTrees.adoption !== adoptionRevision
+    ) {
+      if (propertyTrees?.cssom !== cssomRevision) declaringTrees = new WeakMap();
+      propertyTrees = {
+        tree: membership,
+        linked: linkedSheetRevision,
+        cssom: cssomRevision,
+        adoption: adoptionRevision,
+        roots: [input.document, ...input.shadowTrees()].filter((root) => {
+          const known = declaringTrees.get(root);
+          if (known !== undefined) return known;
+          const declares = declaresProperty(root);
+          declaringTrees.set(root, declares);
+          return declares;
+        }),
+      };
+    }
+    const { roots } = propertyTrees;
+    if (!roots.length || (scope === input.document && roots.every((root) => root === scope)))
+      return;
+    return roots.filter(
+      (root) =>
+        root === input.document ||
+        (input.isConnected(root) && input.ownerDocument(root) === input.document),
+    );
+  }
+
+  function declaresProperty(root: Raw.ParentNode): boolean {
+    // A tree that moved to a frame can hold sheets of that frame's Window.
+    if (
+      adopted.get(root)?.values.some((sheet) => holdsProperty(sheetStates.get(sheet)?.rules ?? []))
+    )
+      return true;
+    if (root === input.document) return collect(root).some(({ rules }) => holdsProperty(rules));
+    for (const node of input.sheetOwnerCandidates(root)) {
+      if (!tree.isElementNode(node)) continue;
+      const record = sheets.get(node);
+      // An unread sheet stays unparsed unless its text can hold the rule.
+      if (record && holdsProperty(record.rules)) return true;
+      if (node.tagName === "style" && /@property/i.test(sourceText(node))) return true;
+    }
+    return false;
+  }
+
   const styleSheetListKey = Symbol();
   const styleSheetLists = new WeakMap<Raw.ParentNode, StyleSheetList>();
   const styleSheetRoots = new WeakMap<StyleSheetList, Raw.ParentNode>();
@@ -7880,7 +7587,8 @@ export function createStyles(input: {
   function listEntries(list: StyleSheetList): SheetRecord[] {
     const root = styleSheetRoots.get(list);
     if (!root) throw new TypeError("Illegal invocation");
-    return collect(root);
+    const host = input.shadowHost(root);
+    return host && !input.isConnected(host) ? [] : collect(root);
   }
 
   class StyleSheetList {
@@ -7961,32 +7669,96 @@ export function createStyles(input: {
   }
 
   function scopeBoundaries(
-    rule: Extract<Rule, { kind: "scope" }>,
-    sheet: Sheet,
-    parent?: RuleSelection,
-  ): ScopeBoundaries | null {
-    if (rule.boundaries && rule.boundaries.parent === parent) return rule.boundaries.value;
-    const namespaces = namespacesForSheet(sheet);
-    const parseBoundary = (text: string | null, nestingParent?: RuleSelection) =>
-      text === null
-        ? undefined
-        : parseRuleSelection({
-            text,
-            isXML: input.isXML,
-            statePseudos: input.statePseudos,
-            requireMatchable: true,
-            namespaces,
-            parentSelection: nestingParent,
-          });
-    const root = parseBoundary(rule.view.start, parent);
-    const limit = parseBoundary(rule.view.end);
-    // Namespace rules cannot be edited while this ordinary rule belongs to the sheet.
-    const value =
-      (rule.view.start !== null && !root) || (rule.view.end !== null && !limit)
-        ? null
-        : { root, limit };
-    rule.boundaries = { parent, value };
+    source: ScopeSource,
+    parent: RuleSelection | undefined,
+    scoped: boolean,
+    quirks: boolean,
+  ): ScopeBoundaries {
+    const { compiled, namespaces, selectors } = source;
+    if (compiled?.parent === parent && compiled?.scoped === scoped && compiled?.quirks === quirks)
+      return compiled.value;
+    const environment = selectorEnvironment(namespaces, quirks);
+    const { start, end } = selectors;
+    const value = {
+      start:
+        start &&
+        compileReferenceSelectors(
+          start[0]?.relative && (scoped || parent) ? absoluteSelectors(start, scoped) : start,
+          environment,
+          parent?.entries,
+        ),
+      end: end && compileReferenceSelectors(absoluteSelectors(end, true), environment),
+      treeDependent:
+        parent?.treeDependent !== false &&
+        selectorDependencies(referencePseudos([...(start ?? []), ...(end ?? [])])).treeDependent,
+    };
+    source.compiled = { parent, scoped, quirks, value };
     return value;
+  }
+
+  /** Pairs `element` and its shadow-including ancestors with the root of the tree each is in. */
+  function composedPath(element: Raw.Element): { node: Raw.Element; root: Raw.Node }[] {
+    const path: { node: Raw.Element; root: Raw.Node }[] = [];
+    // A finite parent chain; each pass takes one tree and continues from its shadow host.
+    for (let next: Raw.Element | undefined = element; next;) {
+      const nodes: Raw.Element[] = [];
+      let root: Raw.Node = next;
+      for (let node: Raw.ParentNode | null = next; node;) {
+        root = node;
+        if (!tree.isElementNode(node)) break;
+        nodes.push(node);
+        node = node.parentNode;
+      }
+      for (const node of nodes) path.push({ node, root });
+      next = tree.isElementNode(root) ? undefined : shadowHosts.get(root);
+    }
+    return path;
+  }
+
+  /**
+   * Finds the scoping roots of `boundaries` whose scope holds `element`: ancestors in the sheet's
+   * tree (and in the `enclosing` scope) matching the start, or the implicit root without one.
+   */
+  function scopingRoots(
+    { start, end }: ScopeBoundaries,
+    element: Raw.Element,
+    sheet: Sheet,
+    treeScope: Raw.ParentNode | undefined,
+    enclosing: ScopedRoot | undefined,
+  ): ScopedRoot[] {
+    const path = composedPath(element);
+    const sheetRoot = treeScope ?? path[0]?.root;
+    const isInTree = ({ root }: (typeof path)[number]) => root === sheetRoot;
+    const roots: ScopedRoot[] = [];
+    if (start) {
+      const last = enclosing?.proximity ?? path.length - 1;
+      for (const [proximity, entry] of path.entries()) {
+        if (proximity > last) break;
+        if (isInTree(entry) && start.some(({ match }) => match(entry.node, enclosing?.root)))
+          roots.push({ root: entry.node, proximity });
+      }
+    } else {
+      const owner = sheetState(sheet).owner?.parentNode;
+      const root =
+        owner && tree.isElementNode(owner)
+          ? owner
+          : ((sheetRoot && shadowHosts.get(sheetRoot)) ?? treeScope ?? input.document);
+      const proximity = tree.isElementNode(root)
+        ? path.findIndex(({ node }) => node === root)
+        : path.findLastIndex(isInTree);
+      if (proximity >= 0) roots.push({ root, proximity });
+    }
+    // The root itself can be a limit, which leaves its scope empty.
+    return roots.filter(
+      ({ root, proximity }) =>
+        !end ||
+        !path.some(
+          (entry, index) =>
+            index <= proximity &&
+            isInTree(entry) &&
+            end.some(({ match }) => match(entry.node, root)),
+        ),
+    );
   }
 
   type Winner = CascadePriority & {
@@ -8141,14 +7913,14 @@ export function createStyles(input: {
   };
   const privateRuleEntries = new WeakMap<DeclarationImplementation, readonly CascadeEntry[]>();
   const themeBlocks = new WeakMap<readonly CascadeEntry[], CustomBlock>();
-  const recentThemeEntries = new WeakMap<
+  const recentRuleEntries = new WeakMap<
     DeclarationImplementation,
     WeakRef<readonly CascadeEntry[]>
   >();
   function ruleEntries(style: DeclarationImplementation): readonly CascadeEntry[] {
     const known =
       privateRuleEntries.get(style) ??
-      (style._length > 96 ? recentThemeEntries.get(style)?.deref() : undefined);
+      (style._length > 96 ? recentRuleEntries.get(style)?.deref() : undefined);
     if (known) return known;
     const entries: CascadeEntry[] = [];
     const order = borderColorSourceOrder.get(style);
@@ -8164,7 +7936,9 @@ export function createStyles(input: {
         order: order?.get(name),
       });
     }
+    // Siblings share a frame only while they share the list, so a long one lasts as long as its use.
     if (entries.length <= 96) privateRuleEntries.set(style, entries);
+    else recentRuleEntries.set(style, new WeakRef(entries));
     if (
       entries.length >= minimumPackedTokens &&
       entries.length <= 512 &&
@@ -8173,7 +7947,6 @@ export function createStyles(input: {
       const block = customBlock(new Map(entries.map(({ name, value }) => [name, value])));
       if (block.characters <= 32768) {
         themeBlocks.set(entries, block);
-        if (entries.length > 96) recentThemeEntries.set(style, new WeakRef(entries));
       }
     }
     return entries;
@@ -8187,8 +7960,11 @@ export function createStyles(input: {
     layerIndex: number | undefined;
     entries: readonly CascadeEntry[];
     userAgent?: true;
-    // The script-reachable declaration the entries were read from.
-    declaration?: DeclarationImplementation;
+    /** Mapped from content attributes: below every author declaration, and removed by `revert`. */
+    presentational?: true;
+    // Identifies the script-reachable declaration the entries were read from. Frames outlive rules,
+    // so they hold its number: positive for a style rule's declaration, negative for an inline one.
+    declaration?: number;
   };
   // One shared input per user-agent rule and specificity, so frame reuse compares identities.
   const userAgentInputs = new Map<number, CascadeInput>();
@@ -8210,6 +7986,48 @@ export function createStyles(input: {
     }
     return known;
   }
+  const dimensionAttributes = ["width", "height"] as const;
+  const attributeDimension = /^[\t\n\f\r ]*(\d+(?:\.\d*)?)(%?)/;
+
+  /** The iframe size its attributes map to, the one presentational hint jsdom implements. */
+  function frameSizeInput(
+    element: Raw.Element,
+    previous: CascadeInput | undefined,
+  ): CascadeInput | undefined {
+    if (element.tagName !== "iframe" || element.namespaceURI !== html.NS.HTML) return;
+    const entries: CascadeEntry[] = [];
+    for (const name of dimensionAttributes) {
+      const text = element.attrs.find((attr) => !attr.namespace && attr.name === name)?.value;
+      const [match, amount, percent] = (text && attributeDimension.exec(text)) || [];
+      if (match !== undefined)
+        entries.push({
+          name,
+          value: `${Number(amount)}${percent || "px"}`,
+          important: false,
+          order: undefined,
+        });
+    }
+    if (!entries.length) return;
+    // Frame reuse compares inputs by identity.
+    if (
+      previous?.presentational &&
+      previous.entries.length === entries.length &&
+      entries.every(({ name, value }, index) => {
+        const old = previous.entries[index];
+        return old?.name === name && old.value === value;
+      })
+    )
+      return previous;
+    return {
+      weight: 0,
+      hostContext: false,
+      base: undefined,
+      proximity: Infinity,
+      layerIndex: undefined,
+      entries,
+      presentational: true,
+    };
+  }
   type FrameRevision = {
     tree: number;
     linked: number;
@@ -8226,6 +8044,8 @@ export function createStyles(input: {
   // Every field is always present, so all frames share one hidden class; optional or spread-in
   // fields left frames in dictionary mode, which made the literal a third of a restyle.
   type ComputedFrame = {
+    // The color schemes the frame's colors were resolved with.
+    schemes: typeof colorSchemes;
     reuse: FrameRevision | undefined;
     winners: ReadonlyMap<string, ComputedWinner>;
     inputs: readonly CascadeInput[] | undefined;
@@ -8239,7 +8059,7 @@ export function createStyles(input: {
     fontSize: number;
     rootFontSize: number;
     color: string;
-    viewport: Viewport | undefined;
+    viewport: MediaEnvironment | undefined;
     baseURL: string | undefined;
     focusRevision: number | undefined;
     substitution: SubstitutionFrame | undefined;
@@ -8358,11 +8178,12 @@ export function createStyles(input: {
         x.proximity !== y.proximity ||
         x.layerIndex !== y.layerIndex ||
         x.outerDepth !== y.outerDepth ||
+        x.presentational !== y.presentational ||
         x.entries.length !== y.entries.length ||
         // A frame names the rule declarations it takes, so CSSOM edits find it.
         (x.declaration !== y.declaration &&
-          ((!!x.declaration && ruleDeclarations.has(x.declaration)) ||
-            (!!y.declaration && ruleDeclarations.has(y.declaration)) ||
+          ((x.declaration ?? 0) > 0 ||
+            (y.declaration ?? 0) > 0 ||
             !x.declaration !== !y.declaration))
       )
         return false;
@@ -8658,7 +8479,7 @@ export function createStyles(input: {
           name === "flex" ||
           borderShorthands.has(name) ||
           boxShorthands.has(name) ||
-          ((name === "font" || name === "background") && !variableSyntax.test(value))
+          (/^(?:font|background|text-decoration)$/.test(name) && !variableSyntax.test(value))
         )
           continue;
         if (
@@ -8712,56 +8533,68 @@ export function createStyles(input: {
     return { units, characters };
   }
 
-  const scopeSelections = new WeakMap<Raw.ParentNode, RuleSelection>();
-  function scopeSelection(root: Raw.ParentNode): RuleSelection {
-    const existing = scopeSelections.get(root);
-    if (existing) return existing;
-    const reference = new WeakRef(root);
-    const selection = {
-      text: ":where(:scope)",
-      entries: [
-        {
-          match: (node: Raw.Element) => node === reference.deref(),
-          specificity: 0,
-          hostOnly: false,
-        },
-      ],
+  function selectorEnvironment(
+    namespaces: ReadonlyMap<string, string> | undefined,
+    quirks: boolean,
+  ): SelectorEnvironment {
+    return {
+      isXML: input.isXML,
+      statePseudos: input.statePseudos,
+      structure: input.structure,
+      namespaces,
+      quirks,
     };
-    scopeSelections.set(root, selection);
-    return selection;
   }
 
-  const nestingSelections = new WeakMap<
-    Rule,
-    { source: RuleSelection; parent: RuleSelection | undefined; bound: RuleSelection }
-  >();
-  const quirksSelections = new WeakMap<
-    Rule,
-    { source: RuleSelection; parent: RuleSelection | undefined; bound: RuleSelection }
-  >();
+  type SelectionBinding = {
+    source: RuleSelection;
+    parent: RuleSelection | undefined;
+    scoped: boolean;
+    quirks: boolean;
+    bound: RuleSelection;
+  };
+  const selectionBindings = new WeakMap<Rule, SelectionBinding>();
+  /** The rule's selection as this cascade matches it: nested in `parent`, or in quirks mode. */
   function styleSelection(
     rule: Extract<Rule, { kind: "style" }>,
     parent: RuleSelection | undefined,
+    scoped: boolean,
     quirks: boolean,
   ): RuleSelection {
     const source = rule.selection.current;
+    const isNested = source.containsNesting === true;
+    if (!isNested && !quirks) return source;
+    const previous = selectionBindings.get(rule);
+    if (
+      previous?.source === source &&
+      previous.parent === parent &&
+      previous.scoped === scoped &&
+      previous.quirks === quirks
+    )
+      return previous.bound;
     // Only id and class selectors match differently in a quirks-mode document.
     const folded = quirks && /[#.]/.test(source.text);
-    if (!source.containsNesting && !folded) return source;
-    const bindings = folded ? quirksSelections : nestingSelections;
-    const binding = source.containsNesting ? parent : undefined;
-    const previous = bindings.get(rule);
-    if (previous?.source === source && previous.parent === binding) return previous.bound;
-    const bound = parseRuleSelection({
-      text: source.text,
-      isXML: input.isXML,
-      statePseudos: input.statePseudos,
-      requireMatchable: false,
-      parentSelection: binding,
-      namespaces: namespacesForSheet(rule.view.parentStyleSheet),
-      quirks: folded,
-    }) ?? { text: source.text, entries: [] };
-    bindings.set(rule, { source, parent: binding, bound });
+    const { selectors, namespaces } = source.syntax ?? {};
+    const environment = selectorEnvironment(namespaces, folded);
+    const bound: RuleSelection = {
+      ...source,
+      entries:
+        !isNested && !folded
+          ? source.entries
+          : selectors
+            ? compileReferenceSelectors(
+                isNested ? absoluteSelectors(selectors, scoped) : selectors,
+                environment,
+                parent?.entries,
+              )
+            : (compileDirectSelectors(
+                parseCanonicalSelector(source.text)?.selector.list ?? [],
+                environment,
+              ) ?? []),
+      treeDependent: source.treeDependent && parent?.treeDependent !== false,
+      focusDependent: source.focusDependent && parent?.focusDependent !== false,
+    };
+    selectionBindings.set(rule, { source, parent, scoped, quirks, bound });
     return bound;
   }
 
@@ -8782,22 +8615,26 @@ export function createStyles(input: {
     return known;
   }
 
-  let userAgentMatchRevision: number | undefined;
+  let userAgentReads: ChangeDependency | undefined;
+  let userAgentMatchStamp: number | undefined;
   let userAgentMatchSiblings: WeakMap<Raw.ParentNode, Map<string, UserAgentMatches>> | undefined;
 
-  /** The user-agent matches of `element`, shared with its like siblings within one document revision. */
+  /**
+   * The user-agent matches of `element`, shared with its like siblings until the structure or an
+   * attribute those rules read changes.
+   */
   function sharedUserAgentMatches(
     element: Raw.Element,
     root: Raw.ParentNode | undefined,
   ): UserAgentMatches {
-    const revision = root === input.document ? input.styleRevision(root) : undefined;
     const parent = element.parentNode;
-    const key = revision === undefined || !parent ? undefined : userAgentSiblingKey(element, input);
+    const key = root === input.document && parent ? userAgentSiblingKey(element, input) : undefined;
     if (key === undefined || !parent) return matchUserAgentRules(element, input);
-    if (userAgentMatchRevision !== revision) {
-      // User-agent rules never read inline style, so matches outlive revisions that only it advanced.
-      if (!onlyInlineSteps(userAgentMatchRevision, revision)) userAgentMatchSiblings = undefined;
-      userAgentMatchRevision = revision;
+    userAgentReads ??= input.changes(["structure"], [...userAgentAttributes()]);
+    const stamp = userAgentReads.stamp();
+    if (userAgentMatchStamp !== stamp) {
+      userAgentMatchSiblings = undefined;
+      userAgentMatchStamp = stamp;
     }
     const siblings = (userAgentMatchSiblings ??= new WeakMap());
     let known = siblings.get(parent);
@@ -8828,7 +8665,8 @@ export function createStyles(input: {
         state === null ||
         input.shadowRoot(element) ||
         (inlineStyles?.get(element)?.style._length ?? 0) !== 0 ||
-        element.attrs.some((attr) => !attr.namespace && attr.name === "style" && attr.value)
+        element.attrs.some((attr) => !attr.namespace && attr.name === "style" && attr.value) ||
+        frameSizeInput(element, undefined)
           ? null
           : (userAgentSnapshot(element, input, state, siblingSnapshots(element)) ?? null);
       states.set(element, state);
@@ -8840,6 +8678,8 @@ export function createStyles(input: {
     node: Raw.Element,
     revision: number | undefined,
   ): PublicDeclaration | undefined {
+    // Snapshots hold light colors.
+    if (colorSchemes?.page.used === "dark") return;
     // Focus changes advance no revision; the focus ring is read on every call.
     if (adopted.get(input.document)?.values.length || input.statePseudos["focus-visible"]?.(node))
       return;
@@ -8922,7 +8762,7 @@ export function createStyles(input: {
   function readsOf(entries: SheetRecord[]): NonNullable<typeof sheetReads> {
     if (sheetReads?.entries === entries) return sheetReads;
     let text = false;
-    let names: Set<string> | undefined = new Set(userAgentAttributeNames());
+    let names: Set<string> | undefined = new Set(userAgentAttributes());
     let selectorOnly = [...names].some(isSelectorOnlyName);
     for (const record of entries) {
       const source = sourceReads(record);
@@ -8959,19 +8799,6 @@ export function createStyles(input: {
   /** True when no document rule's selector can read a `style` attribute (conservatively). */
   function selectorsIgnoreStyleAttribute(): boolean {
     return readsOf(collect(input.document)).names?.has("style") === false;
-  }
-
-  /** Whether every revision after `from` up to `to` was advanced by one CSSOM inline write. */
-  function onlyInlineSteps(from: number | undefined, to: number | undefined): boolean {
-    const steps = inlineSteps;
-    return (
-      steps !== undefined &&
-      from !== undefined &&
-      to !== undefined &&
-      from >= steps.base &&
-      from < to &&
-      to === steps.base + steps.count
-    );
   }
 
   /** Whether every revision after `proven` up to `current` was an inline write that `node` cannot see. */
@@ -9193,6 +9020,7 @@ export function createStyles(input: {
     const revision = input.styleRevision(root);
     const linked = linkedSheetRevision;
     pollDisabledSheets();
+    pollColorSchemes();
     const frames = computedFrames.get(node);
     if (completedFrame(frames?.target, node, revision)) return computedFrameView(frames.target);
     if (completedFrame(frames?.ancestor, node, revision)) {
@@ -9205,13 +9033,20 @@ export function createStyles(input: {
       revision !== undefined &&
       input.styleRevision(root) === revision &&
       linkedSheetRevision === linked;
-    if (!available.length && !scriptRegistrations && stableCollection && !input.isXML) {
+    if (
+      !available.length &&
+      !scriptRegistrations &&
+      stableCollection &&
+      !input.isXML &&
+      !registeringTrees(root)
+    ) {
       const snapshot = userAgentSnapshotView(node, revision);
       if (snapshot) return snapshot;
     }
     let proof: FrameRevision | undefined;
     if (stableCollection && !didAdoptStylesheets) {
-      const authorSheets = available.length !== 0;
+      // Edits to a shadow tree's sheet can register a property here.
+      const authorSheets = available.length !== 0 || input.hasShadowTrees();
       if (
         latestFrameRevision?.tree !== revision ||
         latestFrameRevision.linked !== linked ||
@@ -9227,12 +9062,7 @@ export function createStyles(input: {
   function sameCompletedEnvironment(frame: ComputedFrame, node: Raw.Element): boolean {
     if (frame.viewport) {
       const current = input.viewport();
-      if (
-        current.width !== frame.viewport.width ||
-        current.height !== frame.viewport.height ||
-        current.resolution !== frame.viewport.resolution
-      )
-        return false;
+      if (!sameMediaEnvironment(current, frame.viewport)) return false;
     }
     return (
       frame.baseURL === undefined || frame.baseURL === input.baseURL(input.ownerDocument(node))
@@ -9283,12 +9113,7 @@ export function createStyles(input: {
         const colorPair = logicalBorderColorShorthands.get(shorthand);
         if (colorPair) return splitLogicalBorderColors(shorthand, value)?.[colorPair.indexOf(name)];
         expanded = declaration();
-        if (shorthand === "outline") {
-          for (const [property, component] of splitOutline(value) ?? [])
-            expanded._setProperty(property, component, "");
-        } else {
-          expanded.setProperty(shorthand, value);
-        }
+        expanded.setProperty(shorthand, value);
         if (shorthand === "background-position") {
           const axes = splitBackgroundPosition(expanded.getPropertyValue(shorthand));
           if (axes) {
@@ -9331,8 +9156,7 @@ export function createStyles(input: {
           !statefulInline.test(name) &&
           !/[\t\n\f\r]| {2}/.test(value)
             ? // The inline recognizer's values are the ones inlineStyle() seeds into cssstyle.
-              (leanStoredValue(name, value) ??
-              parseInlineBlock(`${name}: ${value}`)?.entries[0]?.[1])
+              (leanStoredValue(name, value) ?? independentLonghand(name, value))
             : undefined;
         if (stored === undefined) {
           values.clear();
@@ -9347,6 +9171,7 @@ export function createStyles(input: {
           properties: [...values.keys()],
           borderOrder: undefined,
           lastBorderOrder: 0,
+          overlap: exactBlock,
         });
     }
     rememberSyntax(leanInlineViews, text, lean, 256);
@@ -9396,7 +9221,7 @@ export function createStyles(input: {
     specifiedFontSize: string | undefined;
     computedFontSize: number | undefined;
     color: string;
-    colorScheme: string;
+    colorScheme: ColorScheme;
     target: boolean;
   };
 
@@ -9415,7 +9240,7 @@ export function createStyles(input: {
     winners: ReadonlyMap<string, ComputedWinner>,
     values: ResolutionValues,
     resolver: ReturnType<typeof winningValueResolver>,
-    readViewport: () => Viewport,
+    readViewport: () => MediaEnvironment,
     readBaseURL: () => string,
     property?: string,
     inheritanceOnly: boolean | "independent" = false,
@@ -9435,6 +9260,7 @@ export function createStyles(input: {
     const placements = property === undefined ? custom?.placements : undefined;
     let placementIndex = 0;
     const result = declaration();
+    if (colorScheme === "dark") result._dark = true;
     const requested = property === undefined ? undefined : winners.get(property);
     const entries =
       property === undefined
@@ -9575,7 +9401,7 @@ export function createStyles(input: {
       if (isCustomProperty) {
         // The cascade already selected the case-sensitive name and discarded
         // importance. Custom tokens only need the declaration's value cleanup.
-        const tokens = cssInput(value).trim();
+        const tokens = trimCSS(value.replace(/\0/g, "\uFFFD"));
         result._setProperty(name, tokens || " ", "");
         continue;
       }
@@ -9640,8 +9466,11 @@ export function createStyles(input: {
         setComputedProperty(result, name, computed);
         continue;
       }
-      if (name === "outline-color" && value.toLowerCase() === "auto") {
-        result._setProperty(name, "auto", "");
+      if (
+        name === "caret-color" ||
+        (value.toLowerCase() === "auto" && (name === "outline-color" || name === "accent-color"))
+      ) {
+        result._setProperty(name, replaceSystemColors(value, colorScheme), "");
         continue;
       }
       // A colour computes with `currentcolor` kept as the keyword, so it inherits as one, as in
@@ -9723,8 +9552,14 @@ export function createStyles(input: {
         // A side a stored shorthand wrote (overflow, border-radius) is stored too.
         const source = logicalWins ? logical : physical;
         const stored = result._values.get(source);
-        const value = stored ?? result.getPropertyValue(source);
+        let value = stored ?? result.getPropertyValue(source);
         if (!value) continue;
+        if (logicalWins && logical.startsWith("background-position-")) {
+          const [block, , inline] = physicalBorderSides(writingMode, rtl);
+          const side = logical.endsWith("inline") ? inline : block;
+          value = computeFlowPositionAxis(value, side === "right" || side === "bottom");
+          result._setProperty(logical, value, "");
+        }
         if (stored === undefined) result._setProperty(source, value, "");
         result._setProperty(logicalWins ? physical : logical, value, "");
       }
@@ -9788,7 +9623,7 @@ export function createStyles(input: {
   function canDeferValues(
     winners: ReadonlyMap<string, ComputedWinner>,
     values: ResolutionValues,
-    viewport: Viewport | undefined,
+    viewport: MediaEnvironment | undefined,
     baseURL: string | undefined,
   ): boolean {
     if (
@@ -9823,7 +9658,10 @@ export function createStyles(input: {
     return true;
   }
 
-  function capturedEnvironment(viewport: Viewport | undefined, baseURL: string | undefined) {
+  function capturedEnvironment(
+    viewport: MediaEnvironment | undefined,
+    baseURL: string | undefined,
+  ) {
     return {
       readViewport() {
         if (!viewport) throw new Error("Expected a captured viewport");
@@ -9841,7 +9679,7 @@ export function createStyles(input: {
     winners: ReadonlyMap<string, ComputedWinner>,
     values: ResolutionValues,
     resolver: ReturnType<typeof winningValueResolver>,
-    viewport: Viewport | undefined,
+    viewport: MediaEnvironment | undefined,
     baseURL: string | undefined,
     units: number,
     characters: number,
@@ -9891,7 +9729,7 @@ export function createStyles(input: {
     winners: ReadonlyMap<string, ComputedWinner>,
     values: ResolutionValues,
     resolver: ReturnType<typeof winningValueResolver>,
-    viewport: Viewport | undefined,
+    viewport: MediaEnvironment | undefined,
     baseURL: string | undefined,
   ): DeferredComputed {
     // No DOM reads can occur after publication. Cascade inputs and the prior
@@ -9982,7 +9820,6 @@ export function createStyles(input: {
     pseudo?: string,
   ): PublicDeclaration {
     let reusableEligible = proof !== undefined;
-    // The subject index keys ids and classes by exact case, so quirks mode matches every rule.
     const quirks = input.quirks(node);
     // Set once a focus-dependent selector is a candidate anywhere along the computed path.
     let focusRevision: number | undefined;
@@ -10017,7 +9854,7 @@ export function createStyles(input: {
       return found;
     }
 
-    let viewport: Viewport | undefined;
+    let viewport: MediaEnvironment | undefined;
     let documentBase: string | undefined;
     // Only layered styles pay for a global ordering pass. The table lives for this
     // computation, so CSSOM edits, media changes and adoption need no invalidation cache.
@@ -10135,7 +9972,9 @@ export function createStyles(input: {
           const def = rule.view;
           for (const name of def.names) {
             try {
-              const registration = registeredProperty(
+              const sheet = rule.view.parentStyleSheet;
+              const { href, base } = sheet ? sheetState(sheet) : {};
+              const parsed = registeredProperty(
                 {
                   name,
                   syntax: def.syntax,
@@ -10145,7 +9984,7 @@ export function createStyles(input: {
                 undefined,
                 input.DOMException,
               );
-              definitions.set(name, registration);
+              definitions.set(name, withInitialBase(parsed, href ?? base ?? input.baseURL()));
             } catch (error) {
               // Invalid descriptors keep their CSSOM rule but do not enter the registration map.
               if (!(error instanceof input.DOMException && error.name === "SyntaxError"))
@@ -10158,17 +9997,38 @@ export function createStyles(input: {
       cache.set(target, order);
       return order;
     }
+    let sharedRegistrations: Map<string, RegisteredProperty> | undefined;
+    for (const registering of registeringTrees(root) ?? []) {
+      layerOrder(registering);
+      const found = registrationsByScope?.get(registering);
+      if (found) sharedRegistrations = new Map([...(sharedRegistrations ?? []), ...found]);
+    }
+    if (sharedRegistrations) reusableEligible = false;
     const parents: { node: Raw.Element; scope: Raw.ParentNode | undefined; pseudo?: string }[] =
       pseudo
         ? [
-            { node, scope: root, pseudo },
+            // `::after::marker` inherits from `::after`, which inherits from the element.
+            ...(pseudo.match(/::[^:()]+(?:\([^)]*\))?/g) ?? [])
+              .map((_, index, chain) => ({
+                node,
+                scope: root,
+                pseudo: chain.slice(0, index + 1).join(""),
+              }))
+              .reverse(),
             { node, scope: root },
           ]
         : [{ node, scope: root }];
     let inheritedFrame: ComputedFrame | undefined;
     let scope = root;
-    for (let parent = node.parentNode; parent;) {
+    for (let child = node, parent: Raw.ParentNode | null = node.parentNode; parent;) {
       if (tree.isElementNode(parent)) {
+        // A slotted element inherits from its slot.
+        const slot = input.shadowRoot(parent) && input.assignedSlot(child);
+        if (slot) {
+          parent = slot;
+          scope = input.styleScope(slot);
+        }
+        child = parent;
         if (proof && scope === root) {
           const known = computedFrames.get(parent)?.ancestor;
           if (completedFrame(known, parent, proof.tree)) {
@@ -10205,21 +10065,22 @@ export function createStyles(input: {
         const keys = new Set([`|${(subjectTypeName ??= elementLocalName(element).toLowerCase())}`]);
         for (const attr of element.attrs) {
           if (attr.namespace) continue;
-          if (attr.name === "id") keys.add(`#${attr.value}`);
+          if (attr.name === "id") keys.add(`#${asciiFold(attr.value)}`);
           if (attr.name === "class")
-            for (const name of attr.value.split(/[\t\n\f\r ]+/)) if (name) keys.add(`.${name}`);
+            for (const name of asciiFold(attr.value).split(/[\t\n\f\r ]+/))
+              if (name) keys.add(`.${name}`);
         }
         subjectKeys = keys;
         return keys;
       }
       function candidates(rules: Rule[], sheet: Sheet): Rule[] {
-        if (activePseudo || quirks || !privateSheet(sheet)) return rules;
+        if (activePseudo || !privateSheet(sheet)) return rules;
         const index = cascadeSubjectIndex(rules, cascadeRuleIndexes, identityRule);
         return index ? indexedSubjects(index, elementSubjectKeys()) : rules;
       }
       let prior = result;
       const parentFrame = frame;
-      const role = element === node && (!pseudo || activePseudo) ? "target" : "ancestor";
+      const role = element === node && activePseudo === pseudo ? "target" : "ancestor";
       const documentChild = element.parentNode?.nodeName === "#document";
       let previous = activePseudo ? undefined : computedFrames.get(element)?.[role];
       let siblingAdopted = false;
@@ -10243,6 +10104,10 @@ export function createStyles(input: {
         : !activePseudo && !!userAgent?.focus;
       for (const { rule, specificity } of userAgent?.rules ?? [])
         inputs.push(userAgentInput(rule, specificity));
+      if (!matched && !activePseudo) {
+        const frameSize = frameSizeInput(element, previous?.inputs?.[inputs.length]);
+        if (frameSize) inputs.push(frameSize);
+      }
       if (matched) {
         // What matching would have recorded besides the inputs; its proof rules out the rest.
         for (const source of inputs)
@@ -10253,6 +10118,7 @@ export function createStyles(input: {
       }
       function sameEnvironment(cached: ComputedFrame): boolean {
         if (
+          cached.schemes !== colorSchemes ||
           (cached.substitution && !cached.staticSubstitution) ||
           cached.siblingColor ||
           cached.registered ||
@@ -10262,10 +10128,7 @@ export function createStyles(input: {
         const currentViewport = cached.viewport && (viewport ??= input.viewport());
         const sameViewport =
           !cached.viewport ||
-          (currentViewport &&
-            cached.viewport.width === currentViewport.width &&
-            cached.viewport.height === currentViewport.height &&
-            cached.viewport.resolution === currentViewport.resolution);
+          (currentViewport && sameMediaEnvironment(cached.viewport, currentViewport));
         const currentBase =
           cached.baseURL === undefined
             ? undefined
@@ -10296,10 +10159,13 @@ export function createStyles(input: {
       if (reusableEligible && (userAgent?.direction || input.shadowRoot(element)))
         reusableEligible = false;
       let borderColorBlock = 0;
-      let collectLosers = false,
-        hasHistory = false,
+      let hasHistory = false,
         hasRollback = false;
-      let outerPart: { host: Raw.Element; names: Set<string>; depth: number } | undefined;
+      // Hosts exposing this element's parts to the tree being applied; `local` marks the host of
+      // that tree itself, which `:host::part()` names.
+      type PartExposure = { host: Raw.Element; names: ReadonlySet<string>; local: boolean };
+      let partExposures: readonly PartExposure[] = [];
+      let outerPart: { depth: number } | undefined;
       function take(
         style: DeclarationImplementation,
         weight: number,
@@ -10337,6 +10203,7 @@ export function createStyles(input: {
             });
           return;
         }
+        const identity = declarationIdentity(style);
         let entries: CascadeEntry[] | undefined;
         const declarationOrder = borderColorSourceOrder.get(style);
         let index = 0;
@@ -10378,7 +10245,7 @@ export function createStyles(input: {
         if (
           !entries &&
           old &&
-          old.declaration === style &&
+          old.declaration === identity &&
           old.weight === weight &&
           old.outerDepth === depth &&
           old.hostContext === hostContext &&
@@ -10395,18 +10262,29 @@ export function createStyles(input: {
             proximity,
             layerIndex,
             entries: entries ?? old?.entries ?? [],
-            declaration: style,
+            declaration: identity,
             ...(depth !== undefined && { outerDepth: depth }),
           });
         }
       }
-      let sheetRegistrations: Map<string, RegisteredProperty> | undefined;
+      let sheetRegistrations = sharedRegistrations;
       let activeSlot: Raw.Element | undefined;
+      function activeScopes(
+        source: ScopeSource,
+        sheet: Sheet,
+        parentSelection: RuleSelection | undefined,
+        scoped: ScopedRoot | undefined,
+        targetScope: Raw.ParentNode | undefined,
+      ): ScopedRoot[] {
+        const boundaries = scopeBoundaries(source, parentSelection, scoped !== undefined, quirks);
+        if (!boundaries.treeDependent) reusableEligible = false;
+        return scopingRoots(boundaries, element, sheet, targetScope, scoped);
+      }
       function apply(
         sheet: Sheet,
         rules: Rule[],
         hostContext: boolean,
-        scoped?: { root: Raw.ParentNode; proximity: number },
+        scoped?: ScopedRoot,
         parentSelection?: RuleSelection,
         layerIndex?: number,
         targetScope: Raw.ParentNode | undefined = scope,
@@ -10444,7 +10322,6 @@ export function createStyles(input: {
             continue;
           }
           if (rule.kind === "supports") {
-            reusableEligible = false;
             if (rule.view.matches)
               apply(
                 sheet,
@@ -10458,28 +10335,25 @@ export function createStyles(input: {
             continue;
           }
           if (rule.kind === "import") {
-            reusableEligible = false;
             if (rule.imported) {
               let importedLayer = layerIndex;
-              if (rule.view.layerName !== null) {
-                collectLosers = true;
-                importedLayer = layerOrder(targetScope).get(rule);
-              }
-              apply(
-                rule.imported.sheet,
-                rule.imported.rules,
-                hostContext,
-                scoped,
-                parentSelection,
-                importedLayer,
-                targetScope,
-              );
+              if (rule.view.layerName !== null) importedLayer = layerOrder(targetScope).get(rule);
+              for (const scopedRoot of rule.scope
+                ? activeScopes(rule.scope, sheet, parentSelection, scoped, targetScope)
+                : [scoped])
+                apply(
+                  rule.imported.sheet,
+                  rule.imported.rules,
+                  hostContext,
+                  scopedRoot,
+                  parentSelection,
+                  importedLayer,
+                  targetScope,
+                );
             }
             continue;
           }
           if (rule.kind === "layer-block") {
-            reusableEligible = false;
-            collectLosers = true;
             apply(
               sheet,
               rule.rules,
@@ -10492,53 +10366,21 @@ export function createStyles(input: {
             continue;
           }
           if (rule.kind === "scope") {
-            reusableEligible = false;
-            const boundaries = scopeBoundaries(rule, sheet, parentSelection);
-            if (!boundaries) continue;
-            const { root: rootSelectors, limit: limitSelectors } = boundaries;
-            const ownerParent = sheetState(sheet).owner?.parentNode;
-            const implicitRoot =
-              ownerParent && tree.isElementNode(ownerParent)
-                ? ownerParent
-                : (scope ?? input.document);
-            const path: Raw.Element[] = [];
-            for (
-              let candidate: Raw.ParentNode | null = element;
-              candidate;
-              candidate = tree.isElementNode(candidate) ? candidate.parentNode : null
-            ) {
-              const root = candidate;
-              const isRoot = rootSelectors
-                ? tree.isElementNode(root) &&
-                  rootSelectors.entries.some(({ match }) => match(root, scoped?.root))
-                : root === (scoped?.root ?? implicitRoot);
-              if (isRoot) {
-                const limited =
-                  limitSelectors &&
-                  path.some((node) =>
-                    limitSelectors.entries.some(({ match }) => match(node, root)),
-                  );
-                // Different roots can make different :scope selectors match.
-                if (!limited)
-                  apply(
-                    sheet,
-                    rule.rules,
-                    hostContext,
-                    { root, proximity: path.length },
-                    scopeSelection(root),
-                    layerIndex,
-                    targetScope,
-                  );
-              }
-              if (candidate === scoped?.root) break;
-              if (tree.isElementNode(candidate)) path.push(candidate);
-            }
+            for (const scopedRoot of activeScopes(
+              rule.scope,
+              sheet,
+              parentSelection,
+              scoped,
+              targetScope,
+            ))
+              apply(sheet, rule.rules, hostContext, scopedRoot, undefined, layerIndex, targetScope);
             continue;
           }
           if (
             rule.kind === "layer-statement" ||
             rule.kind === "namespace" ||
             rule.kind === "view-transition" ||
+            rule.kind === "font-palette-values" ||
             rule.kind === "counter-style" ||
             rule.kind === "font-face" ||
             rule.kind === "function" ||
@@ -10552,31 +10394,30 @@ export function createStyles(input: {
           )
             continue;
           const selection =
-            rule.kind === "style" ? styleSelection(rule, parentSelection, quirks) : undefined;
+            rule.kind === "style"
+              ? styleSelection(rule, parentSelection, scoped !== undefined, quirks)
+              : undefined;
           const selectors =
             rule.kind === "nested-declarations"
-              ? (parentSelection?.entries ?? [])
+              ? (parentSelection?.entries ?? (scoped ? scopeRootEntries : []))
               : rule.kind === "declaration"
                 ? rule.selectors
                 : (selection?.entries ?? []);
           let score = -1;
           for (const entry of selectors) {
-            if (entry.part) {
-              if (hostContext || entry.part.local === !!outerPart) continue;
-              const host = outerPart?.host ?? (scope && input.shadowHost(scope));
-              if (!host || !entry.part.origin(host)) continue;
-              const names =
-                outerPart?.names ??
-                new Set(
-                  (
-                    element.attrs.find((attr) => !attr.namespace && attr.name === "part")?.value ??
-                    ""
-                  ).split(/[\t\n\f\r ]+/),
-                );
-              if (!entry.part.names.every((name) => names.has(name))) continue;
+            const { part, specificity, host, subjectKey, subjectType } = entry;
+            if (part) {
+              if (
+                hostContext ||
+                !partExposures.some(
+                  (exposure) =>
+                    part.names.every((name) => exposure.names.has(name)) &&
+                    part.origin(exposure.host, scoped?.root, exposure.local),
+                )
+              )
+                continue;
               reusableEligible = false;
             } else if (outerPart) continue;
-            const { specificity, hostOnly, subjectKey, subjectType } = entry;
             const match = activePseudo
               ? entry.pseudo &&
                 (entry.pseudo.text === activePseudo || entry.pseudo.text === pseudoFamily)
@@ -10585,8 +10426,9 @@ export function createStyles(input: {
               : entry.match;
             if (
               match === neverMatchesElement ||
-              hostOnly !== hostContext ||
-              (entry.slot ? !activeSlot || !entry.slot(activeSlot, scoped?.root) : !!activeSlot) ||
+              (entry.slot
+                ? !activeSlot || !entry.slot(activeSlot, scoped?.root)
+                : activeSlot || (hostContext && !host)) ||
               (subjectType !== undefined &&
                 subjectType !== (subjectTypeName ??= elementLocalName(element).toLowerCase())) ||
               (subjectKey !== undefined && !elementSubjectKeys().has(subjectKey))
@@ -10594,24 +10436,17 @@ export function createStyles(input: {
               continue;
             // A stateful selector can only affect this frame if its subject is a candidate.
             if (reusableEligible) {
-              if (!selection) reusableEligible = false;
-              else if (
-                !(selection.treeDependent ??= queryDependsOnlyOnTree(
-                  selection.text.replace(revisionedPseudos, ":is(*)"),
-                ))
-              ) {
-                if (
-                  (selection.focusDependent ??= queryDependsOnTreeOrFocus(
-                    selection.text.replace(revisionedPseudos, ":is(*)"),
-                  ))
-                ) {
+              const read = selection ?? parentSelection;
+              if (read && !read.treeDependent) {
+                if (read.focusDependent) {
                   const revision = input.focusRevision();
                   reusableEligible = focusRevision === undefined || focusRevision === revision;
                   focusRevision = revision;
                 } else reusableEligible = false;
               }
             }
-            if (match(element, scoped?.root)) score = Math.max(score, specificity);
+            if (match(element, scoped?.root, hostContext && !activeSlot))
+              score = Math.max(score, specificity);
           }
           if (score >= 0) {
             const immutable = privateSheet(sheet);
@@ -10621,10 +10456,8 @@ export function createStyles(input: {
                 : ruleDeclaration(rule.view);
             take(style, score, hostContext, base ?? href, scoped?.proximity, layerIndex, immutable);
           }
-          if (rule.kind === "style" && rule.rules.length) {
-            reusableEligible = false;
+          if (rule.kind === "style" && rule.rules.length)
             apply(sheet, rule.rules, hostContext, scoped, selection, layerIndex, targetScope);
-          }
         }
       }
       function applyScope(target: Raw.ParentNode | undefined, hostContext: boolean): void {
@@ -10633,7 +10466,7 @@ export function createStyles(input: {
         // Only private, individually anchored sheets can be omitted; unindexed
         // groups keep their exact place in document order.
         const index =
-          !activePseudo && !hostContext && !outerPart && !didAdoptStylesheets && !quirks
+          !activePseudo && !hostContext && !outerPart && !didAdoptStylesheets
             ? cascadeSubjectIndex(
                 records,
                 cascadeSheetIndexes,
@@ -10656,21 +10489,20 @@ export function createStyles(input: {
             );
         }
       }
-      if (!matched) applyScope(scope, false);
+      const partHost = !matched && scope ? input.shadowHost(scope) : undefined;
       const exposed =
-        !matched &&
-        scope &&
-        input.shadowHost(scope) &&
-        element.attrs.find((attr) => !attr.namespace && attr.name === "part")?.value;
-      if (exposed && scope) {
-        let host = input.shadowHost(scope);
-        let names = new Set(exposed.split(/[\t\n\f\r ]+/).filter(Boolean));
+        partHost && element.attrs.find((attr) => !attr.namespace && attr.name === "part")?.value;
+      const exposedNames = new Set(exposed?.split(/[\t\n\f\r ]+/).filter(Boolean));
+      if (partHost && exposedNames.size)
+        partExposures = [{ host: partHost, names: exposedNames, local: true }];
+      if (!matched) applyScope(scope, false);
+      if (partHost && exposedNames.size) {
+        let host: Raw.Element | undefined = partHost;
+        let names = exposedNames;
         let depth = 0;
         while (host && names.size) {
           const outer = input.styleScope(host);
           if (!outer) break;
-          outerPart = { host, names, depth: ++depth };
-          applyScope(outer, false);
           const forwarded = new Set<string>();
           for (const mapping of (
             host.attrs.find((attr) => !attr.namespace && attr.name === "exportparts")?.value ?? ""
@@ -10681,10 +10513,18 @@ export function createStyles(input: {
               );
             if (match && names.has(match[1]!)) forwarded.add(match[2] ?? match[1]!);
           }
+          const outerHost: Raw.Element | undefined = input.shadowHost(outer);
+          partExposures = [
+            { host, names, local: false },
+            ...(outerHost ? [{ host: outerHost, names: forwarded, local: true }] : []),
+          ];
+          outerPart = { depth: ++depth };
+          applyScope(outer, false);
           names = forwarded;
-          host = input.shadowHost(outer);
+          host = outerHost;
         }
         outerPart = undefined;
+        partExposures = [];
       }
       const shadow = !matched && input.shadowRoot(element);
       if (shadow) applyScope(shadow, true);
@@ -10702,8 +10542,8 @@ export function createStyles(input: {
         const text = element.attrs.find((attr) => !attr.namespace && attr.name === "style")?.value;
         // attr() reads attribute writes that `observes` lets pass without a revision.
         if (text && /attr\(|\\/i.test(text)) reusableEligible = false;
-        const inline = inlineStyles?.get(element)?.style;
-        if (inline) take(inline, 2 ** 52);
+        const inline = inlineStyles?.get(element);
+        if (inline && inline.state !== "stale") take(inline.style, 2 ** 52);
         // A lean view leaves el.style unmaterialized; its values hold no URL needing a base.
         else if (text) take(leanInlineDeclaration(text) ?? inlineStyle(element), 2 ** 52);
       }
@@ -10740,6 +10580,12 @@ export function createStyles(input: {
           // shares the owner's immutable values, including a deferred publisher.
           const copy: ComputedFrame = {
             ...previous,
+            // Equal inputs can come from another sheet's rules; a later edit names its own rule.
+            inputs: inputs.every(
+              ({ declaration }, index) => declaration === previous!.inputs?.[index]?.declaration,
+            )
+              ? previous.inputs
+              : inputs,
             family: previous.family ?? previous,
             reuse: undefined,
             focusRevision: undefined,
@@ -10804,6 +10650,10 @@ export function createStyles(input: {
         let variableCustomProperty = false;
         let tokenReaders: string[] | undefined;
 
+        // `revert-layer` can bring back a declaration that lost to one in the layer it removes.
+        let collectLosers = inputs.some(({ layerIndex }) => layerIndex !== undefined);
+        // `revert-rule` on one side of a flow-relative pair also removes its rule's other side.
+        let revertsPairedRule = false;
         // Cached frames return above without allocating winner-expansion closures.
         const consider = (name: string, candidate: Winner): void => {
           const previous = winners.get(name);
@@ -10849,22 +10699,29 @@ export function createStyles(input: {
                 ? source.outerDepth / (2 * (source.outerDepth + 1))
                 : 0;
             // User-agent declarations: normal below every author origin, important above.
+            // Presentational hints sit between the two.
             const context = source.userAgent
               ? important
                 ? Infinity
                 : -1
-              : important
-                ? hostContext
-                  ? source.outerDepth === -1
-                    ? 2.75
-                    : 3
-                  : 2 - offset
-                : hostContext
-                  ? source.outerDepth === -1
-                    ? 0.25
-                    : 0
-                  : 1 + offset;
-            if (value.length === 11 && value.toLowerCase() === "revert-rule") continue;
+              : source.presentational
+                ? -0.5
+                : important
+                  ? hostContext
+                    ? source.outerDepth === -1
+                      ? 2.75
+                      : 3
+                    : 2 - offset
+                  : hostContext
+                    ? source.outerDepth === -1
+                      ? 0.25
+                      : 0
+                    : 1 + offset;
+            if (value.length === 11 && value.toLowerCase() === "revert-rule") {
+              // Without a pair, a rule holds one declaration per name, so skipping it suffices.
+              if (!logicalCounterparts.has(name)) continue;
+              hasRollback = revertsPairedRule = true;
+            }
             if (
               (value.length === 6 || value.length === 12) &&
               /^(?:revert|revert-layer)$/i.test(value)
@@ -10897,10 +10754,14 @@ export function createStyles(input: {
               }
               environmentSubstitution ||=
                 (evaluated && !tokenReader && !dependsOnWinnersOnly(value)) ||
-                (name.startsWith("--") && /\)var\(/i.test(value)) ||
+                (value.includes("var(") &&
+                  (name.startsWith("--") ? exactCustomSubstitution : computedVariableName).test(
+                    value,
+                  )) ||
                 ((name === "container-type" || name === "container") &&
                   /(?:^|[ /])(?:inline-)?size(?:$| )/.test(value)) ||
                 (value.includes("(") && substitutionFunction.test(value)) ||
+                (value.includes("{") && variableSyntax.test(value) && !name.startsWith("--")) ||
                 (!name.startsWith("--") && elementDimension.test(value));
               usesSubstitution ||= evaluated || environmentSubstitution;
             }
@@ -10969,15 +10830,12 @@ export function createStyles(input: {
               name === "flex" ||
               borderShorthands.has(name) ||
               boxShorthands.has(name) ||
-              ((name === "font" || name === "background") && !variableSyntax.test(value))
+              (/^(?:font|background|text-decoration)$/.test(name) && !variableSyntax.test(value))
             )
               continue;
             consider(name, winner);
           }
         };
-        if (activePseudo === "::before" || activePseudo === "::after")
-          winners.set("content", { context: -1, weight: 0, value: "none" });
-        if (pseudoDisplay) winners.set("display", { context: -1, weight: 0, value: pseudoDisplay });
         const block = themeEntries && themeBlocks.get(themeEntries);
         // Only a single contribution may own each projected name. Its first name
         // marks the original insertion position while ordinary winners are resolved.
@@ -10991,47 +10849,91 @@ export function createStyles(input: {
             ? block
             : undefined;
         const marker = theme?.names[0];
-        for (const source of inputs) {
-          if (theme && marker && source.entries === themeEntries) {
-            winners.set(marker, { context: 0, weight: 0, value: "" });
-          } else expand(source);
+        const collectWinners = (): void => {
+          if (pseudoDisplay)
+            winners.set("display", { context: -1, weight: 0, value: pseudoDisplay });
+          for (const source of inputs) {
+            if (theme && marker && source.entries === themeEntries) {
+              winners.set(marker, { context: 0, weight: 0, value: "" });
+            } else expand(source);
+          }
+        };
+        collectWinners();
+        if (revertsPairedRule && !collectLosers) {
+          // The declarations the removed rule outranked were dropped; collect them as well.
+          collectLosers = true;
+          winners.clear();
+          collectWinners();
         }
+        /** The pairs of flow-relative and physical longhands in this element's own flow. */
+        const flowPairs = (): ReadonlyMap<string, string> => {
+          const flow = (name: string, initial: string): string => {
+            const value = winners.get(name)?.value.toLowerCase() ?? "inherit";
+            // shortcut: a var() direction or writing mode counts as inherited here; substitute it first if pages rely on that
+            return value === "initial"
+              ? initial
+              : /^(?:inherit|unset)$|\(/.test(value)
+                ? prior?.getPropertyValue(name) || initial
+                : value;
+          };
+          const writingMode = flow("writing-mode", "horizontal-tb");
+          const rtl =
+            flow("direction", "ltr") === "rtl" &&
+            !(
+              writingMode.startsWith("vertical-") && flow("text-orientation", "mixed") === "upright"
+            );
+          return logicalPairs(writingMode, rtl);
+        };
         // Flat styles avoid allocating rollback exclusions or scanning untouched UA winners.
         if (hasRollback) {
-          for (const [name, winner] of winners) {
-            let current: Winner | undefined = winner;
+          const isRollback = ({ value }: Winner) => /^revert(?:-layer|-rule)?$/i.test(value);
+          /** The declaration left after every rollback among `chains`, histories headed by winners. */
+          const rolledBack = (...chains: Winner[]): Winner | undefined => {
+            const candidates: Winner[] = [];
+            // Each history is a finite list of losing declarations.
+            for (const chain of chains)
+              for (let at: Winner | undefined = chain; at; at = at.previous) candidates.push(at);
             const excluded: Winner[] = [];
-            // Each rollback excludes at least its own declaration from this finite candidate chain.
-            while (current && /^(?:revert|revert-layer)$/i.test(current.value)) {
-              excluded.push(current);
+            // Each pass excludes at least the rollback that led to it.
+            for (;;) {
               let best: Winner | undefined;
-              for (
-                let candidate: Winner | undefined = winner;
-                candidate;
-                candidate = candidate.previous
-              ) {
-                const blocked = excluded.some((rollback) => {
-                  if (rollback.value.toLowerCase() === "revert") return candidate.context >= 0;
-                  if (candidate.context < 0) return false;
-                  const sameContext =
-                    (candidate.context === 0 || candidate.context === 3) ===
-                    (rollback.context === 0 || rollback.context === 3);
-                  if (!sameContext) return false;
-                  if (rollback.layerIndex === Infinity) return candidate.layerIndex === Infinity;
-                  // Important rollback removes the current layer and every normal/important
-                  // declaration between its two levels in the cascade, including inline normals.
-                  return (candidate.layerIndex ?? Infinity) >= (rollback.layerIndex ?? Infinity);
-                });
-                if (!blocked && (!best || outranks(candidate, best))) best = candidate;
-              }
-              current = best;
+              for (const candidate of candidates)
+                if (
+                  !excluded.some((rollback) => rollbackRemoves(rollback, candidate)) &&
+                  (!best || outranks(candidate, best))
+                )
+                  best = candidate;
+              if (!best || !isRollback(best)) return best;
+              excluded.push(best);
             }
+          };
+          const settle = (name: string, current: Winner | undefined): void => {
             if (!current) winners.delete(name);
-            else {
-              if (current.previous) current.previous = undefined;
-              if (current !== winner) winners.set(name, current);
+            else if (current !== winners.get(name)) winners.set(name, current);
+          };
+          const pairedRollbacks = new Set<string>();
+          for (const [name, winner] of winners) {
+            if (!isRollback(winner)) continue;
+            if (logicalCounterparts.has(name)) pairedRollbacks.add(name);
+            else settle(name, rolledBack(winner));
+          }
+          if (pairedRollbacks.size) {
+            // The two sides of a pair share one cascade, so a rollback removes both.
+            for (const [logical, physical] of flowPairs()) {
+              if (!pairedRollbacks.has(logical) && !pairedRollbacks.has(physical)) continue;
+              const logicalWinner = winners.get(logical);
+              const physicalWinner = winners.get(physical);
+              const current = rolledBack(
+                ...[logicalWinner, physicalWinner].filter((winner) => winner !== undefined),
+              );
+              let isLogical = false;
+              for (let at = logicalWinner; at && !isLogical; at = at.previous)
+                isLogical = at === current;
+              settle(logical, isLogical ? current : undefined);
+              settle(physical, isLogical ? undefined : current);
             }
           }
+          for (const winner of winners.values()) if (winner.previous) winner.previous = undefined;
         } else if (hasHistory) {
           for (const winner of winners.values()) if (winner.previous) winner.previous = undefined;
         }
@@ -11039,19 +10941,22 @@ export function createStyles(input: {
           sheetRegistrations && scriptRegistrations
             ? new Map([...sheetRegistrations, ...scriptRegistrations])
             : (scriptRegistrations ?? sheetRegistrations);
-        if (registrations)
+        if (registrations) {
+          const inheritedBlock = prior && inheritedCustomBlocks?.get(prior)?.block;
           for (const [name, registration] of registrations) {
             const current = winners.get(name);
             if (
               current?.value === "initial" ||
               ((!current || current.value === "unset") &&
-                (!registration.inherits || !prior?.getPropertyValue(name)))
+                (!registration.inherits ||
+                  !(inheritedBlock?.values.get(name) ?? prior?.getPropertyValue(name))))
             ) {
               if (registration.initialValue !== undefined)
                 winners.set(name, { context: -1, weight: 0, value: registration.initialValue });
               else winners.delete(name);
             }
           }
+        }
         // Custom properties keep jsdom's text only through the frame the skipped longhand made.
         if (skippedFrame && variableCustomProperty) usesSubstitution = true;
         const substitutionValues =
@@ -11122,9 +11027,13 @@ export function createStyles(input: {
                 placements.push({ before: name, end: customEnd });
                 placedEnd = customEnd;
               }
+              // A flow-relative longhand inherits the parent's physical one in this element's flow.
+              const source =
+                (value === "inherit" && logicalCounterparts.has(name) && flowPairs().get(name)) ||
+                name;
               winners.set(name, {
                 ...(winner ?? { context: 0, weight: 0 }),
-                value: tokens ?? prior?.getPropertyValue(name) ?? "",
+                value: tokens ?? prior?.getPropertyValue(source) ?? "",
               });
             }
           }
@@ -11243,6 +11152,7 @@ export function createStyles(input: {
                     new Map([["font-size", rootFontSize + "px"]]),
                     !!input.isXML,
                     baseURL,
+                    colorSchemes ?? lightSchemes,
                     registrations,
                   );
             inheritedFrame = substitutionFrame(
@@ -11251,6 +11161,7 @@ export function createStyles(input: {
               inheritedValues,
               !!input.isXML,
               baseURL,
+              colorSchemes ?? lightSchemes,
               registrations,
             );
           }
@@ -11267,6 +11178,7 @@ export function createStyles(input: {
             substitutionValues,
             !!input.isXML,
             baseURL,
+            colorSchemes ?? lightSchemes,
             registrations,
             // css-substitution supplies the user-agent origin itself.
             inputs.filter((source) => !source.userAgent),
@@ -11290,16 +11202,17 @@ export function createStyles(input: {
         const specifiedScheme = winners.get("color-scheme")?.value;
         const scheme =
           specifiedScheme === undefined ? undefined : resolveValue("color-scheme", specifiedScheme);
-        const colorScheme =
+        const colorScheme = usedColorScheme(
           scheme === undefined ||
-          scheme === "unset" ||
-          scheme === "inherit" ||
-          scheme === "revert" ||
-          scheme === "revert-layer"
+            scheme === "unset" ||
+            scheme === "inherit" ||
+            scheme === "revert" ||
+            scheme === "revert-layer"
             ? prior?.getPropertyValue("color-scheme") || "normal"
             : scheme === "initial"
               ? "normal"
-              : scheme;
+              : scheme,
+        );
         if (!prior) color = systemColor("canvastext", colorScheme) ?? initialColor;
         const specifiedColor = winners.get("color")?.value;
         let resolvedColor =
@@ -11346,9 +11259,18 @@ export function createStyles(input: {
           if (value === "inherit") return prior?.getPropertyValue(name) || fallback;
           return value && !/^(?:initial|unset|revert(?:-layer)?)$/.test(value) ? value : fallback;
         };
-        const display = layoutValue("display", "inline");
+        let display = layoutValue("display", "inline");
+        if (
+          activePseudo === "::before" || activePseudo === "::after"
+            ? layoutValue("content", "normal") === "normal"
+            : activePseudo === "::marker" &&
+              !/\blist-item\b/.test(prior?.getPropertyValue("display") ?? "")
+        )
+          winners.set("content", { context: -1, weight: 0, value: "none" });
         const rootBox = documentChild && !activePseudo;
         let transformedDisplay: string | undefined;
+        if (display.includes("math") && (activePseudo || element.namespaceURI !== html.NS.MATHML))
+          transformedDisplay = display = display.includes("block") ? "block" : "inline";
         if (display === "contents") {
           if (rootBox) transformedDisplay = "block";
         } else if (
@@ -11522,6 +11444,7 @@ export function createStyles(input: {
           rootFontSize,
           color,
           viewport: viewport && { ...viewport },
+          schemes: colorSchemes,
           baseURL: documentBase,
           focusRevision: undefined,
           custom: custom || undefined,
@@ -11611,6 +11534,9 @@ export function createStyles(input: {
     get CSSViewTransitionRule() {
       return ruleInterfaces().CSSViewTransitionRule;
     },
+    get CSSFontPaletteValuesRule() {
+      return ruleInterfaces().CSSFontPaletteValuesRule;
+    },
     get CSSFunctionRule() {
       return ruleInterfaces().CSSFunctionRule;
     },
@@ -11675,6 +11601,7 @@ export function createStyles(input: {
     adopted: (root: Raw.ParentNode) => adoption(root).view,
     setAdopted,
     applySheet,
+    pendingImports: (node: Raw.Element) => sheets.get(node)?.imports,
     applyInline,
     captureInlineBase: inlineStyle,
     exposeSheet,
@@ -11682,6 +11609,7 @@ export function createStyles(input: {
     computedStyle,
     computedPseudoTarget,
     pseudoStyle(node: Raw.Element, root: Raw.ParentNode, pseudo: string) {
+      pollColorSchemes();
       return computeStyle(node, root, collect(root), undefined, undefined, pseudo);
     },
     liveView(
@@ -11702,6 +11630,7 @@ export function createStyles(input: {
           if (!eligible()) return;
           const revision = input.styleRevision(input.document);
           pollDisabledSheets();
+          pollColorSchemes();
           if (snapshot && completedFrame(frame, node, revision)) return snapshot;
           // A completed document frame proves the element is still where read() found it: moving
           // it, or installing a shadow root above it, advances the revision. So a fresh view of an
@@ -11723,6 +11652,7 @@ export function createStyles(input: {
             !input.isXML &&
             !collect().length &&
             !adopted.get(input.document)?.values.length &&
+            !registeringTrees(input.document) &&
             !input.statePseudos["focus-visible"]?.(node)
           ) {
             frame = undefined;

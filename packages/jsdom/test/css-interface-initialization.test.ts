@@ -25,7 +25,7 @@ it("exposes CSS declaration accessors before loading the style engine", () => {
         set.call(style, "red");
         assert.equal(get.call(style), "red");
         assert.equal(Object.keys(require.cache).some(path => path.endsWith("/css-runtime.cjs")), false);
-        set.call(style, "rgb(0, 0, 255)");
+        set.call(style, "hsl(240, 100%, 50%)");
         assert.equal(get.call(style), "rgb(0, 0, 255)");
         assert.equal(Object.keys(require.cache).some(path => path.endsWith("/css-runtime.cjs")), true);
         process.stdout.write("verified");

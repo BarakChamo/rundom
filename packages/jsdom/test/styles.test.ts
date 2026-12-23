@@ -88,7 +88,7 @@ describe("Window stylesheets", () => {
 
   it("updates unread declarations after viewport and CSSOM edits and clears them on detachment", () => {
     // Given: a declaration whose width and visibility depend on media and a custom property.
-    const { window } = new JSDOM(
+    const { window } = createWindow(
       "<style>@media (min-width: 500px) { main { --gap: 10px } " +
         "p { width: calc(10vw + var(--gap)); visibility: hidden } }</style><main><p></p></main>",
     );
@@ -385,7 +385,7 @@ describe("Window stylesheets", () => {
 
   it("checks the style revision after a reentrant viewport read", () => {
     // Given: a warm computed frame whose width depends on the viewport.
-    const { window } = new JSDOM(
+    const { window } = createWindow(
       "<style>.original { width: 10vw } .changed { width: 25px }</style>" +
         '<main><p class="original"></p></main>',
     );
@@ -420,7 +420,7 @@ describe("Window stylesheets", () => {
 
   it("refreshes inherited style after live state, viewport and sheet edits", () => {
     // Given: a styled ancestor, a live selector, and two children that inherit its theme.
-    const { window } = new JSDOM(`
+    const { window } = createWindow(`
       <style>
         @media (min-width: 700px) { .theme { --space: 6px } }
         .theme:has(:checked) { --space: 9px }
@@ -458,7 +458,7 @@ describe("Window stylesheets", () => {
   });
 
   it("tracks a new media dependency when the existing winners remain the same", () => {
-    const { window } = new JSDOM(
+    const { window } = createWindow(
       "<style>main { --space: 3px } p { width: var(--space) }</style>" +
         "<main><p>one</p><p>two</p></main>",
     );
@@ -886,14 +886,15 @@ it("applies adopted stylesheets in order and isolates shadow scopes", () => {
     expect(() => {
       window.document.adoptedStyleSheets = [window.document.styleSheets[0]!];
     }).toThrow("Only constructed stylesheets");
-    expect(adopted).toEqual([red]);
+    // As in Web IDL, the list was emptied before the refused sheet was reached.
+    expect(adopted).toEqual([]);
   } finally {
     window.close();
   }
 });
 
 it("evaluates adopted stylesheet media rules against the current viewport", () => {
-  const { window } = new JSDOM("<p>Responsive</p>");
+  const { window } = createWindow("<p>Responsive</p>");
   try {
     const p = window.document.querySelector("p");
     if (!p) throw new Error("Expected a paragraph");
@@ -1441,13 +1442,22 @@ it("recognizes details content pseudo-element selectors in CSSOM and feature que
     const rule = window.document.styleSheets[0]?.cssRules[0];
     const target = window.document.querySelector("details");
     if (rule?.type !== 1 || !target) throw new Error("Expected a details element and rule");
-    for (const suffix of ["", "::before", "::first-line", ":hover", ":lang(en)"]) {
+    for (const suffix of [
+      "",
+      "::before",
+      "::first-line",
+      ":hover",
+      ":lang(en)",
+      ":nth-of-type(2)",
+      ":has(a)",
+      "::part(a)",
+    ]) {
       const selector = `details::details-content${suffix}`;
       expect(window.CSS.supports(`selector(${selector})`)).toBe(true);
       rule.selectorText = selector;
       expect(rule.selectorText).toBe(selector);
     }
-    for (const suffix of [":nth-of-type(2)", ":has(a)", "::part(a)", ".child", " > p"]) {
+    for (const suffix of [".child", " > p"]) {
       expect(window.CSS.supports(`selector(details::details-content${suffix})`)).toBe(false);
     }
     expect(window.getComputedStyle(target).color).toBe("rgb(0, 0, 0)");
@@ -1520,13 +1530,13 @@ it("exposes outline longhands in a writable declaration and removes them with th
 
     // When a longhand is edited, the shorthand reflects the new value.
     style.setProperty("outline-color", "green", "important");
-    expect(style.getPropertyValue("outline")).toBe("green ridge 3px");
+    expect(style.getPropertyValue("outline")).toBe("3px ridge green");
     expect(window.getComputedStyle(target).getPropertyValue("outline-color")).toBe(
       "rgb(0, 128, 0)",
     );
 
     // Then removing the shorthand clears all its components.
-    expect(style.removeProperty("outline")).toBe("green ridge 3px");
+    expect(style.removeProperty("outline")).toBe("3px ridge green");
     expect(style.length).toBe(0);
   } finally {
     window.close();
@@ -1544,7 +1554,7 @@ it("preserves source order and priority across repeated outline declarations in 
       "outline: solid red; color: lime; outline-color: blue; outline: dotted green";
     expect(target.style.getPropertyValue("outline-color")).toBe("green");
     expect(target.style.getPropertyValue("color")).toBe("lime");
-    expect(target.style.cssText).toContain("outline: green dotted;");
+    expect(target.style.cssText).toContain("outline: dotted green;");
     target.style.cssText = target.style.cssText;
     expect(target.style.getPropertyValue("outline-color")).toBe("green");
 
@@ -1615,7 +1625,7 @@ it("resolves outline lengths and clamps only the outline width", () => {
 });
 
 it("computes physical viewport units in outline widths and offsets after resizing", () => {
-  const { window } = new JSDOM(
+  const { window } = createWindow(
     '<p style="outline: solid 1vw; outline-offset: calc(1dvh + 1vmin)">',
   );
   try {
@@ -2000,7 +2010,7 @@ it("preserves animation keyframes and supports CSSOM edits", () => {
     expect(animation.findRule("25%,40%")).toBe(start);
     expect(animation.findRule("to")).toBeNull();
     expect(animation.cssText).toBe(
-      "@keyframes pulse { 25%, 40% { opacity: 0; } 50% { opacity: 0.5; } }",
+      "@keyframes pulse {\n25%, 40% { opacity: 0; }\n50% { opacity: 0.5; }\n}",
     );
     expect(() => (start.keyText = "invalid")).toThrow("Invalid keyframe selector");
   } finally {
@@ -2291,7 +2301,7 @@ it("preserves cascade order and mutations across many individual stylesheets", (
 });
 
 it("keeps private media and pseudo-element sheets ordered across CSSOM exposure", () => {
-  const { window } = new JSDOM(
+  const { window } = createWindow(
     "<head>" +
       Array.from(
         { length: 12 },

@@ -108,3 +108,69 @@ describe.each([
     }
   });
 });
+
+const overlaps: readonly (readonly [string, string])[][] = [
+  [
+    ["border", "1px solid red"],
+    ["border", "var(--b)"],
+    ["border-top", "none"],
+    ["border-style", "solid"],
+    ["border-left-color", "blue"],
+    ["border-image", "url(a.png) 1"],
+  ],
+  [
+    ["background", "url(a.png) no-repeat"],
+    ["background", "inherit"],
+    ["background-position", "right 9% top 20%"],
+    ["background-position-x", "30px"],
+    ["background-color", "red"],
+  ],
+  [
+    ["margin", "1px"],
+    ["margin", "var(--m)"],
+    ["margin-left", "inherit"],
+  ],
+  [
+    ["all", "revert"],
+    ["margin", "1px"],
+  ],
+  [
+    ["font", "12px serif"],
+    ["font-variant-numeric", "tabular-nums"],
+    ["line-height", "2"],
+  ],
+];
+
+describe("overlapping declarations", () => {
+  it("read back as jsdom's after every pair of writes, parsed or set", () => {
+    const differences: string[] = [];
+    for (const family of overlaps)
+      for (const first of family)
+        for (const second of family)
+          for (const parsed of [true, false]) {
+            const [ours, theirs] = [JSDOM, reference.JSDOM].map((Constructor) => {
+              const { window: w } = new Constructor();
+              try {
+                // Given: two declarations of one family, the second covering part of the first
+                const { style } = w.document.createElement("p");
+                if (parsed) style.cssText = `${first.join(":")}; ${second.join(":")}`;
+                else for (const [name, value] of [first, second]) style.setProperty(name, value);
+                // When: the block is read through its text, names and every family member
+                return JSON.stringify([
+                  style.cssText,
+                  Array.from({ length: Math.min(style.length, 40) }, (_, index) =>
+                    style.item(index),
+                  ),
+                  ...family.map(([name]) => style.getPropertyValue(name)),
+                ]);
+              } finally {
+                w.close();
+              }
+            });
+            if (ours !== theirs)
+              differences.push(`${first.join(":")}; ${second.join(":")} ${ours} ${theirs}`);
+          }
+    // Then: each reading equals jsdom's
+    expect(differences).toEqual([]);
+  }, 60_000);
+});

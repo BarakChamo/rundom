@@ -24,13 +24,21 @@ function computedLonghands(): readonly string[] {
   return standardNames;
 }
 
+type DeclarationReader = {
+  getPropertyValue: (property: string) => string;
+  getPropertyPriority: (property: string) => string;
+};
 export type DeclarationImplementation = {
   readonly _length: number;
   readonly [index: number]: string | undefined;
   /** The CSSOM-visible property names, when they differ from the stored indices. */
   publicNames?: () => readonly (string | undefined)[] | undefined;
+  /** jsdom's own declaration, which answers script reads of a block with overlapping shorthands. */
+  reference?: () => DeclarationReader | undefined;
   cssText: string;
   readonly parentRule: object | null;
+  /** Its number among the declarations of one Window; see `declarationIdentity` in styles.ts. */
+  _identity?: number;
   getPropertyValue: (property: string) => string;
   getPropertyPriority: (property: string) => string;
   setProperty: (property: string, value: string, priority?: string) => void;
@@ -153,11 +161,6 @@ class ComputedTarget extends SlotTarget {
     if (!(#view in target) || target.#view !== view) return undefined;
     return target.#implementation ?? target.#resolve?.(target);
   }
-  static replace(target: object, implementation: DeclarationImplementation): boolean {
-    if (!(#implementation in target) || !target.#implementation) return false;
-    target.#implementation = implementation;
-    return true;
-  }
 }
 class ComputedView extends SlotTarget {
   #target: object;
@@ -221,6 +224,8 @@ function readNamedProperty(
   name: string,
   property: string,
 ): unknown {
+  const reference = style.reference?.();
+  if (reference) return reference.getPropertyValue(property);
   const existing = Reflect.get(style, name);
   if (existing !== undefined) return existing;
   const read = Reflect.get(style, "_readGenericProperty");
@@ -461,12 +466,12 @@ export function createDeclarationViews(input: {
     getPropertyValue(property: string): string {
       const style = receiver(this);
       if (arguments.length === 0) throw new TypeError("1 argument required, but only 0 present.");
-      return style.getPropertyValue(propertyName(property));
+      return (style.reference?.() ?? style).getPropertyValue(propertyName(property));
     }
     getPropertyPriority(property: string): string {
       const style = receiver(this);
       if (arguments.length === 0) throw new TypeError("1 argument required, but only 0 present.");
-      return style.getPropertyPriority(propertyName(property));
+      return (style.reference?.() ?? style).getPropertyPriority(propertyName(property));
     }
     setProperty(property: string, value: string, priority = ""): void {
       const style = receiver(this);
@@ -612,6 +617,8 @@ export function createDeclarationViews(input: {
       set(value: unknown) {
         const style = receiver(this);
         const deferred = deferredDeclarations.get(style);
+        // Conversion may run page code that writes this declaration, so it comes first.
+        if (deferred?.write) value = value === null ? "" : cssString(value);
         if (!deferred?.write?.(property, value))
           write(deferred?.materialize() ?? style, name, property, value);
         edited(style);
@@ -839,11 +846,6 @@ export function createDeclarationViews(input: {
       new ComputedView(view, target);
       deferredDeclarations.set(style, style);
       return view;
-    },
-    materializedInline(view: object, style: DeclarationImplementation): void {
-      const target = ComputedView.target(view);
-      if (!target || !ComputedTarget.replace(target, style))
-        throw new TypeError("Expected an inline declaration view");
     },
     /** Binds private immutable context metadata once while returning a fresh public snapshot on every call. */
     freshPublisher(

@@ -1,14 +1,12 @@
 // Derives bounded tree-order candidate buckets; selector predicates still own all matching semantics.
-import { createRequire } from "node:module";
 import { defaultTreeAdapter as tree, type DefaultTreeAdapterTypes as Raw } from "parse5";
 import { elementLocalName } from "./xml.js";
-import { normalizeSelector, parseSelectorList } from "./selector-syntax.js";
-
+import { parseReferenceSelectors } from "./css-reference.js";
+import { attributeName, referencePseudos, type ComplexSelector } from "./selector-matcher.js";
 import { simpleSelectorList } from "./selectors.js";
 import { parseDirectSelector, type DirectComplex } from "./selector-parser.js";
 import type { ChangeKind } from "./change-epochs.js";
 
-const require = createRequire(import.meta.url);
 type Hints = readonly (readonly string[])[];
 const plans = new Map<string, Hints | null>();
 const empty: readonly Raw.Element[] = [];
@@ -24,6 +22,17 @@ function directHints(list: readonly DirectComplex[]): Hints | undefined {
     }),
   );
   return branches.every((branch) => branch.length > 0) ? branches : undefined;
+}
+
+function referenceHints({ units }: ComplexSelector): string[] {
+  const { type, subclasses } = units.at(-1)!;
+  const hints: string[] = [];
+  if (type?.kind === "type" && !type.universal) hints.push(`tag:${fold(type.value)}`);
+  for (const part of subclasses) {
+    if (part.kind === "id" || part.kind === "class") hints.push(`${part.kind}:${fold(part.value)}`);
+    else if (part.kind === "attribute") hints.push(`attr:${fold(attributeName(part))}`);
+  }
+  return hints;
 }
 
 /** Supplies positive subject constraints only; absence requires ordinary tree traversal. */
@@ -46,38 +55,13 @@ export function queryCandidateHints(selector: string): Hints | undefined {
       return branches.map((branch) => ["tag" in branch ? `tag:${fold(branch.tag)}` : "attr:role"]);
     const direct = parseDirectSelector(selector);
     if (direct) hints = directHints(direct.list);
-    else
-      try {
-        const css: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
-        const ast = parseSelectorList(normalizeSelector(selector));
-        if (ast.type === "SelectorList" && ast.children.size <= 32) {
-          const branches: string[][] = [];
-          ast.children.forEach((branch) => {
-            const anchors: string[] = [];
-            if (branch.type === "Selector")
-              branch.children.forEach((part) => {
-                if (part.type === "Combinator") anchors.length = 0;
-                else if (part.type === "IdSelector")
-                  anchors.push(`id:${fold(css.ident.decode(part.name))}`);
-                else if (part.type === "ClassSelector")
-                  anchors.push(`class:${fold(css.ident.decode(part.name))}`);
-                else if (part.type === "AttributeSelector") {
-                  if (part.name.name.includes("\\")) return;
-                  const local = part.name.name.split("|").at(-1);
-                  if (local && local !== "*") anchors.push(`attr:${fold(css.ident.decode(local))}`);
-                } else if (part.type === "TypeSelector") {
-                  if (part.name.includes("\\")) return;
-                  const local = part.name.split("|").at(-1);
-                  if (local && local !== "*") anchors.push(`tag:${fold(css.ident.decode(local))}`);
-                }
-              });
-            branches.push(anchors);
-          });
-          if (branches.length && branches.every((branch) => branch.length > 0)) hints = branches;
-        }
-      } catch (error) {
-        if (!(error instanceof SyntaxError)) throw error;
+    else {
+      const parsed = parseReferenceSelectors(selector);
+      if (parsed && parsed.length <= 32) {
+        const branches = parsed.map(referenceHints);
+        if (branches.every((branch) => branch.length > 0)) hints = branches;
       }
+    }
   }
   if (plans.size >= 256) plans.clear();
   plans.set(selector, hints ?? null);
@@ -323,7 +307,8 @@ export function selectorReads(selector: string): {
   return { kinds: [...kinds], names: [...names] };
 }
 
-const treePseudos = new Set([
+/** Pseudo-classes that read only the tree and attributes, directly or in their arguments. */
+export const treePseudos: ReadonlySet<string> = new Set([
   "scope",
   "root",
   "empty",
@@ -344,34 +329,17 @@ const treePseudos = new Set([
 ]);
 const staticQueries = new Map<string, boolean>();
 let staticQueryCharacters = 0;
-const focusPseudos = new Set(["focus", "focus-visible", "focus-within"]);
+export const focusPseudos: ReadonlySet<string> = new Set([
+  "focus",
+  "focus-visible",
+  "focus-within",
+]);
 
-function dependsOnTree(selector: string, allowFocus: boolean): boolean {
+function dependsOnTree(selector: string): boolean {
   const direct = parseDirectSelector(selector);
-  if (direct)
-    return [...direct.pseudos].every(
-      (name) => treePseudos.has(name) || (allowFocus && focusPseudos.has(name)),
-    );
-  const css: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
-  try {
-    const ast = parseSelectorList(normalizeSelector(selector));
-    let valid = true;
-    css.walk(ast, (node) => {
-      if (node.type === "PseudoElementSelector" || node.type === "Raw") valid = false;
-      if (node.type !== "PseudoClassSelector") return;
-      const name = css.ident.decode(node.name).toLowerCase();
-      if (!treePseudos.has(name) && !(allowFocus && focusPseudos.has(name))) valid = false;
-    });
-    return valid;
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return false;
-  }
-}
-
-/** Recognizes selectors whose only live dependency is the document's focus state. */
-export function queryDependsOnTreeOrFocus(selector: string): boolean {
-  return selector.length <= 4096 && dependsOnTree(selector, true);
+  if (direct) return [...direct.pseudos].every((name) => treePseudos.has(name));
+  const parsed = parseReferenceSelectors(selector);
+  return !!parsed && [...referencePseudos(parsed)].every((name) => treePseudos.has(name));
 }
 
 /** Proves that matching depends on tree/attribute state alone; unknown and live state predicates bypass result reuse. */
@@ -381,7 +349,7 @@ export function queryDependsOnlyOnTree(selector: string): boolean {
   const known = staticQueries.get(selector);
   if (known !== undefined) return known;
   let result = /^(?:\*|[#.]?(?:[a-zA-Z_][\w-]*|--[\w-]*|-[a-zA-Z_][\w-]*))$/.test(selector.trim());
-  if (!result) result = dependsOnTree(selector, false);
+  if (!result) result = dependsOnTree(selector);
   if (staticQueries.size >= 256 || staticQueryCharacters + selector.length > 32768) {
     staticQueries.clear();
     staticQueryCharacters = 0;

@@ -1,5 +1,6 @@
 // Pins computed-style results that incremental cascade reuse must keep current across mutations.
 import { describe, expect, it } from "vitest";
+import { createWindow } from "@run-dom/dom";
 import { JSDOM } from "@run-dom/jsdom";
 
 function element(
@@ -11,8 +12,15 @@ function element(
   return found;
 }
 
-function withWindow(markup: string, run: (window: JSDOM["window"]) => void): void {
-  const { window } = new JSDOM(markup);
+// jsdom's CSS ignores an assigned viewport size; an engine Window follows it.
+const resizable = (markup: string) => createWindow(markup).window;
+
+function withWindow(
+  markup: string,
+  run: (window: JSDOM["window"]) => void,
+  open = (text: string): JSDOM["window"] => new JSDOM(text).window,
+): void {
+  const window = open(markup);
   try {
     run(window);
   } finally {
@@ -107,6 +115,7 @@ describe("getComputedStyle var() in evaluated longhands", () => {
           "198px",
         ]);
       },
+      resizable,
     );
   });
 

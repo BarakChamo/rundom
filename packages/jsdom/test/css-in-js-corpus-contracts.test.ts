@@ -105,28 +105,14 @@ function computedReads(window: ScriptWindow): string[] {
 // @supports condition keeps a doubled space and border-style: var() is dropped. Each entry is the
 // first 80 characters of RunDOM's diverging read.
 const knownDivergences: Record<string, readonly string[]> = {
-  "emotion rules": [
-    ".emotion-Button:focus-visible { outline: rgb(147, 197, 253) solid 2px; outline-o",
-    "outline: rgb(147, 197, 253) solid 2px; outline-offset: 2px;",
-    "outline: rgb(147, 197, 253) solid 2px",
-  ],
   "mui computed": [
     "div.mui-Button transition-duration: 250ms, 250ms, 250ms, 250ms",
     "div.mui-Chip transition-duration: 300ms, 300ms",
   ],
-  "mui rules": [
-    "@media print {\n  .mui-ButtonBase { color-adjust: exact; }\n}",
-    ".mui-ButtonBase { color-adjust: exact; }",
-    "color-adjust: exact;",
-  ],
   "mui-text-field computed": ["div.mui-InputLabel transition-duration: 200ms, 200ms, 200ms"],
   "tailwind computed": ["div.px-4 padding-left: 0px"],
   "tailwind rules": [
-    "@layer base {\n  *, ::after, ::before, ::backdrop, ::file-selector-button { box-s",
-    "@supports (not (-webkit-appearance: -apple-pay-button))  or (contain-intrinsic-s",
     "@layer utilities {\n  .pointer-events-none { pointer-events: none; }\n  .invisible",
-    ".border { border-width: 1px; }",
-    "border-width: 1px;",
   ],
 };
 

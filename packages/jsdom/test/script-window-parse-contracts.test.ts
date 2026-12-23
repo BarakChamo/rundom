@@ -107,7 +107,7 @@ async function trace(
   markup: string,
   options: Options,
   forceLive: boolean,
-): Promise<Record<string, unknown>> {
+): Promise<{ atReturn: unknown; events: string[]; settled: unknown }> {
   const events: string[] = [];
   const virtualConsole = new implementation.VirtualConsole();
   virtualConsole.on("jsdomError", (error: Error) =>
@@ -245,52 +245,38 @@ describe("Script-enabled Window construction from bytes", () => {
   }
 });
 
-/**
- * Trace fields where RunDOM differed from jsdom 31.3.0 before script-free markup left the live
- * parser, captured from that build. Every case: at constructor return RunDOM's readyState is
- * "loading" (jsdom: "interactive"), and RunDOM fires load before the first timer (jsdom: after).
- */
-function knownDifferences(name: string, optionName: string): readonly (readonly string[])[] {
-  const usable = optionName === "usable resources";
+/** Trace fields where RunDOM differs from jsdom 31.3.0 on purpose. */
+function knownDifferences(name: string, usable: boolean): readonly string[] {
   const both = (field: string) => [`atReturn.${field}`, `settled.${field}`];
   // jsdom 31.3.0 attaches no declarative shadow roots.
   if (name.startsWith("a declarative shadow root"))
-    return [["atReturn.readyState", "events", ...both("serialized"), ...both("shadow")]];
-  if (optionName === "outside-only") return [["atReturn.readyState", "events"]];
-  // jsdom 31.3.0 runs no SVG script; RunDOM runs a srcdoc document's script during construction.
-  if (name === "an SVG script" || name === "a script in a raw srcdoc")
-    return [["atReturn.readyState", "events", ...both("globals.__s")]];
-  if (name.startsWith("an iframe with an encoded srcdoc script"))
-    return [["atReturn.readyState", "events", ...both("globals.__f")]];
-  if (name === "an iframe and a stylesheet link")
-    return [
-      usable
-        ? ["atReturn.readyState", "events", "settled.globals.__f"]
-        : ["atReturn.readyState", "events", ...both("globals.__f")],
-    ];
-  if (name === "an iframe and a stylesheet link, then a script")
-    return [
-      usable
-        ? ["events", "settled.globals.__f"]
-        : ["atReturn.readyState", "events", ...both("globals.__f")],
-    ];
-  // The stylesheet load races the parser-blocking script in one of the two implementations.
-  if (name === "a stylesheet link, then a script" && usable) return [["events"], []];
-  return [["atReturn.readyState", "events"]];
+    return [...both("serialized"), ...both("shadow")];
+  // jsdom 31.3.0 runs no SVG script and no srcdoc document.
+  if (name === "an SVG script" || name === "a script in a raw srcdoc") return both("globals.__s");
+  if (name.startsWith("an iframe with an encoded srcdoc script")) return both("globals.__f");
+  if (name.startsWith("an iframe and a stylesheet link"))
+    return usable ? ["settled.globals.__f"] : both("globals.__f");
+  return [];
 }
 
 describe("Script-enabled Window construction against jsdom", () => {
   for (const [optionName, options] of Object.entries(optionSets)) {
     for (const [name, markup] of cases) {
-      it(`differs from jsdom only where it already did for ${name} (${optionName})`, async () => {
+      it(`matches jsdom apart from its known gaps for ${name} (${optionName})`, async () => {
         // Given: one markup and option set
         // When: RunDOM and jsdom are traced
         const ours = await trace({ JSDOM, VirtualConsole }, markup, options, false);
         const theirs = await trace(reference, markup, options, false);
-        // Then: RunDOM differs from jsdom exactly where it did before the parser change
-        expect(
-          knownDifferences(name, optionName).map((fields) => fields.toSorted()),
-        ).toContainEqual(differences(ours, theirs).toSorted());
+        // Then: every field that a race with the first timer cannot change agrees with jsdom
+        const settled = differences(ours, theirs).filter((field) => field !== "events");
+        const known =
+          optionName === "outside-only" && !name.startsWith("a declarative")
+            ? []
+            : knownDifferences(name, optionName === "usable resources");
+        expect(settled.toSorted()).toEqual(known.toSorted());
+        const order = ({ events }: { events: string[] }) =>
+          events.filter((event) => /^(?:readystatechange|DOMContentLoaded|load) /.test(event));
+        expect(order(ours)).toEqual(order(theirs));
       });
     }
   }

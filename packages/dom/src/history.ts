@@ -23,6 +23,21 @@ function canRewrite(current: URL, next: URL): boolean {
   return current.pathname === next.pathname && current.search === next.search;
 }
 
+type HistoryOperations = {
+  length: () => number;
+  state: () => unknown;
+  update: (state: unknown, target: string | null | undefined, replace: boolean) => void;
+  go: (delta: number) => void;
+};
+/** Shared by every Window, so one History interface's methods work on another's object. */
+const histories = new WeakMap<object, HistoryOperations>();
+
+function operationsOf(history: object): HistoryOperations {
+  const operations = histories.get(history);
+  if (!operations) throw new TypeError("Expected a History");
+  return operations;
+}
+
 /** Creates the History interface and the entry list for one Window. */
 export function createHistory(context: HistoryContext) {
   type Entry = { url: URL; state: unknown };
@@ -67,58 +82,73 @@ export function createHistory(context: HistoryContext) {
     context.activate(next);
   }
 
+  function go(delta: number): void {
+    assertActive();
+    if (delta === 0) {
+      context.reload();
+      return;
+    }
+    const generation = traversalGeneration;
+    context.queueTraversal(() => {
+      if (generation !== traversalGeneration) return;
+      const target = index + delta;
+      const entry = entries[target];
+      if (!entry) return;
+      const previous = context.readURL();
+      index = target;
+      context.activate(entry.url);
+      context.dispatchTraversal(entry.state, previous, entry.url);
+    });
+  }
+
   class History {
     constructor(key: symbol) {
       if (key !== token) throw new TypeError("Illegal constructor");
     }
     get length(): number {
-      assertActive();
-      return entries.length;
+      return operationsOf(this).length();
     }
     get state(): unknown {
-      assertActive();
-      return entries[index]?.state;
+      return operationsOf(this).state();
     }
     pushState(state: unknown, title: string, target?: string | null): void {
       if (arguments.length < 2) throw new TypeError("pushState requires two arguments");
       String(title);
-      update(state, target, false);
+      operationsOf(this).update(state, target, false);
     }
     replaceState(state: unknown, title: string, target?: string | null): void {
       if (arguments.length < 2) throw new TypeError("replaceState requires two arguments");
       String(title);
-      update(state, target, true);
+      operationsOf(this).update(state, target, true);
     }
     go(delta = 0): void {
-      assertActive();
-      const offset = Number(delta) | 0;
-      if (offset === 0) {
-        context.reload();
-        return;
-      }
-      const generation = traversalGeneration;
-      context.queueTraversal(() => {
-        if (generation !== traversalGeneration) return;
-        const target = index + offset;
-        const entry = entries[target];
-        if (!entry) return;
-        const previous = context.readURL();
-        index = target;
-        context.activate(entry.url);
-        context.dispatchTraversal(entry.state, previous, entry.url);
-      });
+      operationsOf(this).go(Number(delta) | 0);
     }
     back(): void {
-      this.go(-1);
+      operationsOf(this).go(-1);
     }
     forward(): void {
-      this.go(1);
+      operationsOf(this).go(1);
     }
   }
 
+  const history = new History(token);
+  histories.set(history, {
+    length() {
+      assertActive();
+      return entries.length;
+    },
+    state() {
+      assertActive();
+      return entries[index]?.state;
+    },
+    update,
+    go,
+  });
+
   return {
     History,
-    history: new History(token),
+    history,
     cancelTraversal(): void {
       traversalGeneration++;
     },

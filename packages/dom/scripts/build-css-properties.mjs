@@ -1,11 +1,20 @@
 // Adapt only the pinned cssstyle bundle. Fail the build when its generated table or dispatch
 // changes, so an upstream upgrade cannot silently omit a supported property.
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const registry = fileURLToPath(new URL("./private-css-properties.cjs", import.meta.url));
 const genericEntry =
   /^  ("[^"]+"): createGenericPropertyDescriptor\(("[^"]+"), (\{[^\n]+\})\),?$/gm;
+const require = createRequire(import.meta.url);
+const definitions = require("rundom-css-reference/lib/generated/css-property-definitions.js");
+const {
+  aliases: legacyAliases,
+} = require("rundom-css-reference/lib/jsdom/living/css/properties/compatibility.js");
+/** Whether jsdom defines a property; cssstyle's table also carries names of abandoned drafts. */
+const defined = (name) => Object.hasOwn(definitions, name) || legacyAliases.has(name);
+
 function intern(key, value, ids, values) {
   if (!ids.has(key)) {
     ids.set(key, values.length);
@@ -22,6 +31,7 @@ export function deferredCssProperties(build) {
     const recipeIds = new Map(),
       optionIds = new Map();
     const source = readFileSync(path, "utf8").replace(genericEntry, (_, alias, name, config) => {
+      if (!defined(JSON.parse(name))) return "";
       const option = intern(config, JSON.parse(config), optionIds, options);
       aliases[JSON.parse(alias)] = intern(
         name + "/" + option,
@@ -47,6 +57,13 @@ export function deferredCssProperties(build) {
         ")(specialized," +
         args +
         ",createGenericPropertyDescriptor);",
+    };
+  });
+  build.onLoad({ filter: /cssstyle\/lib\/generated\/propertyDefinitions\.js$/ }, ({ path }) => {
+    const abandoned = [...require(path).keys()].filter((name) => !defined(name));
+    return {
+      loader: "js",
+      contents: `${readFileSync(path, "utf8")}\nfor (const name of ${JSON.stringify(abandoned)}) module.exports.delete(name);\n`,
     };
   });
   build.onLoad({ filter: /cssstyle\/lib\/CSSStyleDeclaration\.js$/ }, ({ path }) => {

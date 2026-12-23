@@ -1,6 +1,25 @@
 // Preserves live ID discovery across mutation, ownership, parsing and reentrant resource cleanup.
 import { describe, expect, it } from "vitest";
-import { JSDOM } from "@run-dom/jsdom";
+import { JSDOM, requestInterceptor } from "@run-dom/jsdom";
+
+/** A page whose frame is still loading; `cleanup` runs inside the frame's resource cleanup. */
+async function loadingFrame(cleanup: () => void) {
+  const page = new JSDOM(
+    '<!doctype html><iframe id="child" src="https://example.test/frame"></iframe>',
+    {
+      resources: {
+        interceptors: [
+          requestInterceptor((request) => {
+            request.signal.addEventListener("abort", cleanup);
+            return new Promise<Response>(() => {});
+          }),
+        ],
+      },
+    },
+  );
+  await new Promise((resolve) => setImmediate(() => setImmediate(resolve)));
+  return page;
+}
 
 describe("Document.getElementById mutation", () => {
   it("keeps first-ID order in repeated markup when only part of the tree has been opened", () => {
@@ -52,21 +71,16 @@ describe("Document.getElementById mutation", () => {
     }
   });
 
-  it("forgets detached IDs before resource cleanup reenters a warmed lookup", () => {
+  it("forgets detached IDs before resource cleanup reenters a warmed lookup", async () => {
     // Given: a resource-owning child is already present in a warmed ID view.
-    const { window: w } = new JSDOM('<iframe id="child"></iframe>');
+    let observed: ReturnType<typeof w.document.getElementById> | undefined;
+    const { window: w } = await loadingFrame(() => {
+      observed = w.document.getElementById("child");
+    });
     try {
       const frame = w.document.querySelector("iframe");
-      if (!(frame instanceof w.HTMLIFrameElement) || !frame.contentWindow)
-        throw new Error("Expected frame Window");
+      if (!(frame instanceof w.HTMLIFrameElement)) throw new Error("Expected a frame");
       for (let i = 0; i < 8; i++) expect(w.document.getElementById("child")).toBe(frame);
-      const child = frame.contentWindow,
-        close = child.close;
-      let observed: ReturnType<typeof w.document.getElementById> | undefined;
-      child.close = () => {
-        observed = w.document.getElementById("child");
-        close.call(child);
-      };
       // When/Then: cleanup observes the tree after the child has detached.
       frame.remove();
       expect(observed).toBeNull();
@@ -312,46 +326,40 @@ describe("Document.getElementById mutation", () => {
       w.close();
     }
   });
-  it("does not retain a lookup refreshed by cleanup during child replacement", () => {
-    // Given: closing a child Window can reenter lookup during a replacement transaction.
-    const { window: w } = new JSDOM('<iframe id="child"></iframe>');
+  it("does not retain a lookup refreshed by cleanup during child replacement", async () => {
+    // Given: cancelling a frame's request can reenter lookup during a replacement transaction.
+    let cleanups = 0;
+    const { window: w } = await loadingFrame(() => {
+      cleanups++;
+      for (let i = 0; i < 8; i++) w.document.getElementById("child");
+    });
     try {
       const frame = w.document.querySelector("iframe"),
         body = w.document.body;
-      if (!(frame instanceof w.HTMLIFrameElement) || !frame.contentWindow || !body)
-        throw new Error("Expected child Window");
+      if (!frame || !body) throw new Error("Expected a frame");
       for (let i = 0; i < 8; i++) expect(w.document.getElementById("child")).toBe(frame);
-      const child = frame.contentWindow,
-        close = child.close;
-      child.close = () => {
-        for (let i = 0; i < 8; i++) w.document.getElementById("child");
-        close.call(child);
-      };
       // When/Then: the completed replacement wins over any intermediate cleanup lookup.
       body.replaceChildren();
+      expect(cleanups).toBe(1);
       expect(w.document.getElementById("child")).toBeNull();
     } finally {
       w.close();
     }
   });
-  it("forgets old IDs when cleanup adopts and renames a replaced frame", () => {
+  it("forgets old IDs when cleanup adopts and renames a replaced frame", async () => {
     // Given: resource cleanup can rebuild the old index before moving the removed node to another owner.
-    const a = new JSDOM('<iframe id="child"></iframe>'),
-      b = new JSDOM("<main></main>");
+    const b = new JSDOM("<main></main>");
+    const a = await loadingFrame(() => {
+      for (let i = 0; i < 8; i++) a.window.document.getElementById("child");
+      if (!frame) throw new Error("Expected a frame");
+      b.window.document.adoptNode(frame);
+      frame.id = "foreign";
+    });
+    const frame = a.window.document.querySelector("iframe");
     try {
-      const frame = a.window.document.querySelector("iframe"),
-        body = a.window.document.body;
-      if (!(frame instanceof a.window.HTMLIFrameElement) || !frame.contentWindow || !body)
-        throw new Error("Expected frame");
+      const { body } = a.window.document;
+      if (!frame || !body) throw new Error("Expected a frame");
       for (let i = 0; i < 8; i++) expect(a.window.document.getElementById("child")).toBe(frame);
-      const child = frame.contentWindow,
-        close = child.close;
-      child.close = () => {
-        for (let i = 0; i < 8; i++) a.window.document.getElementById("child");
-        b.window.document.adoptNode(frame);
-        frame.id = "foreign";
-        close.call(child);
-      };
       // When/Then: no original key can retain a renamed foreign member after the transaction completes.
       body.replaceChildren();
       expect(frame.ownerDocument).toBe(b.window.document);

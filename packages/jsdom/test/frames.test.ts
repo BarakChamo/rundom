@@ -45,7 +45,7 @@ describe("Window frames", () => {
     }
   });
 
-  it("keeps a blank iframe's load position when its document is first read from an earlier microtask", async () => {
+  it("completes a blank iframe while it is inserted, before any queued microtask", async () => {
     // Given a microtask queued before the frame is attached.
     const { window } = new JSDOM();
     try {
@@ -57,13 +57,13 @@ describe("Window frames", () => {
         order.push(doc.readyState);
         doc.addEventListener("DOMContentLoaded", () => order.push("document"));
       });
-      frame.addEventListener("load", () => order.push("frame"));
-      // When attachment reserves the child load ahead of the next promise continuation.
+      frame.addEventListener("load", (event) => order.push(`frame ${event.isTrusted}`));
+      // When it is attached
       window.document.body?.append(frame);
+      order.push("attached");
       await Promise.resolve();
-      // Then listeners observe the original document and its original position in the queue.
-      expect(order).toEqual(["loading", "document", "frame"]);
-      expect((frame.contentDocument as typeof window.document).readyState).toBe("complete");
+      // Then its load came first and its document has nothing left to report.
+      expect(order).toEqual(["frame true", "attached", "complete"]);
     } finally {
       window.close();
     }

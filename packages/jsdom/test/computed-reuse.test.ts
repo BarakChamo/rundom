@@ -1,5 +1,6 @@
 // Pins computed-style liveness and dependencies under repeated accessibility-style reads.
 import { expect, it } from "vitest";
+import { createWindow } from "@run-dom/dom";
 import { JSDOM } from "@run-dom/jsdom";
 
 it("preserves overflow axes and CSS property aliases across snapshot materialization", () => {
@@ -258,7 +259,7 @@ it("observes CSSOM edits, rule reordering, and disabled sheets after repeated re
 
 it("recomputes viewport lengths and media-dependent winners", () => {
   // Given: a declaration can depend on the viewport even when its text never changes.
-  const { window } = new JSDOM(
+  const { window } = createWindow(
     "<style>p{color:red;width:10vw}@media (min-width:1200px){p{color:blue}}</style><p>text</p>",
   );
   try {

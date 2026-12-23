@@ -825,8 +825,6 @@ it("distinguishes the core browser inert contract from the jsdom facade", async 
     main.inert = false;
     button.focus();
     expect(window.document.activeElement).toBe(button);
-    expect("matchMedia" in facade).toBe(false);
-    expect(typeof window.matchMedia).toBe("function");
     expect("inert" in facade.HTMLElement.prototype).toBe(false);
   } finally {
     window.close();

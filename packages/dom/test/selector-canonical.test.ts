@@ -1,7 +1,11 @@
 // Checks that selector lists serialized without the reference engine equal the pinned grammar's serialization.
 import { describe, expect, it } from "vitest";
-import { canonicalSelectorList, referenceSelectorList } from "../src/css-reference.js";
-import { canonicalDirectSelector } from "../src/selector-parser.js";
+import {
+  hasUndefinedVendorPseudo,
+  parseReferenceSelectors,
+  serializeReferenceSelectors,
+} from "../src/css-reference.js";
+import { parseCanonicalSelector } from "../src/selector-parser.js";
 
 const pseudoClasses = [
   "hover",
@@ -180,9 +184,15 @@ function corpus(): string[] {
   return [...out];
 }
 
-describe("canonicalSelectorList", () => {
+function referenceSelectorList(text: string): string | undefined {
+  const parsed = parseReferenceSelectors(text);
+  return parsed && serializeReferenceSelectors(parsed);
+}
+
+describe("hasUndefinedVendorPseudo", () => {
   it("rejects undefined vendor pseudos exactly where the pinned reference grammar does", () => {
     // Given: -moz-, -ms- and -o- pseudos as Emotion's prefixer and Tailwind preflight emit them
+    let shortcuts = 0;
     for (const text of [
       ".a::-moz-focus-inner",
       ":-moz-focusring",
@@ -202,20 +212,23 @@ describe("canonicalSelectorList", () => {
       "::-webkit-search-decoration",
       ".a::placeholder",
     ]) {
-      // When: the list is canonicalized
-      // Then: it is the reference result (undefined where the list is invalid)
-      expect(canonicalSelectorList(text), text).toBe(referenceSelectorList(text));
+      // When: the shortcut and the reference grammar judge the list
+      const rejected = hasUndefinedVendorPseudo(text);
+      if (rejected) shortcuts++;
+      // Then: the shortcut only rejects lists that are invalid in the reference grammar
+      if (rejected) expect(referenceSelectorList(text), text).toBeUndefined();
     }
+    expect(shortcuts).toBe(9);
   });
 });
 
-describe("canonicalDirectSelector", () => {
+describe("parseCanonicalSelector", () => {
   it("serializes every accepted selector list exactly as the pinned reference grammar does", () => {
     // Given: a corpus of selectors inside and around the direct grammar
     let accepted = 0;
     for (const text of corpus()) {
       // When: the list is serialized directly and through the reference grammar
-      const direct = canonicalDirectSelector(text);
+      const direct = parseCanonicalSelector(text)?.text;
       if (direct === undefined) continue;
       accepted++;
       // Then: an accepted list is valid in the reference grammar and serializes identically
@@ -235,16 +248,6 @@ describe("canonicalDirectSelector", () => {
     ])
       // When: the list is serialized
       // Then: the direct path admits it without the reference grammar
-      expect(canonicalDirectSelector(text), text).toBe(referenceSelectorList(text));
-  });
-
-  it("leaves namespaced lists to the reference grammar", () => {
-    // Given: a list read under a default namespace declaration
-    const namespaces = new Map([["", "http://www.w3.org/1999/xhtml"]]);
-    // When: the list is canonicalized
-    // Then: the result is the reference serialization under those namespaces
-    expect(canonicalSelectorList("*.a:hover", namespaces)).toBe(
-      referenceSelectorList("*.a:hover", namespaces),
-    );
+      expect(parseCanonicalSelector(text)?.text, text).toBe(referenceSelectorList(text));
   });
 });

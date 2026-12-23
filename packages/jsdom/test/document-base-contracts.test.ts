@@ -50,6 +50,22 @@ function baseElement(document: TestDocument, href: string) {
 }
 
 describe("Document base URL", () => {
+  it("follows history changes with no base element and a base added after them", () => {
+    // Given: a document already known to have no base element
+    const { window, document } = page();
+    warm(document);
+    // When: the document URL changes, and then a base element arrives
+    window.history.pushState(null, "", "/other/page.html");
+    const moved = bases(document);
+    head(document).append(baseElement(document, "/based/"));
+    const based = bases(document);
+    window.history.pushState(null, "", "/third/page.html");
+    // Then: relative URLs follow the document until the base takes over
+    expect(moved).toEqual(both("https://example.test/other/page.html"));
+    expect(based).toEqual(both("https://example.test/based/"));
+    expect(bases(document)).toEqual(based);
+  });
+
   it("follows base elements inserted, prepended and removed after sheets attach", () => {
     // Given: a document whose inline sheets already resolved the fallback base
     const { document } = page();

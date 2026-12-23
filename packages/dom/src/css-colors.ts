@@ -1,5 +1,6 @@
 // Owns the headless system palette and adapts theme-dependent colors to the interpolation library.
 import { createRequire } from "node:module";
+import type { ColorScheme } from "./color-scheme.js";
 
 const require = createRequire(import.meta.url);
 type PaletteColor = readonly [light: string, dark: string];
@@ -8,15 +9,15 @@ const white = "rgb(255, 255, 255)";
 const foreground: PaletteColor = [black, white];
 const background: PaletteColor = [white, black];
 const selection: PaletteColor = ["rgb(0, 153, 255)", "rgb(0, 51, 255)"];
-// System palettes are UA-defined. Keep the deterministic jsdom 30.1.3 palette,
-// including its button-text value, so headless consumers have reproducible results.
+// System palettes are UA-defined. Keep jsdom 31.3.0's deterministic palette, so headless
+// consumers have reproducible results.
 const palette = new Map<string, PaletteColor>([
   ["accentcolor", selection],
   ["accentcolortext", foreground],
   ["activetext", ["rgb(255, 0, 0)", "rgb(255, 102, 102)"]],
   ["buttonborder", ["rgb(51, 51, 51)", "rgb(204, 204, 204)"]],
   ["buttonface", ["rgb(204, 204, 204)", "rgb(51, 51, 51)"]],
-  ["buttontext", [black, "rgb(255, 255, 155)"]],
+  ["buttontext", foreground],
   ["canvas", background],
   ["canvastext", foreground],
   ["field", background],
@@ -28,7 +29,7 @@ const palette = new Map<string, PaletteColor>([
   ["mark", ["rgb(255, 255, 0)", "rgb(204, 0, 153)"]],
   ["marktext", foreground],
   ["selecteditem", selection],
-  ["selecteditemtext", foreground],
+  ["selecteditemtext", background],
   ["visitedtext", ["rgb(128, 0, 128)", "rgb(255, 51, 255)"]],
 ]);
 const aliases = new Map([
@@ -58,17 +59,15 @@ const aliases = new Map([
 ]);
 
 /** Resolves a system keyword; absence means the token is not a system color. */
-export function systemColor(value: string, scheme: string): string | undefined {
+export function systemColor(value: string, scheme: ColorScheme): string | undefined {
   const keyword = value.toLowerCase();
   const color = palette.get(aliases.get(keyword) ?? keyword);
   if (!color) return undefined;
-  // The headless UA prefers light when both schemes are available.
-  const dark = /\bdark\b/i.test(scheme) && !/\blight\b/i.test(scheme);
-  return color[dark ? 1 : 0];
+  return color[scheme === "dark" ? 1 : 0];
 }
 
 /** Substitutes color identifiers in validated color/paint values, never strings or URL tokens. */
-export function replaceSystemColors(value: string, scheme: string): string {
+export function replaceSystemColors(value: string, scheme: ColorScheme): string {
   const direct = systemColor(value, scheme);
   if (direct) return direct;
   if (!/[\s(\\]/.test(value)) return value;
@@ -94,7 +93,7 @@ const functionalColor =
 export function functionalColorValue(
   value: string,
   currentColor?: string,
-  scheme = "light",
+  scheme: ColorScheme = "light",
 ): string | undefined {
   if (!functionalColor.test(value)) return;
   const {
@@ -125,7 +124,7 @@ export function functionalColorValue(
   } = require("rundom-css-reference/lib/jsdom/living/css/utils/resolve-color.js");
   const resolved = resolveColor(parsed, {
     used: true,
-    colorScheme: () => (scheme.includes("dark") && !scheme.startsWith("light") ? "dark" : "light"),
+    colorScheme: () => scheme,
     get currentColor() {
       return parseGrammar(currentColor, "<color>");
     },

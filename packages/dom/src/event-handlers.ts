@@ -5,7 +5,12 @@ type Events = ReturnType<typeof createEvents>;
 type Target = InstanceType<Events["EventTarget"]>;
 type Event = InstanceType<Events["Event"]>;
 type Handler = (this: Target, event: Event) => unknown;
-type Slot = { handler: Handler | null; source?: string; listener: Handler };
+// An object that is not callable is kept as the handler's value, and never called.
+type Slot = { handler: object | null; source?: string; listener: Handler };
+
+function isHandler(value: object | null): value is Handler {
+  return typeof value === "function";
+}
 
 /** Creates the shared handler table for one Window and its elements. */
 export function createEventHandlers(input: {
@@ -14,7 +19,7 @@ export function createEventHandlers(input: {
 }) {
   let targets: WeakMap<Target, Map<string, Slot>> | undefined;
 
-  function get(target: Target, type: string): Handler | null {
+  function get(target: Target, type: string): object | null {
     const slot = targets?.get(target)?.get(type);
     if (!slot) return null;
     if (slot.source !== undefined) {
@@ -25,7 +30,7 @@ export function createEventHandlers(input: {
     return slot.handler;
   }
 
-  function update(target: Target, type: string, handler: Handler | null, source?: string): void {
+  function update(target: Target, type: string, handler: object | null, source?: string): void {
     let slots = targets?.get(target);
     const existing = slots?.get(type);
     if (handler === null && source === undefined) {
@@ -44,7 +49,7 @@ export function createEventHandlers(input: {
     if (!slots) (targets ??= new WeakMap()).set(target, (slots = new Map()));
     const listener: Handler = (event) => {
       const handler = get(target, type);
-      if (!handler) return;
+      if (!isHandler(handler)) return;
       const result =
         type === "error" && input.invokeError
           ? input.invokeError(target, handler, event)
@@ -57,12 +62,14 @@ export function createEventHandlers(input: {
   }
 
   return {
-    get,
+    // An event handler attribute answers with the value it was given, callable or not.
+    get: (target: Target, type: string) => get(target, type) as Handler | null,
     clear(target: Target): void {
       targets?.delete(target);
     },
-    set(target: Target, type: string, value: Handler | null): void {
-      update(target, type, typeof value === "function" ? value : null);
+    set(target: Target, type: string, value: unknown): void {
+      const isObject = typeof value === "function" || (typeof value === "object" && value !== null);
+      update(target, type, isObject ? value : null);
     },
     attribute(target: Target, type: string, source: string | null): void {
       update(target, type, null, source ?? undefined);

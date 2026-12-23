@@ -1,6 +1,7 @@
 // Verifies observable behavior through the built Node compatibility facade.
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
+import { createWindow } from "@run-dom/dom";
 import { JSDOM, VirtualConsole } from "@run-dom/jsdom";
 
 const require = createRequire(import.meta.url);
@@ -138,7 +139,7 @@ it("reports implemented CSS at-rules in feature queries", () => {
     expect(window.CSS.supports("at-rule(@media screen)")).toBe(false);
     expect(window.CSS.supports("at-rule(@ media)")).toBe(false);
     expect(window.CSS.supports("at-rule(@charset)")).toBe(false);
-    expect(window.CSS.supports("at-rule(@starting-style)")).toBe(false);
+    expect(window.CSS.supports("at-rule(@starting-style)")).toBe(true);
 
     const target = window.document.querySelector("p");
     if (!target) throw new Error("Expected a styled paragraph");
@@ -2325,6 +2326,21 @@ describe.each([
     }
   });
 
+  it("keeps an animation frame whose id is passed to clearTimeout", async () => {
+    // Given a Window that has set no timers, so ids of both kinds start at 1
+    const { window } = new Constructor("", { pretendToBeVisual: true, runScripts: "outside-only" });
+    try {
+      // When the first frame's id is passed to clearTimeout
+      const frame = new Promise((resolve) => {
+        window.clearTimeout(window.requestAnimationFrame?.(resolve) ?? 0);
+      });
+      // Then its callback still runs
+      expect(await frame).toBeTypeOf("number");
+    } finally {
+      window.close();
+    }
+  });
+
   it("queues trusted Window messages and checks the destination origin", async () => {
     const { window } = new Constructor("", {
       url: "https://example.test/",
@@ -3222,7 +3238,7 @@ it("checks the new ancestor display when a blur handler changes focusability", (
 
 it("uses the current viewport accessor when focusing through a media-dependent ancestor", () => {
   // Given: the native viewport matches a rule that hides a focus target's ancestor.
-  const { window } = new JSDOM(
+  const { window } = createWindow(
     "<style>@media (min-width: 800px) { section { display: none } }</style>" +
       "<section><div><button>Next</button></div></section>",
   );
@@ -4056,29 +4072,6 @@ it("reflects the legacy marquee interface with jsdom's unsigned defaults", () =>
     expect(marquee.hasAttribute("truespeed")).toBe(true);
     expect(marquee.getAttribute("direction")).toBe("right");
     expect(window.document.createElement("marquee")).toBeInstanceOf(window.HTMLMarqueeElement);
-  } finally {
-    window.close();
-  }
-});
-
-it("exposes the legacy XPathException error factory and constants", () => {
-  // Given a Window using the legacy XPath exception factory directly.
-  const { window } = new JSDOM();
-  try {
-    const Exception = window.XPathException;
-    const error = new Exception(Exception.INVALID_EXPRESSION_ERR, "Bad expression");
-
-    // Then it returns an ordinary Error with the legacy name and code.
-    expect(error).toBeInstanceOf(Error);
-    expect(error).not.toBeInstanceOf(Exception);
-    expect(error).toMatchObject({ name: "XPathException", message: "Bad expression", code: 51 });
-    expect(Exception(Exception.TYPE_ERR, "Bad type").code).toBe(52);
-    expect(Object.getOwnPropertyDescriptor(window, "XPathException")).toMatchObject({
-      value: Exception,
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
   } finally {
     window.close();
   }

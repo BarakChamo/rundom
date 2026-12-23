@@ -1,9 +1,9 @@
 name: jsdom 31 qualification
 on:
   push:
-    branches: [qualification/jsdom-31-0-1, plan/jsdom-parity-and-scaling]
+    branches: [main, "qualification/**"]
   pull_request:
-    branches: [qualification/jsdom-31-0-1]
+    branches: [main]
 permissions:
   contents: read
 jobs:
@@ -107,7 +107,7 @@ jobs:
             ${{ runner.temp }}/con3*.json
             ${{ runner.temp }}/con3*.log
             ${{ runner.temp }}/memory-*.jsonl
-  # Downloads the Web Platform Tests once: five jobs fetching the archive together are refused with HTTP 429.
+  # Fetches the Web Platform Tests once, over git: GitHub refuses repeated archive downloads from its runners with HTTP 429.
   wpt-corpus:
     if: "!contains(github.event.head_commit.message, 'matched benchmark only') && !contains(github.event.head_commit.message, 'extended suites only')"
     runs-on: ubuntu-24.04
@@ -120,7 +120,14 @@ jobs:
       - if: steps.corpus.outputs.cache-hit != 'true'
         run: |
           mkdir -p .cache
-          curl -fsSL --retry 8 --retry-all-errors --retry-max-time 900 -o .cache/wpt.tar.gz https://codeload.github.com/web-platform-tests/wpt/tar.gz/f4d3f2eba09697ebcb2f338b8f2d709a3ce85217
+          git init -q --bare "$RUNNER_TEMP/wpt.git"
+          cd "$RUNNER_TEMP/wpt.git"
+          for attempt in 1 2 3 4 5; do
+            git fetch -q --depth 1 https://github.com/web-platform-tests/wpt.git f4d3f2eba09697ebcb2f338b8f2d709a3ce85217 && break
+            sleep $((attempt * 30))
+          done
+          git archive --format=tar.gz --prefix=wpt/ -o "$GITHUB_WORKSPACE/.cache/wpt.tar.gz" f4d3f2eba09697ebcb2f338b8f2d709a3ce85217
+          cd "$GITHUB_WORKSPACE"
           gzip -t .cache/wpt.tar.gz
   wpt:
     needs: wpt-corpus
