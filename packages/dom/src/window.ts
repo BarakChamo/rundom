@@ -1822,7 +1822,10 @@ type Slotable = Raw.Element | Raw.TextNode;
 const manualSlotFor = new WeakMap<Slotable, Raw.Element>();
 const manualSlotMembers = new WeakMap<Raw.Element, Set<Slotable>>();
 const assignedSlotSnapshots = new WeakMap<Raw.Node, Map<Raw.Element, Slotable[]>>();
+// Scripts without the "force async" flag.
 const scriptAsyncCleared = new WeakSet<Raw.Element>();
+// The document whose parser created a script, until that parser prepares it.
+const parserScripts = new WeakMap<Raw.Element, Raw.Document>();
 const startedScripts = new WeakSet<Raw.Element>();
 let attrRecords: WeakMap<object, AttributeRecord> | undefined;
 let attrOwners: WeakMap<object, Raw.Element> | undefined;
@@ -2859,6 +2862,18 @@ function buildWindow(
   const referrer = options.referrer === undefined ? "" : new URL(options.referrer).href;
   let scriptInput: ReturnType<typeof parserScriptInput> | undefined;
   let currentScript: Raw.Element | null = null;
+  /** External scripts being evaluated, whose writes cannot replace the document. */
+  let ignoredDestructiveWrites = 0;
+  /** Tasks that a closed Window discards and `stop()` does not. */
+  let queuedTasks: Set<ReturnType<typeof setImmediate>> | undefined;
+  function queueTask(run: () => void): void {
+    const tasks = (queuedTasks ??= new Set());
+    const task = setImmediate(() => {
+      tasks.delete(task);
+      run();
+    });
+    tasks.add(task);
+  }
   let readyState: "loading" | "interactive" | "complete" = "loading";
   let pageShowing = false;
   let loadGeneration = 0;
@@ -6813,6 +6828,11 @@ function buildWindow(
       const reload =
         name === "src" && (record.tagName === "frame" || attribute(record, "srcdoc") === null);
       startFrame(record, reload);
+    }
+    if (!namespace && (name === "src" || name === "async") && attribute(record, name) !== null) {
+      if (name === "async" && oldValue === null) scriptAsyncCleared.add(record);
+      if (name === "src" && options.runScripts === "dangerously" && connected(record))
+        activateInsertedScript(record);
     }
     if (
       !namespace &&
@@ -14438,11 +14458,6 @@ function buildWindow(
     set src(value: string) {
       this.setAttribute("src", value);
     }
-    override setAttribute(name: string, value: string): void {
-      super.setAttribute(name, value);
-      if (String(name).toLowerCase() === "async") scriptAsyncCleared.add(element(this));
-      if (String(name).toLowerCase() === "src") activateInsertedScript(element(this));
-    }
   }
 
   class HTMLLinkElement extends HTMLElement {
@@ -18588,16 +18603,7 @@ function buildWindow(
         scriptInput.insert(markup);
         return;
       }
-      if (currentScript) {
-        const parent = currentScript.parentNode;
-        if (!parent || !markup) return;
-        // jsdom parses each call in a div and inserts its children immediately after the script.
-        const context = tree.createElement("div", html.NS.HTML, []);
-        const { fragment } = parseElementMarkup(context, markup);
-        const next = parent.childNodes[positionOf(parent.childNodes, currentScript) + 1] ?? null;
-        insertNodeRecord(parent, fragment, next, false);
-        return;
-      }
+      if (!writtenDocument && ignoredDestructiveWrites) return;
       if (!writtenDocument) Document.prototype.open.call(this);
       const session = writtenDocument;
       if (!session) throw new Error("An open document must have a write session");
@@ -19503,7 +19509,7 @@ function buildWindow(
   function navigateLocation(next: URL, replace = false): void {
     if (closed || next.href === url.href) return;
     if (next.protocol === "javascript:") {
-      timers.setTimeout(() => {
+      queueTask(() => {
         if (typeof evaluateJavaScriptURL(next) === "string")
           options.reportUnsupported?.("string results from 'javascript:' URLs");
       });
@@ -19920,6 +19926,7 @@ function buildWindow(
     stopActiveParser = undefined;
     scriptInput = undefined;
     cancelScheduledLoads();
+    for (const task of queuedTasks ?? []) clearImmediate(task);
     handedView = handedState = undefined;
     advanceRevision();
     blobURLs?.close();
@@ -21913,19 +21920,25 @@ function buildWindow(
     return scriptKeyword(target) === "window" && (name === "onload" || name === "onload()");
   }
 
+  function isScriptElement(node: Raw.Element): boolean {
+    return (
+      (node.namespaceURI === html.NS.HTML || node.namespaceURI === html.NS.SVG) &&
+      elementLocalName(node) === "script"
+    );
+  }
+
+  /** Whether preparing the script now would fetch or run it. */
   function canRunScript(script: Raw.Element): boolean {
-    if (
-      !context ||
-      closed ||
-      options.runScripts !== "dangerously" ||
-      (script.namespaceURI !== html.NS.HTML && script.namespaceURI !== html.NS.SVG) ||
-      elementLocalName(script) !== "script" ||
-      startedScripts.has(script)
-    )
-      return false;
-    if (!hasClassicScriptType(script)) return false;
-    // Disconnected fragments and templates are outside the active document.
-    return treeRoot(script, true) === source;
+    return (
+      !!context &&
+      !closed &&
+      options.runScripts === "dangerously" &&
+      isScriptElement(script) &&
+      !startedScripts.has(script) &&
+      hasClassicScriptType(script) &&
+      // Disconnected fragments and templates are outside the active document.
+      treeRoot(script, true) === source
+    );
   }
 
   function evaluateScript(
@@ -21936,7 +21949,7 @@ function buildWindow(
   ): boolean {
     if (!context || closed) return false;
     const previous = currentScript;
-    currentScript = script;
+    currentScript = shadowHosts.has(treeRoot(script)) ? null : script;
     try {
       evaluateClassicScript({ context, source: code, url: filename, lineOffset });
     } catch (cause) {
@@ -21947,23 +21960,22 @@ function buildWindow(
     return true;
   }
 
-  async function runExternalScript(
-    script: Raw.Element,
-    src: string,
-    executeAfter?: Promise<void>,
-    withInsertion?: ScriptSteps,
-  ): Promise<void> {
+  async function runExternalScript(input: {
+    script: Raw.Element;
+    target: URL;
+    fromParser: boolean;
+    load: TextResourceLoader;
+    executeAfter: Promise<void> | undefined;
+    withInsertion: ScriptSteps | undefined;
+  }): Promise<void> {
+    const { script, target, fromParser, load, executeAfter, withInsertion } = input;
     const generation = loadGeneration;
-    const loadScript = options.loadTextResource;
-    if (!loadScript) return;
     const handle = wrapElement(script);
-    const target = parseElementURL(script, src);
     const signal = (resourceAbort ??= new AbortController()).signal;
-    let response: Awaited<ReturnType<typeof loadScript>>;
+    let response: Awaited<ReturnType<TextResourceLoader>> | undefined;
     try {
-      if (!target || !src) throw new TypeError("Invalid script URL");
       response = await loadTimedTextResource(
-        loadScript,
+        load,
         {
           kind: "script",
           fallbackEncoding: documentEncoding(ownerRecord(script)),
@@ -21978,17 +21990,24 @@ function buildWindow(
         "script",
       );
     } catch (cause) {
-      if (executeAfter && !signal.aborted) await executeAfter;
-      if (closed || signal.aborted) return;
-      handle.dispatchEvent(new Event("error"));
-      options.reportResourceError?.("script", target?.href ?? src, cause);
-      return;
+      if (!signal.aborted && !closed) options.reportResourceError?.("script", target.href, cause);
     }
-    if (signal.aborted) return;
+    // Stopping cancels a pending fetch and the parser's scripts, but not another script that is ready.
+    const cancelled = signal.aborted;
     if (executeAfter) await executeAfter;
-    if (closed || generation !== loadGeneration) return;
+    if (cancelled || (fromParser && (signal.aborted || generation !== loadGeneration))) return;
     const execute = async () => {
-      if (!evaluateScript(script, response.code, response.url, 0)) return;
+      if (closed || ownerRecord(script) !== source) return;
+      if (!response) {
+        handle.dispatchEvent(events.trusted(new Event("error")));
+        return;
+      }
+      ignoredDestructiveWrites++;
+      try {
+        evaluateScript(script, response.code, response.url, 0);
+      } finally {
+        ignoredDestructiveWrites--;
+      }
       // Resource completion follows evaluation's promise continuation. Once
       // execution started, document destruction does not cancel its load event.
       await Promise.resolve();
@@ -21997,44 +22016,66 @@ function buildWindow(
     await (withInsertion ? withInsertion(execute) : execute());
   }
 
+  function scriptText(script: Raw.Element): string {
+    return script.childNodes
+      .map((node) =>
+        tree.isTextNode(node)
+          ? node.value
+          : tree.isCommentNode(node) && xmlSpecial(node)?.kind === "cdata"
+            ? node.data
+            : "",
+      )
+      .join("");
+  }
+
+  // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
   function startScript(
     script: Raw.Element,
     executeAfter?: Promise<void>,
     withInsertion?: ScriptSteps,
   ): Promise<void> | undefined {
-    if (!canRunScript(script)) return;
+    if (startedScripts.has(script) || !isScriptElement(script)) return;
+    const parserDocument = parserScripts.get(script);
+    parserScripts.delete(script);
+    // An empty or unknown script may still be completed by page code, which inserts asynchronously.
+    if (parserDocument && attribute(script, "async") === null) scriptAsyncCleared.delete(script);
     const src =
       script.namespaceURI === html.NS.SVG
         ? (attribute(script, "href") ??
           findAttributeNS(script, html.NS.XLINK, "href")?.value ??
           null)
         : attribute(script, "src");
-    if (src !== null) {
-      startedScripts.add(script);
-      if (!allowsLegacyScriptEvent(script) || !options.loadTextResource) return;
-      return runExternalScript(script, src, executeAfter, withInsertion);
-    }
-    const text = script.childNodes.filter(tree.isTextNode);
-    const code = options.isXML
-      ? script.childNodes
-          .map((node) =>
-            tree.isTextNode(node)
-              ? node.value
-              : tree.isCommentNode(node) && xmlSpecial(node)?.kind === "cdata"
-                ? node.data
-                : "",
-          )
-          .join("")
-      : text.map((node) => node.value).join("");
-    if (!code) return;
+    const code = src === null ? scriptText(script) : "";
+    if (src === null && !code) return;
+    if (!isDocumentRecord(treeRoot(script, true)) || !hasClassicScriptType(script)) return;
+    if (parserDocument) scriptAsyncCleared.add(script);
+    const runnable = canRunScript(script);
     startedScripts.add(script);
+    if (!runnable || (parserDocument && parserDocument !== source)) return;
     if (!allowsLegacyScriptEvent(script)) return;
-    const lineOffset = (text[0]?.sourceCodeLocation?.startLine ?? 1) - 1;
+    if (src !== null) {
+      const target = src && parseElementURL(script, src);
+      if (!target) {
+        queueTask(() => wrapElement(script).dispatchEvent(events.trusted(new Event("error"))));
+        return;
+      }
+      const load = options.loadTextResource;
+      const fromParser = parserDocument !== undefined;
+      return (
+        load && runExternalScript({ script, target, fromParser, load, executeAfter, withInsertion })
+      );
+    }
+    const text = script.childNodes.find(tree.isTextNode);
+    const lineOffset = (text?.sourceCodeLocation?.startLine ?? 1) - 1;
     const execute = () => {
-      evaluateScript(script, code, url.href, lineOffset);
+      if (ownerRecord(script) === source) evaluateScript(script, code, url.href, lineOffset);
     };
-    if (withInsertion) withInsertion(execute);
-    else execute();
+    const run = () => (withInsertion ? withInsertion(execute) : execute());
+    if (!executeAfter) return void run();
+    const generation = loadGeneration;
+    return executeAfter.then(() => {
+      if (!closed && !documentLoadStopped && generation === loadGeneration) return run();
+    });
   }
 
   function trackResource(
@@ -22104,6 +22145,8 @@ function buildWindow(
 
   let orderedScripts: Promise<void> | undefined;
   function activateInsertedScript(script: Raw.Element): void {
+    // Its parser prepares it once the end tag is reached.
+    if (parserScripts.has(script)) return;
     const ordered = scriptAsyncCleared.has(script) && attribute(script, "async") === null;
     const pending = startScript(script, ordered ? orderedScripts : undefined);
     if (ordered && pending) {
@@ -22120,15 +22163,18 @@ function buildWindow(
     return treeRoot(node, true) === source;
   }
 
+  function isStylesheetLink(node: Raw.Element): boolean {
+    return asciiLower(attribute(node, "rel") ?? "")
+      .split(/[\t\n\f\r ]+/)
+      .includes("stylesheet");
+  }
+
   function startStyle(node: Raw.Element, base?: string): void {
     const loader = options.loadTextResource;
     if (closed || !loader || node.namespaceURI !== html.NS.HTML || node.tagName !== "link") return;
     const href = attribute(node, "href");
-    const isStylesheet = asciiLower(attribute(node, "rel") ?? "")
-      .split(/[\t\n\f\r ]+/)
-      .includes("stylesheet");
     const target =
-      href && isStylesheet
+      href && isStylesheetLink(node)
         ? base === undefined
           ? parseElementURL(node, href)
           : parseDocumentURL({ value: href, base, encoding: documentEncoding(ownerRecord(node)) })
@@ -22930,7 +22976,10 @@ function buildWindow(
     ): Raw.Element {
       const node = adapter.createElement(tagName, namespace, attrs);
       if (prefix) setRawElementPrefix(node, prefix);
-      if (tagName === "script" && namespace === html.NS.HTML) scriptAsyncCleared.add(node);
+      if (tagName === "script" && namespace === html.NS.HTML) {
+        scriptAsyncCleared.add(node);
+        parserScripts.set(node, source);
+      }
       if (
         !customDefinitions ||
         isInTemplate() ||
@@ -23067,72 +23116,13 @@ function buildWindow(
       if (pending) lastDeferred = Promise.allSettled([pending]).then(() => {});
     }
 
-    if (options.isXML) {
-      const onScript = (script: Raw.Element) => {
-        advanceRevision();
-        if (attribute(script, "src") !== null) {
-          if (attribute(script, "async") !== null) {
-            trackResource(startScript(script), "load");
-            return;
-          }
-          if (attribute(script, "defer") !== null) {
-            scheduleDeferred(script);
-            return;
-          }
-        }
-        return startScript(script);
-      };
-      try {
-        const pending = parseXML({
-          document: source,
-          markup,
-          url: url.href,
-          ...(customDefinitions || parserOptions.scriptingEnabled
-            ? { adapter: liveParserAdapter(tree, () => false) }
-            : {}),
-          ...(customDefinitions || parserOptions.scriptingEnabled ? { active: parsing } : {}),
-          ...(parserOptions.scriptingEnabled ? { onScript } : {}),
-        });
-        if (pending) {
-          void pending
-            .then(() => {
-              if (parsing())
-                finishLoading(
-                  deferredStart && lastDeferred
-                    ? { start: deferredStart, done: lastDeferred }
-                    : undefined,
-                );
-            })
-            .catch((error: unknown) => {
-              if (!parsing()) return;
-              if (isXMLParseError(error)) {
-                options.reportXMLParsingError?.(error);
-                finishLoading(
-                  deferredStart && lastDeferred
-                    ? { start: deferredStart, done: lastDeferred }
-                    : undefined,
-                );
-              } else if (options.frameFailed) options.frameFailed(error);
-              else options.reportScriptError?.(error, errorSummary(error));
-            });
-          return;
-        }
-      } catch (error) {
-        if (!options.frameParent || !isXMLParseError(error)) throw error;
-        replaceChildren(source, [xmlParserError(error.message)]);
-      }
-      finishLoading(
-        deferredStart && lastDeferred ? { start: deferredStart, done: lastDeferred } : undefined,
-      );
-      return;
-    }
     let parsedFrames: Raw.Element[] | undefined;
     let parsedStylesheets: Raw.Element[] | undefined;
     const collectStylesheets =
       parserOptions.scriptingEnabled &&
       options.loadTextResource !== undefined &&
-      (!endOfInput || /<(?:link|style|script)[\t\n\f\r />]/i.test(markup));
-    const settings =
+      (!endOfInput || options.isXML || /<(?:link|style|script)[\t\n\f\r />]/i.test(markup));
+    const settings: ParserOptions<Raw.DefaultTreeAdapterMap> =
       !endOfInput || collectStylesheets || /<(?:iframe|frame)[\t\n\f\r />]/i.test(markup)
         ? {
             ...parserOptions,
@@ -23166,7 +23156,9 @@ function buildWindow(
       if (!batch) return;
       for (const node of batch) {
         if (!connected(node)) continue;
-        (parserStylesheetOwners ??= new WeakSet()).add(node);
+        // A link that only later becomes a stylesheet is no longer the parser's.
+        if (node.tagName === "style" || isStylesheetLink(node))
+          (parserStylesheetOwners ??= new WeakSet()).add(node);
         if (node.tagName === "style") styles().applyInline(node);
         else startStyle(node);
       }
@@ -23199,6 +23191,7 @@ function buildWindow(
     const liveParserSettings = { ...parserSettings, treeAdapter: parserAdapter };
 
     let asynchronousParser = false;
+    let stop: (() => void) | undefined;
     let streamEnded = endOfInput;
     function finishParsedMarkup(): void {
       if (streamEnded && stopActiveParser === stop) stopActiveParser = undefined;
@@ -23260,21 +23253,13 @@ function buildWindow(
       }
       let pending: Promise<void> | undefined;
       if (!nested && parserStylesheetBlockers()?.size && canRunScript(script)) {
-        const ready = waitForScriptStylesheets();
-        pending =
-          attribute(script, "src") !== null
-            ? startScript(script, ready, withInsertion)
-            : ready.then(() =>
-                parsing() ? startScript(script, undefined, withInsertion) : undefined,
-              );
+        pending = startScript(script, waitForScriptStylesheets(), withInsertion);
       } else if (!nested && asynchronousParser && canRunScript(script)) {
         // Once a blocking resource has yielded to the host, preserve a microtask boundary before
         // each following script. Constructors encountered during resumption can queue work here.
-        pending = Promise.resolve().then(() =>
-          parsing() ? startScript(script, undefined, withInsertion) : undefined,
-        );
+        pending = startScript(script, Promise.resolve(), withInsertion);
       } else pending = startScript(script, undefined, withInsertion);
-      if (scripts) {
+      if (scripts || options.isXML) {
         if (pending) asynchronousParser = true;
         return pending;
       }
@@ -23302,6 +23287,40 @@ function buildWindow(
           });
         resume();
       });
+    }
+
+    if (options.isXML) {
+      const scripting = parserOptions.scriptingEnabled;
+      try {
+        const pending = parseXML({
+          document: source,
+          markup,
+          url: url.href,
+          ...(customDefinitions || scripting
+            ? {
+                adapter: liveParserAdapter(settings.treeAdapter ?? tree, () => false),
+                active: parsing,
+              }
+            : {}),
+          ...(scripting ? { onScript: (script) => prepareParsedScript(script) ?? undefined } : {}),
+        });
+        if (pending) {
+          void pending.then(finishParsedMarkup).catch((error: unknown) => {
+            if (!parsing()) return;
+            if (isXMLParseError(error)) {
+              options.reportXMLParsingError?.(error);
+              finishParsedMarkup();
+            } else if (options.frameFailed) options.frameFailed(error);
+            else options.reportScriptError?.(error, errorSummary(error));
+          });
+          return;
+        }
+      } catch (error) {
+        if (!options.frameParent || !isXMLParseError(error)) throw error;
+        replaceChildren(source, [xmlParserError(error.message)]);
+      }
+      finishParsedMarkup();
+      return;
     }
 
     parsedDetailsTasksScheduled = true;
@@ -23344,7 +23363,7 @@ function buildWindow(
       handleParsedScript,
     );
     const currentParser = parser;
-    const stop = () => currentParser.tokenizer.pause();
+    stop = () => currentParser.tokenizer.pause();
     stopActiveParser = stop;
     if (parserOptions.scriptingEnabled && (!endOfInput || /<script[\t\n\f\r />]/i.test(markup))) {
       scripts = parserScriptInput(

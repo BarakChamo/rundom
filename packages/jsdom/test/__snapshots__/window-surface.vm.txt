@@ -1878,7 +1878,6 @@ HTMLScriptElement.prototype [[Prototype]]=HTMLElement.prototype
   defer: accessor ec get=fn("get defer",0,own) set=fn("set defer",1,own)
   text: accessor ec get=fn("get text",0,own) set=fn("set text",1,own)
   src: accessor ec get=fn("get src",0,own) set=fn("set src",1,own)
-  setAttribute: data ecw fn("setAttribute",2,own)
   Symbol(Symbol.toStringTag): data -c- string:HTMLScriptElement
 HTMLHtmlElement [[Prototype]]=HTMLElement
   length: data -c- number:0

@@ -10,6 +10,7 @@ const reference: Implementation = createRequire(import.meta.url)("jsdom");
 async function run(implementation: Implementation, markup: string, script: string) {
   const { window } = new implementation.JSDOM(markup, {
     runScripts: "dangerously",
+    resources: "usable",
     url: "https://example.test/",
     virtualConsole: new implementation.VirtualConsole(),
   });
@@ -347,12 +348,71 @@ const documentCases: readonly Case[] = [
   ],
 ];
 
+const scriptCases: readonly Case[] = [
+  [
+    "lets page code complete an empty or untyped parser script",
+    `for (const script of document.querySelectorAll("script")) log(script.async);
+     const [empty, typed] = document.querySelectorAll("script"); empty.append("log('filled')");
+     typed.removeAttribute("type"); log("unchanged"); typed.append(""); typed.append(" "); document.body.append(typed);`,
+    `<body><script></script><script type="text/plain">log("typed")</script><script async>1</script><script>1</script>`,
+  ],
+  [
+    "ignores an external script's writes and replaces the document for later ones",
+    `const load = (code) => new Promise((resolve) => { const script = document.createElement("script");
+       script.src = "data:text/javascript," + encodeURIComponent(code); script.onload = ({ isTrusted }) => resolve(isTrusted); document.body.append(script); });
+     log(await load("document.write('<b>x</b>')"), document.querySelector("b"));
+     const inline = document.createElement("script"); inline.text = "document.write('<i>y</i>')"; document.body.append(inline);
+     log(document.documentElement.outerHTML);`,
+  ],
+  [
+    "hides the current script inside a shadow tree",
+    `const root = document.body.attachShadow({ mode: "open" }); const script = document.createElement("script");
+     script.text = "log(document.currentScript)"; root.append(script); document.head.append(script.cloneNode(true));
+     const other = document.createElement("script"); other.text = "log(document.currentScript.localName)"; document.head.append(other);`,
+  ],
+  [
+    "runs a script only in the document that prepared it",
+    `const other = document.implementation.createHTMLDocument(); const events = [];
+     for (const back of [false, true]) {
+       const script = document.createElement("script"); script.async = false; script.src = "data:text/javascript,log('ran')";
+       script.onload = script.onerror = (event) => events.push(event.type + back);
+       document.body.append(script); other.body.append(script); if (back) document.body.append(script);
+     }
+     await new Promise((resolve) => { const last = document.createElement("script"); last.async = false;
+       last.src = "data:text/javascript,"; last.onload = resolve; document.body.append(last); });
+     log(events.join());`,
+  ],
+  [
+    "reports an unusable address with a trusted task that removal discards",
+    `const frame = document.createElement("iframe"); document.body.append(frame); const events = [];
+     const add = (page, name) => new Promise((resolve) => { const script = page.createElement("script"); script.src = "";
+       script.onerror = (event) => { events.push(name + event.isTrusted); resolve(); }; page.body.append(script); });
+     add(document, "first"); add(frame.contentDocument, "child"); frame.remove(); log(events.length);
+     await add(document, "last"); log(events.join());`,
+  ],
+  [
+    "runs the text a script had when a stylesheet blocked it",
+    `log(ran.join(), document.querySelector("#late").text);`,
+    `<head><script>var ran = []; Promise.resolve().then(() => { const late = document.querySelector("#late"); if (late) late.text = "ran.push('changed')"; });</script>
+     <link rel="stylesheet" href="data:text/css,p{}"><script id="late">ran.push("original")</script></head>`,
+  ],
+  [
+    "holds XHTML scripts until earlier stylesheets apply",
+    `await new Promise((resolve) => { const frame = document.createElement("iframe"); frame.onload = resolve;
+       window.report = log; frame.src = "data:application/xhtml+xml," + encodeURIComponent(\`<html xmlns="http://www.w3.org/1999/xhtml"><head>
+       <link rel="stylesheet" href="data:text/css,p{position:fixed}"/></head><body><p/><script>
+       document.title = getComputedStyle(document.querySelector("p")).position;</script></body></html>\`);
+       document.body.append(frame); frame.addEventListener("load", () => log(frame.contentWindow.length)); });`,
+  ],
+];
+
 const groups = {
   "Web IDL behaviour": webIDL,
   "Event handlers and error reports": eventHandlers,
   Frames: frameCases,
   "Document markup streams": markupStreams,
   "Cloned documents and parsing": documentCases,
+  "Script preparation": scriptCases,
 };
 for (const [group, cases] of Object.entries(groups))
   describe(group, () => {
