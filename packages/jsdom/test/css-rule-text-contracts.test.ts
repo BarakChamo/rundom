@@ -59,6 +59,33 @@ describe.each([
     }
   });
 
+  it("reads the descriptors of @font-palette-values", () => {
+    // Given: a palette with a valid name, an invalid descriptor value, and one with a bad name.
+    const dom = new Constructor(`<style>
+      @font-palette-values --p { font-family: A, "B c"; base-palette: -1; override-colors: 0 RED }
+      @font-palette-values bad { font-family: A }
+    </style>`);
+    try {
+      const { cssRules } = dom.window.document.styleSheets[0]!;
+      // When/Then
+      expect(cssRules.length).toBe(1);
+      expect(cssRules[0]).toBeInstanceOf(dom.window.CSSFontPaletteValuesRule);
+      const read = (name: string): unknown => Reflect.get(Object(cssRules[0]), name);
+      expect(
+        ["type", "name", "fontFamily", "basePalette", "overrideColors", "cssText"].map(read),
+      ).toEqual([
+        0,
+        "--p",
+        "A, B c",
+        "",
+        "0 red",
+        "@font-palette-values --p { font-family: A, B c; override-colors: 0 red; }",
+      ]);
+    } finally {
+      dom.window.close();
+    }
+  });
+
   it("rejects invalid edits with the Window's own exceptions", () => {
     // Given: rules whose edits reach three different grammars.
     const dom = new Constructor("<style>@page {} @function --f() {} a {}</style>");

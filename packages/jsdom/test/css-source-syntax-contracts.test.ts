@@ -14,6 +14,7 @@ const inline = [
   ["--empty:; margin: 1px", "--empty: ; margin: 1px;"],
   ["--x: a\r\n\nb", "--x: a\r\n\nb;"],
   ["width: 3px; color: red !invalid; height: 4px", "width: 3px; height: 4px;"],
+  ["color: red !\\49 mportant; color: blue", "color: red !important;"],
   ["content: 'bad\n; --x: 'bad\n; color: red", "color: red;"],
   ["--x: a ] b; --z: {a}", "--z: {a};"],
   ["background: green; background: var(--p)", "background: var(--p);"],
@@ -28,6 +29,11 @@ const sheets = [
   [".a { color: x {}; left: 2px }", [".a { left: 2px; }"]],
   [".a { left: 3px; b:hover { top: 0 } }", [".a {\n  left: 3px;\n  & b:hover { top: 0px; }\n}"]],
   [".a { @layer l { --x: ; left: 0 } }", [".a {\n  @layer l {\n  --x: ; left: 0px;\n}\n}"]],
+  [
+    "@scope (.a) to (> .b, ~ c) { left: 0 } @scope (> .a) { left: 0 }",
+    ["@scope (.a) to (> .b, ~ c) {\n  left: 0px;\n}"],
+  ],
+  ["@media all { left: 0; b { top: 0 } }", ["@media all {\n  b { top: 0px; }\n}"]],
   [".a { --x: foo\\", [".a { --x: foo\uFFFD; }"]],
 ] as const;
 
@@ -82,6 +88,36 @@ describe.each([
     target.style.cssText = source;
     // Then: tokens keep their spelling and never merge.
     expect(dom.window.getComputedStyle(target).getPropertyValue(property)).toBe(expected);
+  });
+
+  it.each([
+    ["margin-left: 1px; margin-inline-start: 2px; color: red", "margin-left", "3px"],
+    ["padding-left: 1px; padding-inline-start: 2px", "padding", "3px"],
+    ["inset: 1px; inset-inline: 2px", "inset", "3px"],
+  ])("lets a write outrank the logical counterpart after it in %j", (block, name, value) => {
+    // Given: a physical declaration that a later flow-relative one overrides.
+    target.style.cssText = block;
+    // When: the physical one is written again.
+    target.style.setProperty(name, value);
+    // Then: it moves behind its counterpart and wins the cascade.
+    expect(target.style[target.style.length - 1]).not.toMatch(/inline/);
+    const side = name === "inset" ? "left" : `${name.split("-")[0]}-left`;
+    expect(dom.window.getComputedStyle(target).getPropertyValue(side)).toBe(value);
+  });
+
+  it("keeps every declaration of a scope's own block", () => {
+    // Given: the computed value of each property as declarations, which only `all` abbreviates.
+    const all = dom.window.getComputedStyle(document.documentElement!);
+    const text = Array.from(all, (name) => `${name}: ${all.getPropertyValue(name ?? "")}`).join(
+      ";",
+    );
+    // When: they are declared directly inside @scope.
+    document.querySelector("style")!.textContent = `@scope (p) { ${text} }`;
+    const scope: unknown = document.styleSheets[0]!.cssRules[0];
+    const rules: unknown = Reflect.get(Object(scope), "cssRules");
+    const style: unknown = Reflect.get(Object(Reflect.get(Object(rules), 0)), "style");
+    // Then: each one can be read back.
+    expect(style).toHaveProperty("length", all.length);
   });
 
   it("reads custom property names as strings, not CSS source", () => {

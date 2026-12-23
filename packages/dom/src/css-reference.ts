@@ -503,11 +503,12 @@ const undefinedVendorPseudo = /:(?:-moz-|-ms-|-o-)/i;
 export function canonicalSelectorList(
   text: string,
   namespaces?: ReadonlyMap<string, string>,
+  relative = false,
 ): string | undefined {
   if (undefinedVendorPseudo.test(text) && !/[(\\"'/]/.test(text)) return undefined;
   return (
     (namespaces?.size ? undefined : canonicalDirectSelector(text)) ??
-    referenceSelectorList(text, namespaces)
+    referenceSelectorList(text, namespaces, relative)
   );
 }
 
@@ -516,8 +517,9 @@ const canonicalSelectors = new Map<string, string | null>();
 export function referenceSelectorList(
   text: string,
   namespaces?: ReadonlyMap<string, string>,
+  relative = false,
 ): string | undefined {
-  const shared = !namespaces?.size && text.length <= 1024;
+  const shared = !relative && !namespaces?.size && text.length <= 1024;
   const cached = shared ? canonicalSelectors.get(text) : undefined;
   if (cached !== undefined) return cached ?? undefined;
   const {
@@ -532,7 +534,11 @@ export function referenceSelectorList(
   } = require("rundom-css-reference/lib/jsdom/living/css/parse/context.js");
   const context = createVirtualContext(globalThis, "@style");
   if (namespaces) for (const [prefix, uri] of namespaces) context.namespaces.set(prefix, uri);
-  const parsed = parseGrammar(text, "<selector-list>", context);
+  const parsed = parseGrammar(
+    text,
+    relative ? "<relative-selector-list>" : "<selector-list>",
+    context,
+  );
   const {
     serializeNativeSelector,
   }: {
@@ -909,7 +915,11 @@ export function createDescriptorRuleParser(
   return {
     pageInterfaces,
     descriptor<T extends object>(
-      binding: "CSSCounterStyleRule" | "CSSViewTransitionRule" | "CSSPageRule",
+      binding:
+        | "CSSCounterStyleRule"
+        | "CSSFontPaletteValuesRule"
+        | "CSSViewTransitionRule"
+        | "CSSPageRule",
       text: string,
     ): BoundRule<T> | undefined {
       if (binding === "CSSPageRule") pageInterfaces();
