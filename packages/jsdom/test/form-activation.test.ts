@@ -52,7 +52,9 @@ it.each([undefined, "outside-only", "dangerously"] as const)(
       window.document.body?.appendChild(outer);
       inner.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
       expect(window.document.body?.id).toBe("");
-      await new Promise<void>((resolve) => window.setTimeout(() => resolve(), 0));
+      // The navigation is one task and running its script another.
+      await new Promise(setImmediate);
+      await new Promise(setImmediate);
       expect(window.document.body?.id).toBe(runScripts === "dangerously" ? "inner" : "");
     } finally {
       window.close();

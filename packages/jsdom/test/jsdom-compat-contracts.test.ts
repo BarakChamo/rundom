@@ -621,3 +621,44 @@ describe("Canvas without a canvas package", () => {
     expect(reports[0]!.messages).toHaveLength(3);
   });
 });
+
+describe.each(providers)("$name link activation", ({ Constructor }) => {
+  it("should navigate to a clicked fragment link in a later task", async () => {
+    // Given: a page with a fragment link and a recorder of what script can see.
+    const { window } = new Constructor(`<a href="#target">Go</a>`, {
+      url: "https://example.test/",
+    });
+    const seen: string[] = [];
+    window.addEventListener("hashchange", () => seen.push("hashchange"));
+    try {
+      // When: the link is clicked and only microtasks run.
+      htmlElement(window, window.document.querySelector("a")).click();
+      await Promise.resolve();
+      seen.push(window.location.hash);
+      // Then: the location changes in the next task, and its event follows in another.
+      await new Promise(setImmediate);
+      seen.push(window.location.hash);
+      await new Promise(setImmediate);
+      expect(seen).toEqual(["", "#target", "hashchange"]);
+    } finally {
+      window.close();
+    }
+  });
+
+  it("should let script navigate before a clicked link does", async () => {
+    // Given: a fragment link.
+    const { window } = new Constructor(`<a href="#link">Go</a>`, { url: "https://example.test/" });
+    try {
+      // When: script sets the hash right after the click.
+      htmlElement(window, window.document.querySelector("a")).click();
+      window.location.hash = "script";
+      // Then: the link's navigation comes last.
+      expect(window.location.hash).toBe("#script");
+      await new Promise(setImmediate);
+      expect(window.location.hash).toBe("#link");
+      expect(window.history.length).toBe(3);
+    } finally {
+      window.close();
+    }
+  });
+});

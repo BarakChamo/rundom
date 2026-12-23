@@ -1337,7 +1337,8 @@ const windowControls = new WeakMap<
   {
     close: () => void;
     stop: () => void;
-    navigate: (url: URL, replace?: boolean) => void;
+    /** Follows a link: navigates in a task of its own, after the click's microtasks. */
+    navigate: (url: URL) => void;
     reportError: (cause: unknown, callerStack: string) => void;
   }
 >();
@@ -20038,7 +20039,7 @@ function buildWindow(
       session.history.replaceState(null, "", next.href);
       session.cancelTraversal();
     } else session.history.pushState(null, "", next.href);
-    timers.setTimeout(() => dispatchHistoryEvents(null, previous, next));
+    queueTask(() => dispatchHistoryEvents(null, previous, next));
     updateTargetElement();
     revealTarget();
   }
@@ -22444,7 +22445,7 @@ function buildWindow(
       if (!options.frameElement) closeWindow();
     },
     stop: stopWindow,
-    navigate: navigateLocation,
+    navigate: (next) => queueTask(() => navigateLocation(next)),
     reportError: reportRuntimeError,
   });
   const embeddingFrame = options.frameElement && nodeRecord(options.frameElement)?.node;

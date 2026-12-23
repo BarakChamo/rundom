@@ -422,7 +422,7 @@ it("resets the existing selection and focuses the document element when enabling
   }
 });
 
-it("activates an area hyperlink before an ancestor control", () => {
+it("activates an area hyperlink before an ancestor control", async () => {
   // Given: programmatic DOM trees can place a hyperlink inside another activatable control.
   const { window } = new JSDOM('<form><button><area href="#area"></button></form>', {
     url: "https://example.test/",
@@ -437,6 +437,8 @@ it("activates an area hyperlink before an ancestor control", () => {
       event.preventDefault();
     });
     area.click();
+    // Following the hyperlink is a task of its own.
+    await new Promise(setImmediate);
     expect(window.location.hash).toBe("#area");
     expect(submitted).toBe(false);
   } finally {
