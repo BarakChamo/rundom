@@ -6598,9 +6598,14 @@ const literalSubstitutions = new Map<string, string>();
 const directVariable = /^var\((--[-_a-zA-Z0-9]+)\)$/;
 const maximumVariableDepth = 128;
 const maximumExpandedValueLength = 1_000_000;
+// jsdom's bound on what doubling references can build.
+const maximumExpandedTokens = 65_536;
 
 function createVariableResolver(lookup: (name: string) => string | undefined) {
-  const css: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
+  // css-tree's type declarations omit its tokenizer.
+  const css: typeof import("css-tree") & {
+    tokenize(text: string, onToken: () => void): void;
+  } = require("./css-runtime.cjs").cssTree;
   const active: string[] = [];
   const cyclic = new Set<string>();
   const resolved = new Map<string, { ast: Value; text: string } | undefined>();
@@ -6663,8 +6668,15 @@ function createVariableResolver(lookup: (name: string) => string | undefined) {
         return this.skip;
       },
     };
+    const sourceLength = length;
     css.walk(ast, substitution);
-    return invalid ? undefined : css.generate(ast);
+    if (invalid) return;
+    const text = css.generate(ast);
+    // Every token has at least one character, so ordinary values are never counted.
+    if (length === sourceLength || text.length <= maximumExpandedTokens) return text;
+    let tokens = 0;
+    css.tokenize(text, () => tokens++);
+    return tokens > maximumExpandedTokens ? undefined : text;
   }
 
   return (name: string, source: string): string | undefined => {

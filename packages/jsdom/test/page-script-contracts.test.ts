@@ -420,6 +420,16 @@ const scriptCases: readonly Case[] = [
     `const style = document.head.appendChild(document.createElement("style")); const comment = style.appendChild(new Comment());
      const { sheet } = style; comment.appendData("x"); log(style.sheet === sheet);`,
   ],
+  [
+    "runs copies of a template's scripts and none that a markup setter made elsewhere",
+    `globalThis.runs = []; let next = 0; const script = () => "<script>runs.push(" + next++ + ")</" + "script>";
+     const set = (name, markup) => Object.assign(document.createElement(name), { innerHTML: markup });
+     const copied = set("template", script()); document.body.append(copied.content.cloneNode(true), document.importNode(copied.content, true));
+     document.body.append(set("template", script()).content, set("template", "<div>" + script() + "</div>").content);
+     document.body.append(set("div", "<template>" + script() + "</template>").firstChild.content, set("div", script()).cloneNode(true));
+     document.body.append(document.createRange().createContextualFragment(script()));
+     log(runs, set("div", script()).firstChild.async);`,
+  ],
 ];
 
 const focusCases: readonly Case[] = [
@@ -511,6 +521,19 @@ const navigationCases: readonly Case[] = [
   ],
 ];
 
+const variableCases: readonly Case[] = [
+  [
+    "refuses the doubling that passes jsdom's token limit",
+    `const target = document.body.appendChild(document.createElement("p"));
+     for (const double of [(v) => v + " " + v, (v) => "f(" + v + ") f(" + v + ")"]) {
+       target.style.setProperty("--v0", "x");
+       for (let i = 1; i <= 16; i++) target.style.setProperty("--v" + i, double("var(--v" + (i - 1) + ")"));
+       target.style.content = 'var(--v16, "fallback")'; const style = getComputedStyle(target);
+       log(style.content, ...[13, 14, 15, 16].map((i) => style.getPropertyValue("--v" + i).length));
+     }`,
+  ],
+];
+
 const groups = {
   "Web IDL behaviour": webIDL,
   "Event handlers and error reports": eventHandlers,
@@ -520,6 +543,7 @@ const groups = {
   "Script preparation": scriptCases,
   Focus: focusCases,
   "Targets, history and user validity": navigationCases,
+  "CSS variable expansion": variableCases,
 };
 for (const [group, cases] of Object.entries(groups))
   describe(group, () => {

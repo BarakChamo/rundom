@@ -307,8 +307,34 @@ function markScriptsInert(root: Raw.ParentNode): void {
       (node.namespaceURI === html.NS.HTML || node.namespaceURI === html.NS.SVG) &&
       (node.tagName === "script" || node.tagName.endsWith(":script"))
     ) {
+      scriptAsyncCleared.add(node);
       startedScripts.add(node);
     }
+  }
+}
+
+/**
+ * Scripts from a markup setter never run. In a template's own content they do not run when they
+ * are moved out, but their copies do.
+ */
+function markFragmentScripts(
+  root: Raw.ParentNode,
+  context: Raw.ParentNode,
+  owner: Raw.Document,
+): void {
+  const inTemplate = templateContent(context) !== undefined;
+  for (const node of descendants(root)) {
+    if (!tree.isElementNode(node)) continue;
+    const content = templateContent(node);
+    if (content) markFragmentScripts(content, context, owner);
+    if (
+      (node.namespaceURI !== html.NS.HTML && node.namespaceURI !== html.NS.SVG) ||
+      (node.tagName !== "script" && !node.tagName.endsWith(":script"))
+    )
+      continue;
+    scriptAsyncCleared.add(node);
+    if (inTemplate) parserScripts.set(node, owner);
+    else startedScripts.add(node);
   }
 }
 
@@ -5176,7 +5202,7 @@ function buildWindow(
     // Fresh local records already resolve to this realm. A later transfer stamps
     // their original realm before it moves them to the destination document.
     if (realm !== token) rememberCreationRealm({ root: fragment, realm });
-    if (!effects || effects.hasScripts) markScriptsInert(fragment);
+    if (!effects || effects.hasScripts) markFragmentScripts(fragment, context, owner);
     return { fragment, effects };
   }
 
@@ -5206,7 +5232,7 @@ function buildWindow(
     setOwner(content, owner);
     const realm = documentRealms.get(owner) ?? token;
     if (realm !== token) rememberCreationRealm({ root: content, realm });
-    markScriptsInert(content);
+    markFragmentScripts(content, context, owner);
     const shadows = /shadowrootmode/i.test(markup) ? materializeParsedShadows(content) : [];
     return { content, shadows };
   }
@@ -5251,7 +5277,7 @@ function buildWindow(
           markup,
           options: detailsParserOptions(markup, fragmentParsing(ownerRecord(record))),
         });
-    markScriptsInert(fragment);
+    markFragmentScripts(fragment, context, ownerRecord(record));
     const index = positionOf(target.childNodes, record);
     if (index < 0) throw new Error("Parent must contain its child's reciprocal edge");
     const realm = owningRealm(target);
@@ -8017,7 +8043,7 @@ function buildWindow(
             markup,
             options: detailsParserOptions(markup, fragmentParsing(ownerRecord(target))),
           });
-      markScriptsInert(fragment);
+      markFragmentScripts(fragment, context, ownerRecord(target));
       const realm = owningRealm(target);
       const insert = realm === token ? insertNodeRecord : realmTreeOperations.get(realm)?.insert;
       if (!insert) throw new Error("A node must have an insertion realm");
