@@ -84,6 +84,25 @@ const referenceEntry = fileURLToPath(new URL("../src/css-reference-runtime.ts", 
 const implementationImport = /^const Impl = require\(("[^"]+")\);$/m;
 const reactionStepImport =
   /^const (\w+) =\n {2}require\(("[^"]+[\\/]custom-elements\.js")\)\.(\w+);$/gm;
+const memberNames = /^const \$enumerablePrototypeMembers = \[[^\]]*\];$/m;
+const installer = /^exports\.install = \(globalObject, globalNames\) => \{\n[\s\S]*?\n\};$/m;
+// RunDOM installs only the wrappers it names, which ship in css-reference-interfaces. The others keep
+// their conversions and creators, without the member tables only install() reads: 1.2 MB of
+// CSSStyleProperties accessors that no Window could ever reach.
+function withoutUnusedInstall(path, source) {
+  if (!interfaceFiles || interfaceFiles.has(realpathSync(path))) return source;
+  const stripped = source
+    .replace(memberNames, "")
+    .replace(
+      installer,
+      () =>
+        `exports.install = () => { throw new Error("RunDOM does not install " + interfaceName); };`,
+    );
+  if (stripped.includes("$enumerablePrototypeMembers") || stripped.includes("initCtorRegistry("))
+    throw new Error(`Unexpected generated IDL installer shape in ${path}`);
+  return stripped;
+}
+let interfaceFiles;
 const referencePlugins = [
   {
     // Only CSSImportRule fetching reaches the resource dispatcher (and undici), which needs a
@@ -97,13 +116,38 @@ const referencePlugins = [
     },
   },
   {
+    // whatwg-url and @exodus/bytes are declared dependencies the Window also requests by name.
+    // Bundling them again cost 0.5 MB, and evaluating them slowed every load of the engine although
+    // few values resolve a URL and only imported sheets decode bytes.
+    name: "deferred-url-and-encoding",
+    setup(build) {
+      const namespace = "deferred-dependency";
+      build.onResolve(
+        { filter: /^(?:whatwg-url|@exodus\/bytes\/encoding\.js)$/ },
+        ({ path, importer }) =>
+          importer === path ? { path, external: true } : { path, namespace },
+      );
+      build.onLoad({ filter: /.*/, namespace }, ({ path }) => {
+        const names = Object.keys(createRequire(import.meta.url)(path));
+        return {
+          contents: `let loaded;
+const load = () => (loaded ??= require(${JSON.stringify(path)}));
+module.exports = {
+${names.map((name) => `  ${name}: function (...args) { return new.target ? new (load().${name})(...args) : load().${name}(...args); },`).join("\n")}
+};`,
+          loader: "js",
+        };
+      });
+    },
+  },
+  {
     // Generated IDL wrappers only touch Impl.implementation and Impl.init after construction,
     // and call CEReactions steps only from methods, so deferring both imports lets interface
     // installation run without the CSS engine or the DOM helpers.
     name: "deferred-idl-implementations",
     setup(build) {
       build.onLoad({ filter: /[\\/]lib[\\/]generated[\\/]idl[\\/][^\\/]+\.js$/ }, ({ path }) => {
-        const source = readFileSync(path, "utf8").replace(
+        const source = withoutUnusedInstall(path, readFileSync(path, "utf8")).replace(
           reactionStepImport,
           (_, name, request, step) =>
             `let $${name};\nconst ${name} = (...args) => ($${name} ??= require(${request}).${step})(...args);`,
@@ -203,8 +247,8 @@ function closure(roots, follows) {
 const wrapperDirectory = join(packageRoot, "lib", "generated", "idl") + sep;
 const isWrapper = (file) => file.startsWith(wrapperDirectory);
 // Wrappers defer their implementation imports, so the interface closure follows wrappers only;
-// the 1.6 MB CSSStyleProperties wrapper stays with the engine that creates it.
-const interfaceFiles = closure(importsOf(referenceEntry).filter(isWrapper), isWrapper);
+// the CSSStyleProperties wrapper stays with the engine that names it.
+interfaceFiles = closure(importsOf(referenceEntry).filter(isWrapper), isWrapper);
 const propertyFiles = closure(
   propertyRoots.map((path) => join(packageRoot, path)),
   (file) => file.startsWith(packageRoot + sep),
