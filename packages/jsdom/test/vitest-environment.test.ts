@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runInContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import environment from "../src/vitest-environment.mjs";
 
@@ -44,6 +45,14 @@ function runFixture(environmentName: string, pool: string): FixtureRun {
   };
 }
 
+/** The recorded globals but Vitest's own, which include the `process` it installs in a VM pool. */
+function pageGlobals({ report }: FixtureRun) {
+  const { descriptors } = report as { descriptors: Record<string, unknown> };
+  return Object.fromEntries(
+    Object.entries(descriptors).filter(([name]) => !/^(__vitest_.*|process)$/.test(name)),
+  );
+}
+
 type TestGlobal = Record<string, unknown>;
 
 async function setUp(global: TestGlobal, reads: { count: number }) {
@@ -79,6 +88,38 @@ describe("RunDOM Vitest environment", () => {
     },
     240000,
   );
+
+  it.each(["vmForks", "vmThreads"])(
+    "gives tests in the %s pool the globals of the forks pool",
+    (pool) => {
+      // Given: the fixture, which also needs Node's Web Crypto and a replaceable document
+      // When: it runs in a reused worker and in a process of its own
+      const reused = runFixture(runDomEnvironment, pool);
+      const own = runFixture(runDomEnvironment, "forks");
+      // Then: both pass and see the same globals
+      expect(reused.status, reused.output).toBe(0);
+      expect(own.status, own.output).toBe(0);
+      expect(pageGlobals(reused)).toEqual(pageGlobals(own));
+    },
+    240000,
+  );
+
+  it("cancels a VM test file's leftover timers and keeps its globals on teardown", async () => {
+    // Given: a VM test file that leaves a timeout and an interval running
+    const vm = environment.setupVM({});
+    const context: TestGlobal = vm.getVmContext();
+    let calls = 0;
+    context["hit"] = () => void calls++;
+    runInContext("setTimeout(hit, 1); setTimeout(hit, 60); setInterval(hit, 60)", context);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls).toBe(1);
+    // When: the environment is torn down
+    vm.teardown();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // Then: neither runs, and late code can still read the document
+    expect(calls).toBe(1);
+    expect(runInContext("typeof document", context)).toBe("object");
+  });
 
   it("reads a Window-only global on first use, not during setup", async () => {
     // Given: a Window property that counts its reads
