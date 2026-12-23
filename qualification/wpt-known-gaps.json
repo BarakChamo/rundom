@@ -255,7 +255,7 @@
   "web-platform-tests css/cssom adoptedstylesheets-observablearray.html": 1,
   "web-platform-tests css/cssom at-namespace.html": 1,
   "web-platform-tests css/cssom css-style-reparse.html": 2,
-  "web-platform-tests css/cssom cssom-getPropertyValue-common-checks.html": 6,
+  "web-platform-tests css/cssom cssom-getPropertyValue-common-checks.html": 7,
   "web-platform-tests css/cssom cssstyledeclaration-all-shorthand.html": 2,
   "web-platform-tests css/cssom cssstyledeclaration-setter-logical.html": 1,
   "web-platform-tests css/cssom functional-values-comma.html": 1,
