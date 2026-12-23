@@ -852,7 +852,11 @@ export function createDescriptorRuleParser(
   return {
     pageInterfaces,
     descriptor<T extends object>(
-      binding: "CSSCounterStyleRule" | "CSSViewTransitionRule" | "CSSPageRule",
+      binding:
+        | "CSSCounterStyleRule"
+        | "CSSFontPaletteValuesRule"
+        | "CSSViewTransitionRule"
+        | "CSSPageRule",
       text: string,
     ): BoundRule<T> | undefined {
       if (binding === "CSSPageRule") pageInterfaces();

@@ -77,7 +77,7 @@ const keysOnlyInRunDOM = [
   "onselectstart",
 ];
 // jsdom's underscore-prefixed implementation members are excluded before comparing.
-const keysOnlyInJsdom = ["CSSFontPaletteValuesRule", "CSSPseudoElement"];
+const keysOnlyInJsdom = ["CSSPseudoElement"];
 // RunDOM builds these on first read, so their bindings are accessors where jsdom has data.
 const accessorOnlyInRunDOM = [
   "AbortController",
@@ -90,6 +90,7 @@ const accessorOnlyInRunDOM = [
   "CSSFontFaceDescriptors",
   "CSSFontFaceRule",
   "CSSFontFeatureValuesRule",
+  "CSSFontPaletteValuesRule",
   "CSSFunctionDeclarations",
   "CSSFunctionDescriptors",
   "CSSFunctionRule",

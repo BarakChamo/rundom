@@ -20,6 +20,8 @@ const modules: Record<string, () => unknown> = {
     require("rundom-css-reference/lib/generated/idl/CSSFontFaceRule.js"),
   "lib/generated/idl/CSSFontFeatureValuesRule.js": () =>
     require("rundom-css-reference/lib/generated/idl/CSSFontFeatureValuesRule.js"),
+  "lib/generated/idl/CSSFontPaletteValuesRule.js": () =>
+    require("rundom-css-reference/lib/generated/idl/CSSFontPaletteValuesRule.js"),
   "lib/generated/idl/CSSFunctionDeclarations.js": () =>
     require("rundom-css-reference/lib/generated/idl/CSSFunctionDeclarations.js"),
   "lib/generated/idl/CSSFunctionDescriptors.js": () =>

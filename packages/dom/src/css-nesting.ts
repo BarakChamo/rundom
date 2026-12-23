@@ -90,10 +90,11 @@ function declaration(this: BlockParser): CssNode {
   if (this.tokenType === css().tokenTypes.Semicolon) this.next();
   return node;
 }
-function startsRule(parser: BlockParser): boolean {
+function startsRule(parser: BlockParser, nested: boolean): boolean {
   if (parser.isDelim(38)) return true;
   const tokens = css().tokenTypes;
   if (
+    nested &&
     parser.tokenType === tokens.Ident &&
     css().ident.decode(parser.source.slice(parser.tokenStart, parser.tokenEnd)).startsWith("--")
   )
@@ -154,7 +155,8 @@ function block(this: BlockParser, nested = false): Block {
           return this.Atrule(nested);
         }, raw),
       );
-    } else children.push((!nested || startsRule(this) ? rule : declaration).call(this));
+      // A stray declaration in a rule-only block ends at its semicolon, sparing the rule after it.
+    } else children.push((startsRule(this, nested) ? rule : declaration).call(this));
   }
   if (!this.eof) this.eat(tokens.RightCurlyBracket);
   const loc = this.getLocation(start, this.tokenStart);

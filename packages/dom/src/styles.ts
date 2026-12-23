@@ -282,6 +282,13 @@ type ViewTransitionData = {
   readonly types: readonly string[];
   readonly cssText: string;
 };
+type FontPaletteValuesData = {
+  readonly name: string;
+  readonly fontFamily: string;
+  readonly basePalette: string;
+  readonly overrideColors: string;
+  readonly cssText: string;
+};
 type CounterStyleRule = Record<CounterDescriptor, string> & {
   readonly type: 11;
   name: string;
@@ -356,6 +363,7 @@ type StyleRule = (
   | PropertyRule
   | FontFeatureValuesRule
   | (ViewTransitionData & { readonly type: 0 })
+  | (FontPaletteValuesData & { readonly type: 0 })
   | (FontFaceData & { readonly type: 5 })
   | (FunctionRuleData<RuleList> & { readonly type: 0 })
   | PositionTryRule
@@ -404,6 +412,10 @@ type Rule =
   | { kind: "font-face"; view: FontFaceData & { readonly type: 5 } & RuleParents }
   | { kind: "position-try"; view: PositionTryRule & RuleParents }
   | { kind: "view-transition"; view: ViewTransitionData & { readonly type: 0 } & RuleParents }
+  | {
+      kind: "font-palette-values";
+      view: FontPaletteValuesData & { readonly type: 0 } & RuleParents;
+    }
   | { kind: "counter-style"; view: CounterStyleRule & RuleParents }
   | {
       kind: "font-feature-values";
@@ -2220,7 +2232,8 @@ function createDeclarationInterface(key: symbol) {
       // Clear through the dependency, then own declaration ordering and importance.
       shorthandSources?.get(this)?.clear();
       super.cssText = "";
-      const { parse, generate }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
+      const { parse, generate, ident }: typeof import("css-tree") =
+        require("./css-runtime.cjs").cssTree;
       let list: CssNode;
       const mayBreakString = /["'(][^]*[\n\r\f]/.test(text);
       try {
@@ -2247,7 +2260,10 @@ function createDeclarationInterface(key: symbol) {
           return;
         }
         if (node.type !== "Declaration") return;
-        if (typeof node.important === "string" && node.important.toLowerCase() !== "important")
+        if (
+          typeof node.important === "string" &&
+          ident.decode(node.important).toLowerCase() !== "important"
+        )
           return;
         if (node.loc && hasBadToken(text.slice(node.loc.start.offset, node.loc.end.offset + 1)))
           return;
@@ -2863,14 +2879,11 @@ function createDeclarationInterface(key: symbol) {
         try {
           this.#setPropertyValue(name, text, importance);
           ordered?.setProperty(name, text, importance);
-          const written = [name, ...(ordered ? (grammarLonghands(name) ?? []) : [])];
           // jsdom moves a rewritten side behind its flow-relative counterpart.
-          const moved = ordered?.length && written.includes(ordered.item(ordered.length - 1));
+          const written = ordered?.length ? new Set([name, ...writes(name)]) : undefined;
+          const moved = ordered && written?.has(ordered.item(ordered.length - 1));
           if (!leavesPlace(name, text))
-            this.#restoreOrder(
-              name,
-              moved ? order.filter((each) => !written.includes(each)) : order,
-            );
+            this.#restoreOrder(name, moved ? order.filter((each) => !written?.has(each)) : order);
         } finally {
           if (previous) requestedStyleWrites.set(this, previous);
           else requestedStyleWrites.delete(this);
@@ -3920,6 +3933,32 @@ function createRuleInterfaces(
       return "CSSViewTransitionRule";
     }
   }
+  class CSSFontPaletteValuesRule extends CSSRule<0> {
+    #rule: FontPaletteValuesData;
+    constructor(token: symbol, parsed: BoundRule<FontPaletteValuesData>) {
+      super(token, 0);
+      this.#rule = parsed.data;
+      parsed.bind(this);
+    }
+    get name() {
+      return this.#rule.name;
+    }
+    get fontFamily() {
+      return this.#rule.fontFamily;
+    }
+    get basePalette() {
+      return this.#rule.basePalette;
+    }
+    get overrideColors() {
+      return this.#rule.overrideColors;
+    }
+    get cssText() {
+      return this.#rule.cssText;
+    }
+    get [Symbol.toStringTag]() {
+      return "CSSFontPaletteValuesRule";
+    }
+  }
   class CSSNamespaceRule extends CSSRule<10> implements NamespaceRule {
     readonly #prefix: string;
     readonly #namespaceURI: string;
@@ -4541,6 +4580,7 @@ function createRuleInterfaces(
     CSSPositionTryRule,
     descriptor,
     CSSViewTransitionRule,
+    CSSFontPaletteValuesRule,
     parseFontFace,
     parseFunction,
     CSSFunctionRule,
@@ -5393,12 +5433,22 @@ function parseSheet(
     mode?: NestingMode,
     leading?: Declaration,
   ): void {
-    let current = leading;
+    let current: { style: Declaration; nodes: CssNode[] } | undefined = leading && {
+      style: leading,
+      nodes: [],
+    };
+    function open() {
+      const style = declaration();
+      const nodes: CssNode[] = [];
+      style.retainSource(() => nodes.map((node) => generate(node)).join(";"));
+      return { style, nodes };
+    }
     function publish(): void {
-      if (current && current !== leading && current.length)
+      const style = current?.style;
+      if (style && style !== leading && style.length)
         target.push({
           kind: "nested-declarations",
-          view: new interfaces.CSSNestedDeclarations(interfaces.key, current),
+          view: new interfaces.CSSNestedDeclarations(interfaces.key, style),
         });
       current = undefined;
     }
@@ -5406,8 +5456,9 @@ function parseSheet(
     for (const child of block.children) {
       if (child.type === "Declaration") {
         if (!mode) continue;
-        current ??= declaration();
-        readStylesheetDeclaration(current, child, generate);
+        current ??= open();
+        current.nodes.push(child);
+        readStylesheetDeclaration(current.style, child, generate);
       } else if (child.type === "Rule" || child.type === "Atrule") {
         const children: Rule[] = [];
         readRule(child, children, mode);
@@ -5542,6 +5593,18 @@ function parseSheet(
         target.push({
           kind: "view-transition",
           view: new interfaces.CSSViewTransitionRule(interfaces.key, rule),
+        });
+      return;
+    }
+    if (node.type === "Atrule" && node.name === "font-palette-values" && node.block) {
+      const rule = interfaces.descriptor<FontPaletteValuesData>(
+        "CSSFontPaletteValuesRule",
+        generate(node),
+      );
+      if (rule)
+        target.push({
+          kind: "font-palette-values",
+          view: new interfaces.CSSFontPaletteValuesRule(interfaces.key, rule),
         });
       return;
     }
@@ -7504,7 +7567,10 @@ export function createStyles(input: {
   }
 
   function declaresProperty(root: Raw.ParentNode): boolean {
-    if (adopted.get(root)?.values.some((sheet) => holdsProperty(sheetState(sheet).rules)))
+    // A tree that moved to a frame can hold sheets of that frame's Window.
+    if (
+      adopted.get(root)?.values.some((sheet) => holdsProperty(sheetStates.get(sheet)?.rules ?? []))
+    )
       return true;
     if (root === input.document) return collect(root).some(({ rules }) => holdsProperty(rules));
     for (const node of input.sheetOwnerCandidates(root)) {
@@ -10317,6 +10383,7 @@ export function createStyles(input: {
             rule.kind === "layer-statement" ||
             rule.kind === "namespace" ||
             rule.kind === "view-transition" ||
+            rule.kind === "font-palette-values" ||
             rule.kind === "counter-style" ||
             rule.kind === "font-face" ||
             rule.kind === "function" ||
@@ -11469,6 +11536,9 @@ export function createStyles(input: {
     },
     get CSSViewTransitionRule() {
       return ruleInterfaces().CSSViewTransitionRule;
+    },
+    get CSSFontPaletteValuesRule() {
+      return ruleInterfaces().CSSFontPaletteValuesRule;
     },
     get CSSFunctionRule() {
       return ruleInterfaces().CSSFunctionRule;

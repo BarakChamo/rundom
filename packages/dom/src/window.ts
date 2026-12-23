@@ -2701,6 +2701,7 @@ const cssInterfaceNames = [
   "CSSPropertyRule",
   "CSSPositionTryRule",
   "CSSViewTransitionRule",
+  "CSSFontPaletteValuesRule",
   "CSSFunctionRule",
   "CSSFontFeatureValuesRule",
   "CSSFontFaceRule",
@@ -21491,6 +21492,9 @@ function buildWindow(
     }
     get CSSViewTransitionRule() {
       return styles().CSSViewTransitionRule;
+    }
+    get CSSFontPaletteValuesRule() {
+      return styles().CSSFontPaletteValuesRule;
     }
     get CSSFunctionRule() {
       return styles().CSSFunctionRule;

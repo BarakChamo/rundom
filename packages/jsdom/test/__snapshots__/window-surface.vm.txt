@@ -170,6 +170,7 @@ window [[Prototype]]=Window.prototype
   CSSPositionTryDescriptors: accessor -c get=fn("get CSSPositionTryDescriptors",0,own) set=fn("",1,own)
   CSSPositionTryRule: accessor -c get=fn("get CSSPositionTryRule",0,own) set=fn("",1,own)
   CSSViewTransitionRule: accessor -c get=fn("get CSSViewTransitionRule",0,own) set=fn("",1,own)
+  CSSFontPaletteValuesRule: accessor -c get=fn("get CSSFontPaletteValuesRule",0,own) set=fn("",1,own)
   CSSFunctionRule: accessor -c get=fn("get CSSFunctionRule",0,own) set=fn("",1,own)
   CSSFunctionDescriptors: accessor -c get=fn("get CSSFunctionDescriptors",0,own) set=fn("",1,own)
   CSSFunctionDeclarations: accessor -c get=fn("get CSSFunctionDeclarations",0,own) set=fn("",1,own)
