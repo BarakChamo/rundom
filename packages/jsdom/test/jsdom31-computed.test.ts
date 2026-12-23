@@ -83,9 +83,9 @@ it("matches every enumerated value for an unstyled paragraph", () => {
   expect(declarations[1]).toEqual(declarations[0]);
 });
 
-// jsdom 31.3.0 gap, not yet ported: a frame's viewport follows its element's size.
-it.fails("applies device media queries to live shorthand components inside resized frames", () => {
+it("applies device media queries to live shorthand components inside resized frames", () => {
   for (const Constructor of [Reference, JSDOM]) {
+    // Given: a 300px wide frame whose sheet sets two expanded shorthands.
     const { window } = new Constructor("<iframe style='width:300px'></iframe>");
     const element = window.document.querySelector("iframe");
     if (!(element instanceof window.HTMLIFrameElement) || !element.contentWindow)
@@ -96,11 +96,23 @@ it.fails("applies device media queries to live shorthand components inside resiz
       "body { text-decoration: underline; position-area: span-inline-start span-block-end }";
     frame.document.head!.append(sheet);
     const live = frame.getComputedStyle(frame.document.body!);
+    const read = () =>
+      ["text-decoration-line", "position-area"].map((name) => live.getPropertyValue(name));
+    const [applied, unapplied] = [
+      ["underline", "span-end span-start"],
+      ["none", "none"],
+    ];
+    expect(read()).toEqual(applied);
+    // When/Then: the query follows the frame's width, which its element's style sets.
     sheet.setAttribute("media", "(min-width: 1000px) and (color)");
-    expect(live.getPropertyValue("text-decoration-line")).toBe("underline");
-    expect(live.getPropertyValue("position-area")).toBe("span-end span-start");
+    expect(read()).toEqual(unapplied);
+    element.style.setProperty("width", "1200px");
+    expect(frame.innerWidth).toBe(1200);
+    expect(read()).toEqual(applied);
+    element.style.setProperty("width", "100px");
+    expect(read()).toEqual(unapplied);
     sheet.setAttribute("media", "not (unknown)");
-    expect(live.getPropertyValue("text-decoration-line")).toBe("none");
+    expect(read()).toEqual(unapplied);
     window.close();
   }
 });
