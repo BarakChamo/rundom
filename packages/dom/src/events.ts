@@ -1,6 +1,7 @@
 // Owns event dispatch state and listener delivery for each Window.
 import { Blob } from "node:buffer";
 import { addAbortListener } from "node:events";
+import { types } from "node:util";
 import { reportCallbackException } from "./script-realm.js";
 
 type Options =
@@ -308,7 +309,8 @@ function closedRootsFor(target: object): object[] {
   return roots;
 }
 
-function retarget(target: object, against: object): object {
+/** Retargets `target` to the outermost host when there is no node to retarget `against`. */
+export function retarget(target: object, against: object | undefined): object {
   let candidate = target;
   for (;;) {
     const root = shadowRootFor(candidate);
@@ -455,6 +457,8 @@ export function createEvents(
   isDefaultPassiveTarget?: (target: object) => boolean,
   isWindow?: (target: object) => boolean,
   defaultTarget?: () => object,
+  typeError: (message: string) => TypeError = (message) => new TypeError(message),
+  isNode?: (target: object) => boolean,
 ) {
   type Listener = ((event: Event) => void) | { handleEvent(event: Event): void };
   const eventContext: EventContext = { current: undefined };
@@ -491,7 +495,7 @@ export function createEvents(
 
     constructor(
       type: string,
-      init?: { bubbles?: boolean; cancelable?: boolean; composed?: boolean },
+      init: { bubbles?: boolean; cancelable?: boolean; composed?: boolean } | undefined = undefined,
     ) {
       if (arguments.length === 0) throw new TypeError("Event requires a type");
       new EventSlot(this, newEventRecord(String(type), init, eventTime()));
@@ -593,7 +597,9 @@ export function createEvents(
     readonly #reason: string;
     constructor(
       type: string,
-      init?: EventInit & { wasClean?: boolean; code?: number; reason?: string },
+      init:
+        | (EventInit & { wasClean?: boolean; code?: number; reason?: string })
+        | undefined = undefined,
     ) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       const eventType = `${type}`;
@@ -624,7 +630,9 @@ export function createEvents(
     readonly #pseudoElement: string;
     constructor(
       type: string,
-      init?: EventInit & { elapsedTime?: number; propertyName?: string; pseudoElement?: string },
+      init:
+        | (EventInit & { elapsedTime?: number; propertyName?: string; pseudoElement?: string })
+        | undefined = undefined,
     ) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       const eventType = `${type}`;
@@ -655,7 +663,7 @@ export function createEvents(
 
   class PageTransitionEvent extends Event {
     readonly #persisted: boolean;
-    constructor(type: string, init?: EventInit & { persisted?: boolean }) {
+    constructor(type: string, init: (EventInit & { persisted?: boolean }) | undefined = undefined) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       const eventType = `${type}`;
       validateEventDictionary(init);
@@ -812,12 +820,14 @@ export function createEvents(
 
     constructor(
       type: string,
-      init?: EventInit & {
-        acceleration?: AccelerationInit | null;
-        accelerationIncludingGravity?: AccelerationInit | null;
-        rotationRate?: RotationInit | null;
-        interval?: number;
-      },
+      init:
+        | (EventInit & {
+            acceleration?: AccelerationInit | null;
+            accelerationIncludingGravity?: AccelerationInit | null;
+            rotationRate?: RotationInit | null;
+            interval?: number;
+          })
+        | undefined = undefined,
     ) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       validateEventDictionary(init);
@@ -863,7 +873,10 @@ export function createEvents(
     readonly #gamma;
     readonly #absolute;
 
-    constructor(type: string, init?: EventInit & RotationInit & { absolute?: boolean }) {
+    constructor(
+      type: string,
+      init: (EventInit & RotationInit & { absolute?: boolean }) | undefined = undefined,
+    ) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       validateEventDictionary(init);
       super(type, init);
@@ -893,7 +906,7 @@ export function createEvents(
   type UIEventInit = EventInit & { detail?: number; view?: object | null; which?: number };
 
   class CustomEvent extends Event {
-    constructor(type: string, init?: EventInit & { detail?: unknown }) {
+    constructor(type: string, init: (EventInit & { detail?: unknown }) | undefined = undefined) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
       const record = eventRecord(this);
@@ -921,7 +934,7 @@ export function createEvents(
   }
 
   class UIEvent extends Event {
-    constructor(type: string, init?: UIEventInit) {
+    constructor(type: string, init: UIEventInit | undefined = undefined) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       validateEventDictionary(init);
       super(type, init);
@@ -971,7 +984,10 @@ export function createEvents(
   }
 
   class FocusEvent extends UIEvent {
-    constructor(type: string, init?: UIEventInit & { relatedTarget?: EventTarget | null }) {
+    constructor(
+      type: string,
+      init: (UIEventInit & { relatedTarget?: EventTarget | null }) | undefined = undefined,
+    ) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
       const record = eventRecord(this);
@@ -1016,7 +1032,7 @@ export function createEvents(
   }
 
   class MouseEvent extends UIEvent {
-    constructor(type: string, init?: MouseEventInit) {
+    constructor(type: string, init: MouseEventInit | undefined = undefined) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
       const record = eventRecord(this);
@@ -1151,7 +1167,7 @@ export function createEvents(
     }
 
     readonly #delta;
-    constructor(type: string, init?: WheelEventInit | null) {
+    constructor(type: string, init: (WheelEventInit | null) | undefined = undefined) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init ?? undefined);
       this.#delta = {
@@ -1194,7 +1210,7 @@ export function createEvents(
 
   class TouchEvent extends UIEvent {
     readonly #touch;
-    constructor(type: string, init?: TouchEventInit | null) {
+    constructor(type: string, init: (TouchEventInit | null) | undefined = undefined) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init ?? undefined);
       this.#touch = {
@@ -1278,7 +1294,7 @@ export function createEvents(
   }
 
   class PointerEvent extends MouseEvent {
-    constructor(type: string, init?: PointerEventInit) {
+    constructor(type: string, init: PointerEventInit | undefined = undefined) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
       const record = eventRecord(this);
@@ -1367,7 +1383,7 @@ export function createEvents(
       Object.defineProperties(this, keyLocationDescriptors);
       Object.defineProperties(this.prototype, keyLocationDescriptors);
     }
-    constructor(type: string, init?: KeyboardEventInit) {
+    constructor(type: string, init: KeyboardEventInit | undefined = undefined) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
       this.#keyboard = {
@@ -1457,14 +1473,14 @@ export function createEvents(
       origin: init?.origin === undefined ? "" : String(init.origin).toWellFormed(),
       lastEventId: init?.lastEventId === undefined ? "" : String(init.lastEventId),
       source: init?.source ?? null,
-      ports: Object.freeze(Array.from(init?.ports ?? [])),
+      ports: Object.freeze(init?.ports === undefined ? [] : Array.from(init.ports)),
     };
   }
 
   const postedMessage = Symbol();
   class MessageEvent extends Event {
     #message: ReturnType<typeof messageData>;
-    constructor(type: string, init?: MessageEventInit, key?: symbol) {
+    constructor(type: string, init: MessageEventInit | undefined = undefined, key?: symbol) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
       this.#message = messageData(init, key === postedMessage);
@@ -1511,7 +1527,9 @@ export function createEvents(
     readonly #isComposing: boolean;
     constructor(
       type: string,
-      init?: UIEventInit & { data?: string | null; inputType?: string; isComposing?: boolean },
+      init:
+        | (UIEventInit & { data?: string | null; inputType?: string; isComposing?: boolean })
+        | undefined = undefined,
     ) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(`${type}`, init);
@@ -1537,7 +1555,7 @@ export function createEvents(
 
   class CompositionEvent extends UIEvent {
     #data: string;
-    constructor(type: string, init?: UIEventInit & { data?: string }) {
+    constructor(type: string, init: (UIEventInit & { data?: string }) | undefined = undefined) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
       this.#data = init?.data === undefined ? "" : String(init.data);
@@ -1607,7 +1625,7 @@ export function createEvents(
         else {
           const method: unknown = Reflect.get(entry.listener, "handleEvent");
           if (typeof method !== "function")
-            throw new TypeError("EventListener.handleEvent is not callable");
+            throw typeError("EventListener.handleEvent is not callable");
           Reflect.apply(method, entry.listener, [event]);
         }
       } catch (cause) {
@@ -1648,7 +1666,11 @@ export function createEvents(
       if (!listener) return;
       bindEventContext(this);
       let byType = listeners.get(this);
-      if (!byType) listeners.set(this, (byType = new Map()));
+      if (!byType) {
+        // An author's Proxy of a target is no target; some nodes are Proxies of the engine's own.
+        if (types.isProxy(this) && !isNode?.(this)) throw typeError("Expected an EventTarget");
+        listeners.set(this, (byType = new Map()));
+      }
       let phases = byType.get(type);
       if (!phases) byType.set(type, (phases = {}));
       const phase = capture ? "capture" : "bubble";

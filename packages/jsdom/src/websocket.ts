@@ -1,6 +1,7 @@
 // Connects Window WebSockets to the configured Undici dispatcher and Window teardown.
 import { createRequire } from "node:module";
 import type { CookieJar } from "tough-cookie";
+import type { Dispatcher } from "undici";
 import type { TransportOptions } from "./main-resource.js";
 
 const require = createRequire(import.meta.url);
@@ -32,7 +33,21 @@ export function createWebSocketClass(input: {
         const cookies = jar.getCookieStringSync(httpURL.href);
         if (cookies) headers["cookie"] = cookies;
       }
-      super(target, { dispatcher, headers, ...(protocols === undefined ? {} : { protocols }) });
+      const cookieDispatcher = dispatcher.compose((dispatch) => (options, handler) => {
+        const receiver: Dispatcher.DispatchHandler = Object.create(handler);
+        // Undici opens the socket inside this call, so its cookies are stored before `open` fires.
+        receiver.onRequestUpgrade = (controller, status, received, socket) => {
+          for (const cookie of [received["set-cookie"] ?? []].flat())
+            jar.setCookieSync(cookie, httpURL.href, { ignoreError: true });
+          handler.onRequestUpgrade?.(controller, status, received, socket);
+        };
+        return dispatch(options, receiver);
+      });
+      super(target, {
+        dispatcher: jar.store.synchronous ? cookieDispatcher : dispatcher,
+        headers,
+        ...(protocols === undefined ? {} : { protocols }),
+      });
       const stop = () => {
         this.addEventListener("error", () => {}, { once: true });
         this.close();

@@ -14,11 +14,13 @@ export function createWindowTimers(invoke: (handler: TimerHandler, args: unknown
     args: unknown[],
   ): number {
     if (closed) return 0;
+    // The conversion runs author code, which can set timers that must come first.
+    const task = typeof handler === "function" ? handler : String(handler);
     const id = nextId++;
     const timers = (handles ??= new Map());
     const run = () => {
       if (!repeat) timers.delete(id);
-      invoke(handler, args);
+      invoke(task, args);
     };
     const milliseconds = Math.max(0, Number(delay) | 0);
     timers.set(id, repeat ? setInterval(run, milliseconds) : setTimeout(run, milliseconds));

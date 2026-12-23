@@ -1,5 +1,6 @@
 // Checks redirect-origin state, HTTP authentication, request metadata, bad ports and credential
 // redirects at real local HTTP boundaries.
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { once } from "node:events";
@@ -696,6 +697,76 @@ describe.each(providers)("$name bad ports", ({ Constructor, Console, intercept }
     } finally {
       w.close();
       await bad.close();
+    }
+  });
+
+  it("stores a WebSocket handshake's cookies before open and sends them on the next one", async () => {
+    // Given: a server that sets an ordinary and an HttpOnly cookie with each handshake.
+    const received: (string | undefined)[] = [];
+    const server = createServer();
+    server.on("upgrade", (request, socket) => {
+      received.push(request.headers.cookie);
+      const accept = createHash("sha1")
+        .update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest("base64");
+      socket.end(
+        `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSet-Cookie: seen=1\r\nSet-Cookie: hidden=1; HttpOnly\r\n\r\n`,
+      );
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected HTTP address");
+    const { window: w } = new Constructor("", { url: `http://127.0.0.1:${address.port}/` });
+    try {
+      const opened: string[] = [];
+      // When: two connections open in turn.
+      for (let count = 0; count < 2; count++) {
+        const socket = new w.WebSocket(`ws://127.0.0.1:${address.port}/`);
+        socket.onopen = () => opened.push(w.document.cookie);
+        await new Promise((resolve) => (socket.onclose = resolve));
+      }
+      // Then: scripts see only the ordinary cookie, and the second handshake carries both.
+      expect(opened).toEqual(["seen=1", "seen=1"]);
+      expect(received).toEqual([undefined, "seen=1; hidden=1"]);
+    } finally {
+      w.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("loads a same-origin frame into the Window that scripts already hold", async () => {
+    // Given: a script that keeps a pending frame's initial Window and marks it.
+    const server = await serve((_request, response) => {
+      response.setHeader("Content-Type", "text/html");
+      response.end("<title>loaded</title><p id=inside></p>");
+    });
+    const { window: w } = new Constructor("<body></body>", {
+      url: `${server.origin}/`,
+      resources: "usable",
+    });
+    try {
+      const frame = w.document.createElement("iframe");
+      if (!(frame instanceof w.HTMLIFrameElement)) throw new Error("Expected a frame");
+      frame.src = "/frame.html";
+      w.document.body?.append(frame);
+      const held = frame.contentWindow;
+      if (!held) throw new Error("Expected a frame Window");
+      Reflect.set(held, "mark", "kept");
+      // When: its document arrives.
+      await new Promise((resolve) => frame.addEventListener("load", resolve));
+      // Then: the kept Window shows it.
+      expect(frame.contentWindow).toBe(held);
+      expect(Reflect.get(held, "mark")).toBe("kept");
+      expect(frame.contentDocument).toBe(held.document);
+      const page = held.document as typeof w.document;
+      expect(page.title).toBe("loaded");
+      expect(page.readyState).toBe("complete");
+      expect(page.URL).toBe(`${server.origin}/frame.html`);
+      expect(page.getElementById("inside")?.localName).toBe("p");
+    } finally {
+      w.close();
+      await server.close();
     }
   });
 

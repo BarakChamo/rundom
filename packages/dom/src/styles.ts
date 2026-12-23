@@ -632,7 +632,14 @@ export function clearAdoptedStylesheets(root: Raw.ParentNode): void {
   if (state) state.values.length = 0;
 }
 
-type SheetRecord = { text: string; sheet: Sheet; rules: Rule[]; errors: string[] };
+type SheetRecord = {
+  text: string;
+  sheet: Sheet;
+  rules: Rule[];
+  errors: string[];
+  /** Settles once every nested import has loaded or failed. */
+  imports?: Promise<boolean> | undefined;
+};
 
 const dimensionProperties = new Set([
   "width",
@@ -6019,9 +6026,14 @@ const literalSubstitutions = new Map<string, string>();
 const directVariable = /^var\((--[-_a-zA-Z0-9]+)\)$/;
 const maximumVariableDepth = 128;
 const maximumExpandedValueLength = 1_000_000;
+// jsdom's bound on what doubling references can build.
+const maximumExpandedTokens = 65_536;
 
 function createVariableResolver(lookup: (name: string) => string | undefined) {
-  const css: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
+  // css-tree's type declarations omit its tokenizer.
+  const css: typeof import("css-tree") & {
+    tokenize(text: string, onToken: () => void): void;
+  } = require("./css-runtime.cjs").cssTree;
   const active: string[] = [];
   const cyclic = new Set<string>();
   const resolved = new Map<string, { ast: Value; text: string } | undefined>();
@@ -6084,8 +6096,15 @@ function createVariableResolver(lookup: (name: string) => string | undefined) {
         return this.skip;
       },
     };
+    const sourceLength = length;
     css.walk(ast, substitution);
-    return invalid ? undefined : css.generate(ast);
+    if (invalid) return;
+    const text = css.generate(ast);
+    // Every token has at least one character, so ordinary values are never counted.
+    if (length === sourceLength || text.length <= maximumExpandedTokens) return text;
+    let tokens = 0;
+    css.tokenize(text, () => tokens++);
+    return tokens > maximumExpandedTokens ? undefined : text;
   }
 
   return (name: string, source: string): string | undefined => {
@@ -6364,8 +6383,6 @@ const fontWidths = new Map([
   ["extra-expanded", "150%"],
   ["ultra-expanded", "200%"],
 ]);
-
-const fontWidthKeywords = new Map([...fontWidths].map(([keyword, width]) => [width, keyword]));
 
 // Defined outside the cascade so the reader's closure context holds only the captured map.
 function capturedParentValues(captured: ReadonlyMap<string, string>) {
@@ -7168,7 +7185,7 @@ export function createStyles(input: {
     const defer =
       syntax?.ast.type === "StyleSheet" &&
       !syntax.ast.children.some((node) => node.type === "Atrule" && node.name === "import");
-    const record = defer
+    const record: SheetRecord & { sourceVersion: number } = defer
       ? deferAttachedRules(sheet, text, sourceVersion, syntax)
       : populateSheet(sheet, text, sourceVersion, syntax);
     sheets.set(node, record);
@@ -7180,9 +7197,10 @@ export function createStyles(input: {
         ? (href ?? base ?? input.baseURL())
         : undefined;
     reportErrors(record);
-    if (importBase !== undefined)
-      trackImportTree(node, loadImports(node, record, importBase, new Set([importBase]), encoding));
-    else if (node.tagName === "style") input.queueInlineLoad(node);
+    if (importBase !== undefined) {
+      record.imports = loadImports(node, record, importBase, new Set([importBase]), encoding);
+      trackImportTree(node, record.imports);
+    } else if (node.tagName === "style") input.queueInlineLoad(node);
     return record.sheet;
   }
 
@@ -7495,7 +7513,8 @@ export function createStyles(input: {
   function listEntries(list: StyleSheetList): SheetRecord[] {
     const root = styleSheetRoots.get(list);
     if (!root) throw new TypeError("Illegal invocation");
-    return collect(root);
+    const host = input.shadowHost(root);
+    return host && !input.isConnected(host) ? [] : collect(root);
   }
 
   class StyleSheetList {
@@ -11500,6 +11519,7 @@ export function createStyles(input: {
     adopted: (root: Raw.ParentNode) => adoption(root).view,
     setAdopted,
     applySheet,
+    pendingImports: (node: Raw.Element) => sheets.get(node)?.imports,
     applyInline,
     captureInlineBase: inlineStyle,
     exposeSheet,

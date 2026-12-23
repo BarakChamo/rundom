@@ -2,7 +2,6 @@
 import { createDocumentFragment, createWindow } from "@run-dom/dom";
 import { extname } from "node:path";
 import { pathToFileURL } from "node:url";
-import { inspect } from "node:util";
 import type { Context } from "node:vm";
 import type { CookieJar as BaseCookieJar } from "tough-cookie";
 import { loadCanvas } from "./canvas.js";
@@ -275,17 +274,8 @@ export class JSDOM {
         const error = new Error(`Not implemented: ${description}`);
         this.virtualConsole.emit("jsdomError", Object.assign(error, { type: "not-implemented" }));
       },
-      reportScriptError: (cause) => {
-        const value = typeof cause === "object" && cause !== null ? cause : {};
-        const summary =
-          "name" in value &&
-          typeof value.name === "string" &&
-          "message" in value &&
-          typeof value.message === "string" &&
-          "stack" in value
-            ? `[${value.name}: ${value.message}]`
-            : inspect(cause);
-        const error = new Error(`Uncaught ${summary}`, { cause });
+      reportScriptError: (cause, description) => {
+        const error = new Error(`Uncaught ${description}`, { cause });
         this.virtualConsole.emit(
           "jsdomError",
           Object.assign(error, { type: "unhandled-exception" }),
