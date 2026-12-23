@@ -10,7 +10,7 @@ const run = (command, args, cwd = project, env = process.env) =>
   execFileSync(command, args, { cwd, env, stdio: "inherit" });
 console.log(`Packed type consumer: ${project}`);
 run("bun", ["run", "build", "--filter=@run-dom/jsdom"], root);
-for (const name of ["html-parser", "dom", "jsdom"])
+for (const name of ["dom", "jsdom"])
   run(
     "bun",
     ["pm", "pack", "--filename", join(project, `${name}.tgz`), "--quiet"],
@@ -24,13 +24,11 @@ writeFileSync(
     dependencies: {
       jsdom: "file:./jsdom.tgz",
       "@run-dom/dom": "file:./dom.tgz",
-      "@run-dom/html-parser": "file:./html-parser.tgz",
       "@types/node": "24.10.1",
       typescript: "7.0.2",
     },
     overrides: {
       "@run-dom/dom": "file:./dom.tgz",
-      "@run-dom/html-parser": "file:./html-parser.tgz",
     },
   }),
 );

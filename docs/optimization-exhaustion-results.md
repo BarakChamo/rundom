@@ -1,5 +1,7 @@
 # Optimization sweep results
 
+2026-12-16: the Rust/native HTML parser track (crates, `@run-dom/html-parser`, `RUN_DOM_HTML_PARSER=rust`) was removed. Native-track content below is historical.
+
 This finite sweep evaluates eight areas and twelve timed variants against sealed deMMKD, only targeting existing workloads with deficits above 5 ms. Nine rotated fresh processes and nine warm batches per accepted provider use unchanged canonical dimensions. Builds, tests, timings, profiles and memory workers run in separate phases. Conditions are shared-host exploratory; there is no certified aggregate speed ratio.
 
 ## Decisions

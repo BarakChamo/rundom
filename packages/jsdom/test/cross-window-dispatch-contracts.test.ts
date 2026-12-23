@@ -235,4 +235,27 @@ describe("EventTarget.dispatchEvent across Windows", () => {
       log.push(`owner:${leaf.ownerDocument === a.document ? "a" : "b"}`);
     });
   });
+  it("follows a node moved around inside another Window's tree", () => {
+    expectParity((a, b, log) => {
+      // Given: Window B's leaf inside Window A's tree, already dispatched on there.
+      const leaf = byId(b, "leaf");
+      const root = byId(a, "root");
+      const section = a.document.createElement("section");
+      section.id = "late";
+      for (const node of [root, section])
+        listen(a, node, "click", (e: AnyEvent) => log.push(step([a, b], "a", e)));
+      root.append(leaf);
+      leaf.click();
+      // When: it moves into a new section, then only that section moves, then the leaf leaves.
+      root.append(section);
+      section.append(leaf);
+      leaf.click();
+      byId(a, "mid").append(section);
+      leaf.click();
+      leaf.remove();
+      leaf.click();
+      // Then: each click follows the path the leaf has at that moment.
+      log.push(`connected:${leaf.isConnected}`);
+    });
+  });
 });

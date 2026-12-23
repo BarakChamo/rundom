@@ -1,4 +1,6 @@
 // Implements Navigator's legacy plugin interfaces for a Window without a PDF viewer.
+import { iterateAsArray } from "./interface-members.js";
+
 function requireArgument(count: number): void {
   if (count === 0) throw new TypeError("A lookup argument is required");
 }
@@ -114,6 +116,8 @@ export function createNavigatorPlugins() {
       return "MimeTypeArray";
     }
   }
+
+  iterateAsArray(Plugin, PluginArray, MimeTypeArray);
 
   let plugins: PluginArray | undefined;
   let mimeTypes: MimeTypeArray | undefined;

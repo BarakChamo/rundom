@@ -19,8 +19,9 @@ describe("CSS colors", () => {
       expect(window.getComputedStyle(input).getPropertyValue("background-color")).toBe(
         "rgb(0, 0, 0)",
       );
+      // jsdom 31.3.0's sheet gives mark the dark scheme's Mark color.
       expect(window.getComputedStyle(mark).getPropertyValue("background-color")).toBe(
-        "rgb(255, 255, 0)",
+        "rgb(204, 0, 153)",
       );
       // When/Then: author rules still outrank native defaults.
       button.style.setProperty("background-color", "red");

@@ -1,7 +1,7 @@
 name: jsdom 31 qualification
 on:
   push:
-    branches: [qualification/jsdom-31-0-1]
+    branches: [qualification/jsdom-31-0-1, plan/jsdom-parity-and-scaling]
   pull_request:
     branches: [qualification/jsdom-31-0-1]
 permissions:
@@ -107,7 +107,23 @@ jobs:
             ${{ runner.temp }}/con3*.json
             ${{ runner.temp }}/con3*.log
             ${{ runner.temp }}/memory-*.jsonl
+  # Downloads the Web Platform Tests once: five jobs fetching the archive together are refused with HTTP 429.
+  wpt-corpus:
+    if: "!contains(github.event.head_commit.message, 'matched benchmark only') && !contains(github.event.head_commit.message, 'extended suites only')"
+    runs-on: ubuntu-24.04
+    steps:
+      - id: corpus
+        uses: actions/cache@v4
+        with:
+          path: .cache/wpt.tar.gz
+          key: wpt-f4d3f2eba09697ebcb2f338b8f2d709a3ce85217
+      - if: steps.corpus.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .cache
+          curl -fsSL --retry 8 --retry-all-errors --retry-max-time 900 -o .cache/wpt.tar.gz https://codeload.github.com/web-platform-tests/wpt/tar.gz/f4d3f2eba09697ebcb2f338b8f2d709a3ce85217
+          gzip -t .cache/wpt.tar.gz
   wpt:
+    needs: wpt-corpus
     if: "!contains(github.event.head_commit.message, 'matched benchmark only') && !contains(github.event.head_commit.message, 'extended suites only')"
     runs-on: ubuntu-24.04
     timeout-minutes: 350
@@ -127,12 +143,17 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile && bun run build
+      - uses: actions/cache/restore@v4
+        with:
+          path: .cache/wpt.tar.gz
+          key: wpt-f4d3f2eba09697ebcb2f338b8f2d709a3ce85217
+          fail-on-cache-miss: true
       - run: |
-          git clone --depth 1 --branch v31.0.1 https://github.com/jsdom/jsdom.git .cache/jsdom-reference
+          git clone --depth 1 --branch v31.3.0 https://github.com/jsdom/jsdom.git .cache/jsdom-reference
           cd .cache/jsdom-reference
           npm ci
           mkdir -p test/web-platform-tests/tests
-          curl -fsSL --retry 3 https://codeload.github.com/web-platform-tests/wpt/tar.gz/2971340498805350babb6c167e0df98eaa380f98 | tar xz --strip-components=1 -C test/web-platform-tests/tests
+          tar xzf ../wpt.tar.gz --strip-components=1 -C test/web-platform-tests/tests
           cd test/web-platform-tests/tests
           python wpt.py make-hosts-file | sudo tee -a /etc/hosts >/dev/null
       - run: |
@@ -142,7 +163,8 @@ jobs:
           python3 qualification/capture-wpt.py
           export WPT_SHARD=${{ matrix.shard }} WPT_OBSERVATIONS="$RUNNER_TEMP/subtests.jsonl"
           cd .cache/jsdom-reference
-          node node_modules/mocha/bin/mocha.js --reporter json --reporter-option output="$RUNNER_TEMP/wpt.json" test/web-platform-tests/run-wpts.js
+          node node_modules/mocha/bin/mocha.js --reporter json --reporter-option output="$RUNNER_TEMP/wpt.json" test/web-platform-tests/run-wpts.js || true
+          python3 "$GITHUB_WORKSPACE/qualification/gate.py" wpt "$RUNNER_TEMP/wpt.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -151,6 +173,7 @@ jobs:
             ${{ runner.temp }}/wpt.json
             ${{ runner.temp }}/subtests.jsonl
   local-wpt:
+    needs: wpt-corpus
     if: "!contains(github.event.head_commit.message, 'matched benchmark only') && !contains(github.event.head_commit.message, 'extended suites only') && !contains(github.event.head_commit.message, 'repeat WPT shard two')"
     runs-on: ubuntu-24.04
     strategy:
@@ -166,12 +189,17 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile && bun run build
+      - uses: actions/cache/restore@v4
+        with:
+          path: .cache/wpt.tar.gz
+          key: wpt-f4d3f2eba09697ebcb2f338b8f2d709a3ce85217
+          fail-on-cache-miss: true
       - run: |
-          git clone --depth 1 --branch v31.0.1 https://github.com/jsdom/jsdom.git .cache/jsdom-reference
+          git clone --depth 1 --branch v31.3.0 https://github.com/jsdom/jsdom.git .cache/jsdom-reference
           cd .cache/jsdom-reference
           npm ci
           mkdir -p test/web-platform-tests/tests
-          curl -fsSL --retry 3 https://codeload.github.com/web-platform-tests/wpt/tar.gz/2971340498805350babb6c167e0df98eaa380f98 | tar xz --strip-components=1 -C test/web-platform-tests/tests
+          tar xzf ../wpt.tar.gz --strip-components=1 -C test/web-platform-tests/tests
           cd test/web-platform-tests/tests
           python wpt.py make-hosts-file | sudo tee -a /etc/hosts >/dev/null
       - run: |
@@ -181,7 +209,8 @@ jobs:
           python3 qualification/capture-wpt.py
           export WPT_OBSERVATIONS="$RUNNER_TEMP/local-subtests.jsonl"
           cd .cache/jsdom-reference
-          node node_modules/mocha/bin/mocha.js test/web-platform-tests/run-tuwpts.js --reporter json --reporter-option output="$RUNNER_TEMP/local-wpt.json"
+          node node_modules/mocha/bin/mocha.js test/web-platform-tests/run-tuwpts.js --reporter json --reporter-option output="$RUNNER_TEMP/local-wpt.json" || true
+          python3 "$GITHUB_WORKSPACE/qualification/gate.py" wpt "$RUNNER_TEMP/local-wpt.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -232,7 +261,6 @@ jobs:
             svelte) cases=(packages/svelte/tests/runtime-runes/test.ts packages/svelte/tests/runtime-legacy/test.ts packages/svelte/tests/motion/test.ts);;
             mui) cases=(--project node:@mui/material); for f in Button Checkbox Dialog Select TextField; do cases+=("packages/mui-material/src/$f/$f.test.js"); done;;
           esac
-          status=0
           # The untimed warmup run fills on-disk caches (Svelte's compiled samples, the OS file cache)
           # so the first timed provider does not pay for them alone.
           for provider in warmup candidate reference happy turbo; do
@@ -259,10 +287,11 @@ jobs:
             else: text=text.replace("environment: jsdom ? 'jsdom' : 'node'", "environment: jsdom ? (process.env.QUAL_ENV || 'jsdom') : 'node'")
             assert "process.env.QUAL_ENV" in text;path.write_text(text)
           PYENV
-            NODE_OPTIONS="--import=$root/qualification/provider.mjs" /usr/bin/time -f '%e %M' -o "$RUNNER_TEMP/timing-$provider.txt" timeout 360 node node_modules/vitest/vitest.mjs run "${cases[@]}" --maxWorkers 1 --no-file-parallelism --no-cache --reporter=json "--outputFile=$RUNNER_TEMP/result-$provider.json" || status=1
+            NODE_OPTIONS="--import=$root/qualification/provider.mjs" /usr/bin/time -f '%e %M' -o "$RUNNER_TEMP/timing-$provider.txt" timeout 360 node node_modules/vitest/vitest.mjs run "${cases[@]}" --maxWorkers 1 --no-file-parallelism --no-cache --reporter=json "--outputFile=$RUNNER_TEMP/result-$provider.json" || true
             if [[ "$provider" == warmup ]]; then rm -f "$RUNNER_TEMP/timing-warmup.txt" "$RUNNER_TEMP/result-warmup.json"; fi
           done
-          exit "$status"
+          # Happy DOM, TurboDOM and jsdom itself fail some of these tests; only a RunDOM loss fails the job.
+          python3 "$root/qualification/gate.py" frameworks "$RUNNER_TEMP"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

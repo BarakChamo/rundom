@@ -1,7 +1,9 @@
 // Adapts namespace-aware XML parsing and serialization to the shared raw DOM tree.
 import { createRequire } from "node:module";
-import { defaultTreeAdapter as tree, html, type DefaultTreeAdapterTypes as Raw } from "parse5";
+import { html, type DefaultTreeAdapterTypes as Raw } from "parse5";
 import type { SaxesParser as Parser } from "saxes";
+
+import { rawTreeAdapter as tree } from "./raw-nodes.js";
 
 const require = createRequire(import.meta.url);
 type Special = { kind: "cdata" } | { kind: "instruction"; target: string };
@@ -61,6 +63,23 @@ type XMLInput = {
   createElement?: typeof tree.createElement;
   DOMException?: typeof globalThis.DOMException;
 };
+
+// https://html.spec.whatwg.org/multipage/xhtml.html#parsing-xhtml-documents
+const htmlEntityPublicIds = new Set([
+  "-//W3C//DTD XHTML 1.0 Transitional//EN",
+  "-//W3C//DTD XHTML 1.1//EN",
+  "-//W3C//DTD XHTML 1.0 Strict//EN",
+  "-//W3C//DTD XHTML 1.0 Frameset//EN",
+  "-//W3C//DTD XHTML Basic 1.0//EN",
+  "-//W3C//DTD XHTML 1.1 plus MathML 2.0//EN",
+  "-//W3C//DTD XHTML 1.1 plus MathML 2.0 plus SVG 1.1//EN",
+  "-//W3C//DTD MathML 2.0//EN",
+  "-//WAPFORUM//DTD XHTML Mobile 1.0//EN",
+  "-//WAPFORUM//DTD XHTML Mobile 1.1//EN",
+  "-//WAPFORUM//DTD XHTML Mobile 1.2//EN",
+]);
+// Loaded on the first document that names one of those doctypes.
+let htmlEntities: Record<string, string> | undefined;
 
 /** Parses XML into a document or contextual fragment and rejects malformed markup. */
 export function parseXML(input: XMLInput): Promise<void> | undefined {
@@ -132,9 +151,21 @@ export function parseXML(input: XMLInput): Promise<void> | undefined {
       );
     if (parts?.[1] && input.document.nodeName === "#document")
       tree.setDocumentType(input.document, parts[1], parts[3] ?? "", parts[5] ?? parts[7] ?? "");
-    // jsdom registers simple double-quoted declarations as literal, nonrecursive replacements.
-    for (const [, name, value] of declaration.matchAll(/<!ENTITY ([^\s<>]+) "([^"]+)">/g)) {
-      if (name && value !== undefined && !(name in parser.ENTITIES)) parser.ENTITIES[name] = value;
+    // jsdom registers simple quoted declarations as literal, nonrecursive replacements.
+    for (const [, name, value] of declaration.matchAll(
+      /<!ENTITY\s+(\S+)\s+("[^"]*"|'[^']*')\s*>/g,
+    )) {
+      if (name && value !== undefined && !(name in parser.ENTITIES))
+        parser.ENTITIES[name] = value.slice(1, -1);
+    }
+    // As a prototype, HTML's entities stay behind the document's own declarations.
+    if (htmlEntityPublicIds.has(parts?.[3] ?? "")) {
+      htmlEntities ??= Object.assign(
+        Object.create(null) as Record<string, string>,
+        (require("character-entities") as { characterEntities: Record<string, string> })
+          .characterEntities,
+      );
+      Object.setPrototypeOf(parser.ENTITIES, htmlEntities);
     }
   });
   if (!input.active) {

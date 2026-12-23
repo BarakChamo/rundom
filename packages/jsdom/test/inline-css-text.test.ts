@@ -1,4 +1,4 @@
-// Pins inline cssText serialization of shorthand-free blocks against jsdom 31.0.1 output.
+// Pins inline cssText serialization of shorthand-free blocks against jsdom 31.3.0 output.
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "@run-dom/jsdom";
 

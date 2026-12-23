@@ -125,7 +125,6 @@ export function analyzeReport(directory: string): void {
       warmTrialMedianMs: distribution(
         trials.map((trial) => distribution(trial.result.batchesMs).median),
       ),
-      parser: trials.map((trial) => trial.result.parser).filter((value) => value !== undefined),
     };
   });
   const profileGroups = new Map<

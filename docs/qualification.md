@@ -1,5 +1,23 @@
 # Qualification status
 
+2026-12-16: the Rust/native HTML parser track (crates, `@run-dom/html-parser`, `RUN_DOM_HTML_PARSER=rust`) was removed. Native-track content below is historical.
+
+## Parity and scaling plan checkpoint — 2026-12-17
+
+Branch `plan/jsdom-parity-and-scaling`, commit `a5d78cc`, Node 24.22.3. `bun run check` passes as a whole: 128 DOM tests and 3,352 facade tests, with no known failures and no type errors. `conformance:vitest` (11 tests) and `conformance:types` pass. Not run: `conformance:api` and the Web Platform Test selections (both need `.cache/jsdom-reference`), and the Material UI replay (needs `.cache/qualification-replay/mui`); `replay.sh` has no Ant Design target.
+
+Behaviours corrected to match jsdom 31.0.1, each pinned by a differential test:
+
+- `leanLength` and `leanTime` reject negative zero; `transition-property` uses the reserved-word list (B1.1).
+- A lazy interface mirrors `defineProperty` when the target already holds the key as non-configurable (B1.2).
+- Per-turn memos clear themselves in a microtask, so Windows dropped without `close()` do not keep them (B1.3).
+- Mutation observers are notified in construction order (B1.4).
+- Fetches to the bad-port set are refused, and a CORS-tainted redirect to a URL with credentials fails (B1.5).
+- Computed style: jsdom's 144 inherited properties, logical and physical pairs, legacy aliases, `!important` longhands, `overflow`, `currentcolor`, and jsdom's default stylesheet as the user-agent origin. A link's colour is `rgb(0, 0, 255)`. Computed `cssText` is `""`.
+- Parser activation of inserted scripts, and plain-text `innerHTML` in every insertion context.
+
+Known differences from jsdom 31.0.1 that remain, pinned in tests and listed in the plan's Status: `readyState` and `load` timing at constructor return; mutation records inside a removed subtree; namespaced `attributeFilter`; collection identity after adopt-and-back; quirks-mode case-insensitive `#id` and `.class`; option selectedness and prefixed XHTML checkedness on clone; `clonable` shadow roots; `noscript` serialization with scripting off; 46 CSS serialization cases; `ButtonText` in dark scheme; `transition` time units; `::marker` content off a list item; a `<style>` whose type changes to `text/plain`; `setAttributeNS(null, "p:data-x")`; `@scope` matching its root.
+
 ## Material-gap optimization checkpoint — 2026-11-08
 
 Frozen `deMMKD` passes 1,532 owned facade tests in each parser configuration, 11 DOM tests, 46 TypeScript parser tests, 634 API checks per backend, strict independently packed types and all four packed Vitest pools per backend. Real native replay preserves 3,464 actual kernel calls, 3,267 passes, 3,219 reference passes, 48 improvements, 197 shared failures and 206 fragment exclusions, with no matched or boundary regressions.
@@ -28,7 +46,7 @@ Ownership diagnostics use three rotated fresh guarded processes per case, retain
 
 Source checkpoint: `.cache/qualification/query-owned-final-source.tar.gz`; hashes, frozen 25-file runtime comparison and evidence pointers: `.cache/qualification/query-owned-final-manifest.json`. Timings, rejected alternatives, memory and remaining performance gaps are recorded in performance-lab-results.md and optimization-opportunities.md. The subsequent CSS capability-splitting experiment is a separate candidate and does not inherit this checkpoint's qualification automatically.
 
-RunDOM is still being reconstructed. Passing a selected upstream suite does not establish complete jsdom compatibility, Web Platform Test coverage, or readiness to replace Vitest’s default environment. The default facade uses TypeScript trees; an opt-in Rust HTML parser feeds the same tree through a validated native transport.
+RunDOM is still being reconstructed. Passing a selected upstream suite does not establish complete jsdom compatibility, Web Platform Test coverage, or readiness to replace Vitest’s default environment. The facade parses HTML with TypeScript over parse5.
 
 ## Current ID/traversal checkpoint — 2026-11-07
 

@@ -13,6 +13,7 @@ function listenerOptions(options: Options | undefined): Exclude<Options, boolean
 }
 
 type Entry = {
+  type: string;
   listener: object;
   once: boolean;
   passive: boolean;
@@ -22,7 +23,11 @@ type Entry = {
   reportError: ((cause: unknown) => void) | undefined;
 };
 
-type ListenerList = { entries: Entry[]; shared: boolean };
+/**
+ * While `holds` is above zero, removal only marks entries and counts them in `removed`;
+ * the last release compacts, so a dispatch never splices once per removed listener.
+ */
+type ListenerList = { entries: Entry[]; shared: boolean; holds: number; removed: number };
 
 // Dispatch keeps the current array, so the next edit must leave that snapshot intact.
 function writableEntries(list: ListenerList): Entry[] {
@@ -37,23 +42,69 @@ function signalAborted(signal: AbortSignal): boolean {
   return Reflect.get(AbortSignal.prototype, "aborted", signal);
 }
 
-function removeEntry(list: ListenerList, entry: Entry, index = list.entries.indexOf(entry)): void {
+// Live entries per event type across every Window. A target collected with live entries leaves
+// its count raised, so a zero is exact and anything else only means "maybe".
+const typeListenerCounts = new Map<string, number>();
+
+function removeEntry(list: ListenerList, entry: Entry): void {
   if (entry.removed) return;
   entry.removed = true;
-  if (index !== -1) writableEntries(list).splice(index, 1);
-  entry.abortCleanup?.[Symbol.dispose]();
-  delete entry.abortCleanup;
+  typeListenerCounts.set(entry.type, (typeListenerCounts.get(entry.type) ?? 1) - 1);
+  if (list.holds) list.removed++;
+  else {
+    const index = list.entries.indexOf(entry);
+    if (index !== -1) writableEntries(list).splice(index, 1);
+  }
+  if (entry.abortCleanup) {
+    entry.abortCleanup[Symbol.dispose]();
+    delete entry.abortCleanup;
+  } else if (entry.signal) {
+    // A removed listener must not stay reachable from its signal's pending abort steps.
+    const steps = abortSteps.get(entry.signal);
+    const index = steps ? steps.findIndex((step) => step[1] === entry) : -1;
+    if (index !== -1) steps?.splice(index, 1);
+  }
 }
 
-function watchAbort(signal: AbortSignal, listeners: ListenerList, entry: Entry): Disposable {
+function releaseList(list: ListenerList): void {
+  if (--list.holds || !list.removed) return;
+  list.entries = list.entries.filter((entry) => !entry.removed);
+  list.shared = false;
+  list.removed = 0;
+}
+
+function hasEntries(list: ListenerList | undefined): boolean {
+  return list !== undefined && list.entries.length > list.removed;
+}
+
+// Listener removals owed to each signal of a Window's AbortSignal class, in registration order.
+// That class's dispatchEvent runs them when Node fires the trusted abort, before any abort listener.
+const abortSteps = new WeakMap<object, [ListenerList, Entry][]>();
+const steppedSignalPrototypes = new WeakSet<object>();
+
+function watchAbort(signal: AbortSignal, listeners: ListenerList, entry: Entry): void {
+  if (steppedSignalPrototypes.has(Object.getPrototypeOf(signal))) {
+    const steps = abortSteps.get(signal);
+    if (steps) steps.push([listeners, entry]);
+    else abortSteps.set(signal, [[listeners, entry]]);
+    return;
+  }
+  // A signal from Node's own AbortController has no such dispatchEvent.
   const list = new WeakRef(listeners);
   const reference = new WeakRef(entry);
-  return addAbortListener(signal, () => {
+  entry.abortCleanup = addAbortListener(signal, () => {
     const currentList = list.deref();
     const currentEntry = reference.deref();
     if (currentList && currentEntry && signalAborted(signal))
       removeEntry(currentList, currentEntry);
   });
+}
+
+function runAbortSteps(signal: object): void {
+  const steps = abortSteps.get(signal);
+  if (!steps) return;
+  abortSteps.delete(signal);
+  for (const [list, entry] of steps) removeEntry(list, entry);
 }
 
 type DispatchState = {
@@ -73,9 +124,15 @@ const emptyPath: readonly object[] = Object.freeze([]);
 // DOM wrappers keep their identity when adopted, so dispatch records follow the objects.
 const parent = new WeakMap<object, object>();
 const shadowParents = new WeakMap<object, { host: object; closed: boolean }>();
+// False until any Window links a shadow root; until then no path crosses or ends at a boundary.
+let hasShadowParents = false;
 type ListenerPhases = { capture?: ListenerList; bubble?: ListenerList };
 const listeners = new WeakMap<object, Map<string, ListenerPhases>>();
 type EventRecord = {
+  type: string;
+  bubbles: boolean;
+  cancelable: boolean;
+  composed: boolean;
   state: DispatchState | null;
   timestamp: number;
   trust: boolean | undefined;
@@ -84,9 +141,75 @@ type EventRecord = {
   stoppedEarly: boolean;
   /** Set by legacy document.createEvent until initEvent runs. */
   uninitialized: boolean;
-  mouse: boolean;
+  /** Present for MouseEvent and its subclasses; a click with mouse data runs activation. */
+  mouse: MouseData | undefined;
   related: object | undefined;
+  /** UIEvent's number or CustomEvent's any; `kind` says which interface wrote it. */
+  detail: unknown;
+  view: object | null;
+  which: number;
+  modifiers: Set<string> | undefined;
+  pointer: PointerData | undefined;
+  /** Interface brand bits (`uiKind` and friends), since the record replaces per-class private fields. */
+  kind: number;
 };
+
+type MouseData = Record<
+  "screenX" | "screenY" | "clientX" | "clientY" | "movementX" | "movementY" | "button" | "buttons",
+  number
+>;
+type PointerData = {
+  pointerId: number;
+  width: number;
+  height: number;
+  pressure: number;
+  tangentialPressure: number;
+  tiltX: number | undefined;
+  tiltY: number | undefined;
+  twist: number;
+  altitudeAngle: number | undefined;
+  azimuthAngle: number | undefined;
+  pointerType: string;
+  isPrimary: boolean;
+  persistentDeviceId: number;
+  coalescedEvents: object[];
+  predictedEvents: object[];
+};
+
+const uiKind = 1;
+const mouseKind = 2;
+const pointerKind = 4;
+const customKind = 8;
+const focusKind = 16;
+
+// Every Window's events share this one creator, so the record keeps one hidden class however many
+// Windows a process runs (per-Window private fields gave each Window its own shapes).
+function newEventRecord(
+  type: string,
+  init: { bubbles?: boolean; cancelable?: boolean; composed?: boolean } | undefined,
+  timestamp: number,
+): EventRecord {
+  return {
+    type,
+    bubbles: Boolean(init?.bubbles),
+    cancelable: Boolean(init?.cancelable),
+    composed: Boolean(init?.composed),
+    state: null,
+    timestamp,
+    trust: undefined,
+    canceled: false,
+    stoppedEarly: false,
+    uninitialized: false,
+    mouse: undefined,
+    related: undefined,
+    detail: null,
+    view: null,
+    which: 0,
+    modifiers: undefined,
+    pointer: undefined,
+    kind: 0,
+  };
+}
 
 /** Returns its argument from `new`, so a subclass can add private fields to an existing object. */
 class Identity {
@@ -95,6 +218,11 @@ class Identity {
   }
 }
 
+// Captured at load: an environment may publish a Window's Event over the global before the abort interfaces are first built.
+const NativeSignal = globalThis.AbortSignal;
+const NativeController = globalThis.AbortController;
+const NativeEvent = globalThis.Event;
+
 // One module-level private slot brands events from every Window, so cross-realm borrowing and
 // adoption keep working; a private field is far cheaper to add and read than a WeakMap entry.
 class EventSlot extends Identity {
@@ -102,6 +230,10 @@ class EventSlot extends Identity {
   constructor(target: object, record: EventRecord) {
     super(target);
     this.#record = record;
+  }
+  /** A direct private read: V8 throws the TypeError for any receiver without the brand. */
+  static get(value: unknown): EventRecord {
+    return (value as EventSlot).#record;
   }
   static read(value: unknown): EventRecord | undefined {
     return typeof value === "object" && value !== null && #record in value
@@ -112,9 +244,40 @@ class EventSlot extends Identity {
 
 /** Shared brands survive cross-realm borrowing and adoption; missing metadata is an invalid receiver. */
 function eventRecord(event: unknown): EventRecord {
-  const record = EventSlot.read(event);
-  if (!record) throw new TypeError("Expected a DOM Event");
+  return EventSlot.get(event);
+}
+
+function mouseOf(event: unknown): MouseData {
+  const mouse = EventSlot.get(event).mouse;
+  if (!mouse) throw new TypeError("Illegal invocation");
+  return mouse;
+}
+
+function pointerOf(event: unknown): PointerData {
+  const pointer = EventSlot.get(event).pointer;
+  if (!pointer) throw new TypeError("Illegal invocation");
+  return pointer;
+}
+
+/** The record of an event that implements the interface whose brand bit is `kind`. */
+function kindRecord(event: unknown, kind: number): EventRecord {
+  const record = EventSlot.get(event);
+  if ((record.kind & kind) === 0) throw new TypeError("Illegal invocation");
   return record;
+}
+
+/**
+ * True when dispatching an event with this record and type would read no event path: no listener of
+ * the type exists anywhere, no shadow root was ever linked, there is no related target and it is
+ * not a mouse click (which runs activation behaviour).
+ */
+function pathUnobserved(record: EventRecord, type: string): boolean {
+  return (
+    !record.related &&
+    !hasShadowParents &&
+    !typeListenerCounts.get(type) &&
+    !(type === "click" && record.mouse)
+  );
 }
 
 function eventCanceled(event: object): boolean {
@@ -320,41 +483,22 @@ export function createEvents(
       Object.defineProperties(this.prototype, phaseDescriptors);
     }
 
-    #type: string;
-    #bubbles: boolean;
-    #cancelable: boolean;
-    readonly #composed: boolean;
-
     constructor(
       type: string,
       init?: { bubbles?: boolean; cancelable?: boolean; composed?: boolean },
     ) {
       if (arguments.length === 0) throw new TypeError("Event requires a type");
-      this.#type = String(type);
-      this.#bubbles = Boolean(init?.bubbles);
-      this.#cancelable = Boolean(init?.cancelable);
-      this.#composed = Boolean(init?.composed);
-      new EventSlot(this, {
-        state: null,
-        timestamp: eventTime(),
-        trust: undefined,
-        canceled: false,
-        stoppedEarly: false,
-        uninitialized: false,
-        mouse: false,
-        related: undefined,
-      });
+      new EventSlot(this, newEventRecord(String(type), init, eventTime()));
       Object.defineProperty(this, "isTrusted", trustDescriptor);
     }
     initEvent(type: string, bubbles = false, cancelable = false): void {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       const name = String(type);
-      const record = EventSlot.read(this);
-      if (record?.state?.current) return;
-      this.#type = name;
-      this.#bubbles = Boolean(bubbles);
-      this.#cancelable = Boolean(cancelable);
-      if (!record) throw new TypeError("Expected a DOM Event");
+      const record = eventRecord(this);
+      if (record.state?.current) return;
+      record.type = name;
+      record.bubbles = Boolean(bubbles);
+      record.cancelable = Boolean(cancelable);
       record.canceled = false;
       record.trust = undefined;
       record.state = null;
@@ -365,16 +509,16 @@ export function createEvents(
       return "Event";
     }
     get type(): string {
-      return this.#type;
+      return eventRecord(this).type;
     }
     get bubbles(): boolean {
-      return this.#bubbles;
+      return eventRecord(this).bubbles;
     }
     get cancelable(): boolean {
-      return this.#cancelable;
+      return eventRecord(this).cancelable;
     }
     get composed(): boolean {
-      return this.#composed;
+      return eventRecord(this).composed;
     }
     get defaultPrevented(): boolean {
       return eventCanceled(this);
@@ -390,19 +534,19 @@ export function createEvents(
     }
 
     get target(): EventTarget | null {
-      return (EventSlot.read(this)?.state?.target as EventTarget | undefined) ?? null;
+      return (eventRecord(this).state?.target as EventTarget | undefined) ?? null;
     }
     get currentTarget(): EventTarget | null {
-      return (EventSlot.read(this)?.state?.current as EventTarget | undefined) ?? null;
+      return (eventRecord(this).state?.current as EventTarget | undefined) ?? null;
     }
     get srcElement(): EventTarget | null {
-      return this.target;
+      return (eventRecord(this).state?.target as EventTarget | undefined) ?? null;
     }
     get eventPhase(): number {
-      return EventSlot.read(this)?.state?.phase ?? 0;
+      return eventRecord(this).state?.phase ?? 0;
     }
     composedPath(): EventTarget[] {
-      const state = EventSlot.read(this)?.state;
+      const state = eventRecord(this).state;
       if (!state?.current) return [];
       const membership = state.closedMembership;
       if (!membership) return state.path.slice() as EventTarget[];
@@ -412,26 +556,25 @@ export function createEvents(
       ) as EventTarget[];
     }
     stopPropagation(): void {
-      const record = EventSlot.read(this);
-      if (record?.state) record.state.stopped = true;
-      else if (record) record.stoppedEarly = true;
+      const record = eventRecord(this);
+      if (record.state) record.state.stopped = true;
+      else record.stoppedEarly = true;
     }
     stopImmediatePropagation(): void {
-      const record = EventSlot.read(this);
-      if (record?.state) record.state.immediate = record.state.stopped = true;
-      else if (record) record.stoppedEarly = true;
+      const record = eventRecord(this);
+      if (record.state) record.state.immediate = record.state.stopped = true;
+      else record.stoppedEarly = true;
     }
     get cancelBubble(): boolean {
-      const record = EventSlot.read(this);
-      return record?.state?.stopped ?? record?.stoppedEarly ?? false;
+      const record = eventRecord(this);
+      return record.state?.stopped ?? record.stoppedEarly;
     }
     set cancelBubble(value: boolean) {
       if (value) this.stopPropagation();
     }
     preventDefault(): void {
-      if (!this.#cancelable) return;
       const record = eventRecord(this);
-      if (!record.state?.passive) record.canceled = true;
+      if (record.cancelable && !record.state?.passive) record.canceled = true;
     }
   }
 
@@ -744,14 +887,15 @@ export function createEvents(
   type UIEventInit = EventInit & { detail?: number; view?: object | null; which?: number };
 
   class CustomEvent extends Event {
-    #detail: unknown;
     constructor(type: string, init?: EventInit & { detail?: unknown }) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
-      this.#detail = init?.detail ?? null;
+      const record = eventRecord(this);
+      record.detail = init?.detail ?? null;
+      record.kind = customKind;
     }
     get detail(): unknown {
-      return this.#detail;
+      return kindRecord(this, customKind).detail;
     }
     initCustomEvent(
       type: string,
@@ -760,9 +904,10 @@ export function createEvents(
       detail: unknown = null,
     ): void {
       if (arguments.length < 1) throw new TypeError("An event type is required");
-      if (EventSlot.read(this)?.state?.current) return;
+      const record = kindRecord(this, customKind);
+      if (record.state?.current) return;
       super.initEvent(type, bubbles, cancelable);
-      this.#detail = detail;
+      record.detail = detail;
     }
     override get [Symbol.toStringTag](): string {
       return "CustomEvent";
@@ -770,27 +915,25 @@ export function createEvents(
   }
 
   class UIEvent extends Event {
-    #detail: number;
-    #view: object | null;
-    readonly #which: number;
     constructor(type: string, init?: UIEventInit) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       validateEventDictionary(init);
       super(type, init);
-      this.#detail = Number(init?.detail) | 0;
-      this.#view = init?.view ?? null;
-      if (this.#view !== null && !isWindow?.(this.#view))
-        throw new TypeError("Event view must be a Window");
-      this.#which = Number(init?.which) >>> 0;
+      const record = eventRecord(this);
+      record.kind = uiKind;
+      record.detail = Number(init?.detail) | 0;
+      const view = (record.view = init?.view ?? null);
+      if (view !== null && !isWindow?.(view)) throw new TypeError("Event view must be a Window");
+      record.which = Number(init?.which) >>> 0;
     }
     get detail(): number {
-      return this.#detail;
+      return kindRecord(this, uiKind).detail as number;
     }
     get view(): object | null {
-      return this.#view;
+      return kindRecord(this, uiKind).view;
     }
     get which(): number {
-      return this.#which;
+      return kindRecord(this, uiKind).which;
     }
     initUIEvent(
       type: string,
@@ -801,22 +944,22 @@ export function createEvents(
     ): void {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       if (view !== null && !isWindow?.(view)) throw new TypeError("Event view must be a Window");
-      if (EventSlot.read(this)?.state?.current) return;
+      const record = kindRecord(this, uiKind);
+      if (record.state?.current) return;
       super.initEvent(type, bubbles, cancelable);
-      this.#view = view;
-      this.#detail = Number(detail) | 0;
+      record.view = view;
+      record.detail = Number(detail) | 0;
     }
     override get [Symbol.toStringTag](): string {
       return "UIEvent";
     }
   }
 
-  function relatedTargetOf(event: Event): EventTarget | null {
-    const record = EventSlot.read(event);
-    const state = record?.state;
+  function relatedTargetOf(record: EventRecord): EventTarget | null {
+    const state = record.state;
     return (
       (state?.relatedTarget === undefined
-        ? (record?.related as EventTarget | undefined)
+        ? (record.related as EventTarget | undefined)
         : (state.relatedTarget as EventTarget | null)) ?? null
     );
   }
@@ -825,10 +968,12 @@ export function createEvents(
     constructor(type: string, init?: UIEventInit & { relatedTarget?: EventTarget | null }) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
-      setRelatedTarget(this, init?.relatedTarget ?? null);
+      const record = eventRecord(this);
+      record.related = init?.relatedTarget ?? undefined;
+      record.kind = uiKind | focusKind;
     }
     get relatedTarget(): EventTarget | null {
-      return relatedTargetOf(this);
+      return relatedTargetOf(kindRecord(this, focusKind));
     }
     override get [Symbol.toStringTag](): string {
       return "FocusEvent";
@@ -851,7 +996,7 @@ export function createEvents(
       >
     > & { relatedTarget?: EventTarget | null };
 
-  function mouseData(init?: MouseEventInit) {
+  function mouseData(init?: MouseEventInit): MouseData {
     return {
       screenX: finiteNumber(init?.screenX),
       screenY: finiteNumber(init?.screenY),
@@ -865,60 +1010,58 @@ export function createEvents(
   }
 
   class MouseEvent extends UIEvent {
-    readonly #mouse: ReturnType<typeof mouseData>;
-    #modifiers: Set<string> | undefined;
     constructor(type: string, init?: MouseEventInit) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
-      this.#mouse = mouseData(init);
       const record = eventRecord(this);
+      record.mouse = mouseData(init);
       record.related = init?.relatedTarget ?? undefined;
-      record.mouse = true;
-      this.#modifiers = modifierState(init);
+      record.modifiers = modifierState(init);
+      record.kind = uiKind | mouseKind;
     }
     get screenX() {
-      return this.#mouse.screenX;
+      return mouseOf(this).screenX;
     }
     get screenY() {
-      return this.#mouse.screenY;
+      return mouseOf(this).screenY;
     }
     get clientX() {
-      return this.#mouse.clientX;
+      return mouseOf(this).clientX;
     }
     get clientY() {
-      return this.#mouse.clientY;
+      return mouseOf(this).clientY;
     }
     get movementX() {
-      return this.#mouse.movementX;
+      return mouseOf(this).movementX;
     }
     get movementY() {
-      return this.#mouse.movementY;
+      return mouseOf(this).movementY;
     }
     get button() {
-      return this.#mouse.button;
+      return mouseOf(this).button;
     }
     get buttons() {
-      return this.#mouse.buttons;
+      return mouseOf(this).buttons;
     }
     get relatedTarget() {
-      return relatedTargetOf(this);
+      return relatedTargetOf(kindRecord(this, mouseKind));
     }
     get ctrlKey(): boolean {
-      return this.#modifiers?.has("Control") ?? false;
+      return kindRecord(this, mouseKind).modifiers?.has("Control") ?? false;
     }
     get shiftKey(): boolean {
-      return this.#modifiers?.has("Shift") ?? false;
+      return kindRecord(this, mouseKind).modifiers?.has("Shift") ?? false;
     }
     get altKey(): boolean {
-      return this.#modifiers?.has("Alt") ?? false;
+      return kindRecord(this, mouseKind).modifiers?.has("Alt") ?? false;
     }
     get metaKey(): boolean {
-      return this.#modifiers?.has("Meta") ?? false;
+      return kindRecord(this, mouseKind).modifiers?.has("Meta") ?? false;
     }
     getModifierState(key: string): boolean {
       if (arguments.length < 1) throw new TypeError("A modifier key is required");
-      const name = String(key);
-      return this.#modifiers?.has(name) ?? false;
+      const record = kindRecord(this, mouseKind);
+      return record.modifiers?.has(String(key)) ?? false;
     }
     get x(): number {
       return this.clientX;
@@ -963,9 +1106,10 @@ export function createEvents(
         clientY: +clientY >> 0,
         button,
       });
-      if (EventSlot.read(this)?.state?.current) return;
+      const record = kindRecord(this, mouseKind);
+      if (record.state?.current) return;
       super.initUIEvent(type, bubbles, cancelable, view, detail);
-      Object.assign(this.#mouse, {
+      Object.assign(mouseOf(this), {
         screenX: data.screenX,
         screenY: data.screenY,
         clientX: data.clientX,
@@ -973,7 +1117,7 @@ export function createEvents(
         button: data.button,
       });
       setRelatedTarget(this, relatedTarget);
-      this.#modifiers = updateModifiers(this.#modifiers, { ctrlKey, altKey, shiftKey, metaKey });
+      record.modifiers = updateModifiers(record.modifiers, { ctrlKey, altKey, shiftKey, metaKey });
     }
     override get [Symbol.toStringTag](): string {
       return "MouseEvent";
@@ -1106,7 +1250,7 @@ export function createEvents(
       predictedEvents?: Iterable<PointerEvent>;
     };
 
-  function pointerData(init?: PointerEventInit) {
+  function pointerData(init?: PointerEventInit): PointerData {
     return {
       pointerId: Number(init?.pointerId) | 0,
       width: finiteNumber(init?.width, 1),
@@ -1128,56 +1272,57 @@ export function createEvents(
   }
 
   class PointerEvent extends MouseEvent {
-    readonly #pointer: ReturnType<typeof pointerData>;
     constructor(type: string, init?: PointerEventInit) {
       if (arguments.length < 1) throw new TypeError("An event type is required");
       super(type, init);
-      this.#pointer = pointerData(init);
+      const record = eventRecord(this);
+      record.pointer = pointerData(init);
+      record.kind = uiKind | mouseKind | pointerKind;
     }
     get pointerId() {
-      return this.#pointer.pointerId;
+      return pointerOf(this).pointerId;
     }
     get width() {
-      return this.#pointer.width;
+      return pointerOf(this).width;
     }
     get height() {
-      return this.#pointer.height;
+      return pointerOf(this).height;
     }
     get pressure() {
-      return this.#pointer.pressure;
+      return pointerOf(this).pressure;
     }
     get tangentialPressure() {
-      return this.#pointer.tangentialPressure;
+      return pointerOf(this).tangentialPressure;
     }
     get tiltX() {
-      return this.#pointer.tiltX;
+      return pointerOf(this).tiltX;
     }
     get tiltY() {
-      return this.#pointer.tiltY;
+      return pointerOf(this).tiltY;
     }
     get twist() {
-      return this.#pointer.twist;
+      return pointerOf(this).twist;
     }
     get altitudeAngle() {
-      return this.#pointer.altitudeAngle;
+      return pointerOf(this).altitudeAngle;
     }
     get azimuthAngle() {
-      return this.#pointer.azimuthAngle;
+      return pointerOf(this).azimuthAngle;
     }
     get pointerType() {
-      return this.#pointer.pointerType;
+      return pointerOf(this).pointerType;
     }
     get isPrimary() {
-      return this.#pointer.isPrimary;
+      return pointerOf(this).isPrimary;
     }
     get persistentDeviceId() {
-      return this.#pointer.persistentDeviceId;
+      return pointerOf(this).persistentDeviceId;
     }
     getCoalescedEvents(): PointerEvent[] {
-      return this.#pointer.coalescedEvents.slice();
+      return pointerOf(this).coalescedEvents.slice() as PointerEvent[];
     }
     getPredictedEvents(): PointerEvent[] {
-      return this.#pointer.predictedEvents.slice();
+      return pointerOf(this).predictedEvents.slice() as PointerEvent[];
     }
     override get [Symbol.toStringTag](): string {
       return "PointerEvent";
@@ -1421,7 +1566,22 @@ export function createEvents(
   ): void {
     const phases = listeners.get(target)?.get(type);
     const list = capture ? phases?.capture : phases?.bubble;
-    if (!list?.entries.length) return;
+    if (!list || !hasEntries(list)) return;
+    list.holds++;
+    try {
+      deliver(list, target, event, state, inShadow);
+    } finally {
+      releaseList(list);
+    }
+  }
+
+  function deliver(
+    list: ListenerList,
+    target: object,
+    event: Event,
+    state: DispatchState,
+    inShadow: boolean,
+  ): void {
     const snapshot = list.entries;
     list.shared = true;
     const context = inShadow ? undefined : eventContexts.get(target);
@@ -1458,9 +1618,10 @@ export function createEvents(
   }
 
   function hasPathListeners(path: readonly object[], type: string): boolean {
+    if (!typeListenerCounts.get(type)) return false;
     for (const node of path) {
       const phases = listeners.get(node)?.get(type);
-      if (phases?.capture?.entries.length || phases?.bubble?.entries.length) return true;
+      if (hasEntries(phases?.capture) || hasEntries(phases?.bubble)) return true;
     }
     return false;
   }
@@ -1485,14 +1646,15 @@ export function createEvents(
       let phases = byType.get(type);
       if (!phases) byType.set(type, (phases = {}));
       const phase = capture ? "capture" : "bubble";
-      const list = (phases[phase] ??= { entries: [], shared: false });
+      const list = (phases[phase] ??= { entries: [], shared: false, holds: 0, removed: 0 });
       for (const entry of list.entries) {
-        if (entry.listener !== listener) continue;
+        if (entry.listener !== listener || entry.removed) continue;
         if (!entry.signal || !signalAborted(entry.signal)) return;
         removeEntry(list, entry);
         break;
       }
       const entry: Entry = {
+        type,
         listener,
         once,
         passive:
@@ -1507,8 +1669,9 @@ export function createEvents(
         removed: false,
         reportError,
       };
-      if (signal) entry.abortCleanup = watchAbort(signal, list, entry);
+      if (signal) watchAbort(signal, list, entry);
       writableEntries(list).push(entry);
+      typeListenerCounts.set(type, (typeListenerCounts.get(type) ?? 0) + 1);
     }
 
     removeEventListener(type: string, listener: Listener | null, options?: Options): void {
@@ -1522,7 +1685,7 @@ export function createEvents(
       const phases = listeners.get(this)?.get(type);
       const list = capture ? phases?.capture : phases?.bubble;
       if (!list) return;
-      const entry = list.entries.find((entry) => entry.listener === listener);
+      const entry = list.entries.find((entry) => entry.listener === listener && !entry.removed);
       if (entry) removeEntry(list, entry);
     }
 
@@ -1545,7 +1708,9 @@ export function createEvents(
       if (legacyTarget) legacyTargets.delete(event);
       const target = legacyTarget ?? this;
       const related = record.related;
-      const initialRelated = related && retarget(related, this);
+      // A related target outside every shadow tree retargets to itself against any node.
+      const shadowRelated = related && hasShadowParents && shadowRootFor(related) !== undefined;
+      const initialRelated = related && (shadowRelated ? retarget(related, this) : related);
       if (initialRelated === this && related !== this) {
         if (previousState) previousState.stopped = previousState.immediate = false;
         else record.stoppedEarly = false;
@@ -1561,10 +1726,13 @@ export function createEvents(
       let originalRoot: object | undefined;
       let current: object = this;
       // initEvent is ignored while dispatching, so the type cannot change below.
-      const type = event.type;
+      const type = record.type;
       const isLoad = type === "load";
+      // With no listener of this type anywhere, no shadow boundary and no click activation, the
+      // path is read by nothing: propagation is skipped below and the target needs no adjustment.
+      const isUnobserved = pathUnobserved(record, type);
       // Snapshot the path before any listener can change the tree.
-      for (;;) {
+      for (; !isUnobserved;) {
         const slot = assignedSlot?.(current);
         const direct = slot ?? parent.get(current);
         if (direct) {
@@ -1577,7 +1745,7 @@ export function createEvents(
           hasShadowPath = true;
           hasClosedRoot ||= boundary.closed;
           originalRoot ??= shadowRootFor(this);
-          if (!event.composed && current === originalRoot) {
+          if (!record.composed && current === originalRoot) {
             clearTarget = true;
             break;
           }
@@ -1593,10 +1761,10 @@ export function createEvents(
         }
         path.push(current);
         targets?.push(adjustedTarget);
-        if (related) adjustedRelated?.push(retarget(related, current));
+        if (related) adjustedRelated?.push(shadowRelated ? retarget(related, current) : related);
       }
       const lastRelated = adjustedRelated?.at(-1);
-      if (lastRelated && shadowRootFor(lastRelated)) clearTarget = true;
+      if (shadowRelated && lastRelated && shadowRootFor(lastRelated)) clearTarget = true;
       const shadowItems = hasShadowPath
         ? path.map((item) => shadowRootFor(item) !== undefined)
         : undefined;
@@ -1640,13 +1808,13 @@ export function createEvents(
         invoke(this, event, type, state, true, shadowItems?.[0] ?? false);
         if (!state.stopped) invoke(this, event, type, state, false, shadowItems?.[0] ?? false);
       }
-      if (event.bubbles || targets) {
+      if (record.bubbles || targets) {
         for (let index = 1; index < path.length && !state.stopped; index++) {
           const ancestor = path[index];
           if (!ancestor) continue;
           state.target = targets?.[index] ?? target;
           const atTarget = state.target === ancestor;
-          if (!atTarget && !event.bubbles) continue;
+          if (!atTarget && !record.bubbles) continue;
           if (adjustedRelated) state.relatedTarget = adjustedRelated[index] ?? null;
           state.phase = atTarget ? 2 : 3;
           state.current = ancestor;
@@ -1674,9 +1842,6 @@ export function createEvents(
   }
 
   function createAbortInterfaces(scheduleTimeout: (callback: () => void, delay: number) => number) {
-    const NativeSignal = globalThis.AbortSignal;
-    const NativeController = globalThis.AbortController;
-    const NativeEvent = globalThis.Event;
     const nativeAdd = NativeSignal.prototype.addEventListener;
     const nativeRemove = NativeSignal.prototype.removeEventListener;
     const nativeDispatch = NativeSignal.prototype.dispatchEvent;
@@ -1688,7 +1853,7 @@ export function createEvents(
     function updateSignalRetention(signal: AbortSignal): void {
       if (!retainedSignals.has(signal) || signal.aborted) return;
       const phases = listeners.get(signal)?.get("abort");
-      if (phases?.capture?.entries.length || phases?.bubble?.entries.length)
+      if (hasEntries(phases?.capture) || hasEntries(phases?.bubble))
         Reflect.apply(nativeAdd, signal, ["abort", keepSignalAlive, { once: true }]);
       else Reflect.apply(nativeRemove, signal, ["abort", keepSignalAlive]);
     }
@@ -1748,6 +1913,7 @@ export function createEvents(
       }
       override dispatchEvent(event: Event | globalThis.Event): boolean {
         if (event instanceof NativeEvent && event.type === "abort" && event.isTrusted) {
+          runAbortSteps(this);
           const result = Reflect.apply(nativeDispatch, this, [event]);
           const abort = new Event("abort");
           eventRecord(abort).trust = false;
@@ -1803,7 +1969,11 @@ export function createEvents(
       value: "AbortController",
       configurable: true,
     });
+    for (const name of ["abort", "timeout", "any"]) {
+      Object.defineProperty(AbortSignal, name, { enumerable: true });
+    }
     eventContexts.set(AbortSignal.prototype, eventContext);
+    steppedSignalPrototypes.add(AbortSignal.prototype);
     return { AbortController, AbortSignal };
   }
 
@@ -1844,9 +2014,24 @@ export function createEvents(
     createAbortInterfaces,
     currentEvent: () => eventContext.current as Event | undefined,
     parent,
-    relatedTargetOf,
+    relatedTargetOf: (event: Event) => relatedTargetOf(eventRecord(event)),
+    /** The event's shared state record; throws a TypeError for anything that is not an event. */
+    record: eventRecord,
+    /**
+     * Whether a listener of `type` exists on any target. Without one, an event built and
+     * dispatched only by internal activation reaches no script and need not be built at all.
+     */
+    typeObserved(type: string): boolean {
+      return Boolean(typeListenerCounts.get(type));
+    },
+    /** Whether dispatching `event` as `type` now would read no event path, so none needs binding. */
+    pathUnobserved(event: object, type: string): boolean {
+      const record = EventSlot.read(event);
+      return record !== undefined && pathUnobserved(record, type);
+    },
     linkShadow(root: EventTarget, host: EventTarget, closed: boolean): void {
       shadowParents.set(root, { host, closed });
+      hasShadowParents = true;
     },
     trusted<T extends Event>(event: T, legacyTarget?: object): T {
       eventRecord(event).trust = false;
@@ -1861,7 +2046,7 @@ export function createEvents(
       const byType = listeners.get(target);
       if (!byType) return false;
       for (const { capture, bubble } of byType.values()) {
-        if (capture?.entries.length || bubble?.entries.length) return true;
+        if (hasEntries(capture) || hasEntries(bubble)) return true;
       }
       return false;
     },
@@ -1872,10 +2057,9 @@ export function createEvents(
       for (const { capture, bubble } of byType.values()) {
         for (const list of [capture, bubble]) {
           if (!list) continue;
-          while (list.entries.length) {
-            const entry = list.entries.at(-1);
-            if (entry) removeEntry(list, entry, list.entries.length - 1);
-          }
+          list.holds++;
+          for (const entry of list.entries) removeEntry(list, entry);
+          releaseList(list);
         }
       }
     },

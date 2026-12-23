@@ -381,10 +381,12 @@ it("computes inherited SVG paint and user-agent link color", () => {
     };
 
     // When CSS values are computed, then link color and inherited paint follow the cascade
-    expect(read("span").color).toBe("rgb(0, 0, 238)");
-    expect(read("span").getPropertyValue("stroke")).toBe("rgb(0, 0, 238)");
+    // jsdom 31.3.0's sheet colors links LinkText, rgb(0, 0, 255).
+    expect(read("span").color).toBe("rgb(0, 0, 255)");
+    // jsdom 31.3.0 inherits paint's `currentcolor` keyword unresolved.
+    expect(read("span").getPropertyValue("stroke")).toBe("currentcolor");
     expect(read("circle").getPropertyValue("fill")).toBe("rgb(255, 0, 0)");
-    expect(read("circle").getPropertyValue("stroke")).toBe("rgb(0, 128, 0)");
+    expect(read("circle").getPropertyValue("stroke")).toBe("currentcolor");
     expect(read("#plain").getPropertyValue("fill")).toBe("rgb(0, 0, 0)");
     expect(read("#plain").getPropertyValue("stroke")).toBe("none");
     document.querySelector("a")?.setAttribute("style", "color: purple");
@@ -438,7 +440,7 @@ it("supports legacy virtual-console forwarding and error suppression", () => {
 
 describe.each([
   { name: "RunDOM", Constructor: JSDOM, Console: VirtualConsole },
-  { name: "jsdom 31.0.1", Constructor: reference, Console: ReferenceConsole },
+  { name: "jsdom 31.3.0", Constructor: reference, Console: ReferenceConsole },
 ])("$name public Window contracts", ({ Constructor, Console }) => {
   it("creates a fresh quirks-mode document for empty markup", () => {
     // Given two separately created empty windows
@@ -2172,6 +2174,25 @@ describe.each([
     }
   });
 
+  it("reports the 1024 by 768 virtual screen in every Window until it closes", () => {
+    // Given: a Window with a frame
+    const { window } = new Constructor("<iframe></iframe>");
+    const frame = window.document.querySelector("iframe");
+    if (!(frame instanceof window.HTMLIFrameElement) || !frame.contentWindow)
+      throw new Error("Expected a child Window");
+    const screens = [window.screen, (frame.contentWindow as typeof window).screen];
+    const sizes = (): number[][] =>
+      screens.map((screen) => [screen.width, screen.height, screen.availWidth, screen.availHeight]);
+
+    // When/Then: both screens are full size, and the closed Window's is empty
+    expect(sizes()).toEqual([
+      [1024, 768, 1024, 768],
+      [1024, 768, 1024, 768],
+    ]);
+    window.close();
+    expect(sizes()[0]).toEqual([0, 0, 0, 0]);
+  });
+
   it("exposes replaceable viewport defaults and tracks element scrolling independently", () => {
     const { window } = new Constructor("<main><p></p><p></p></main>", {
       runScripts: "outside-only",
@@ -2186,7 +2207,7 @@ describe.each([
       expect([window.devicePixelRatio, window.scrollX, window.pageXOffset]).toEqual([1, 0, 0]);
       expect(window.screen instanceof window.Screen).toBe(true);
       expect([window.screen.width, window.screen.availHeight, window.screen.colorDepth]).toEqual([
-        0, 0, 24,
+        1024, 768, 24,
       ]);
       expect(Object.getOwnPropertyDescriptor(window, "innerWidth")?.get).toBeTypeOf("function");
       window.eval("innerWidth = 320");
@@ -2892,7 +2913,7 @@ describe("RunDOM package", () => {
 
 describe.each([
   { name: "RunDOM", Constructor: JSDOM },
-  { name: "jsdom 31.0.1", Constructor: reference },
+  { name: "jsdom 31.3.0", Constructor: reference },
 ])("$name source locations", ({ Constructor }) => {
   it("reports original offsets for parsed nodes after a document mutation", () => {
     // Given: a source-tracked document with implied structure.
@@ -2927,7 +2948,7 @@ describe.each([
 
 describe.each([
   { name: "RunDOM", Constructor: JSDOM },
-  { name: "jsdom 31.0.1", Constructor: reference },
+  { name: "jsdom 31.3.0", Constructor: reference },
 ])("$name document URL", ({ Constructor }) => {
   it("updates retained Location and document views together after reconfiguration", () => {
     // Given: a Window with a canonicalized URL and a retained Location.
@@ -3932,7 +3953,7 @@ it("keeps repeated HTML documents and template contents independent", () => {
 
 describe.each([
   { name: "RunDOM", Constructor: JSDOM },
-  { name: "jsdom 31.0.1", Constructor: reference },
+  { name: "jsdom 31.3.0", Constructor: reference },
 ])("$name reflected token lists", ({ Constructor }) => {
   it("reflects link relationships and output control IDs through stable live lists", () => {
     // Given elements whose reflected attributes contain repeated tokens.

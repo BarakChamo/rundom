@@ -35,6 +35,8 @@ export interface ConstructorOptions {
   beforeParse?: (window: DOMWindow) => void;
   virtualConsole?: VirtualConsole;
   pretendToBeVisual?: boolean;
+  /** Not a jsdom option: puts `fetch`, `Request` and `Response` on the Window, which has none by default. */
+  exposeFetch?: boolean;
   storageQuota?: number;
   contentType?: string;
   cookieJar?: BaseCookieJar;

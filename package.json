@@ -2,8 +2,7 @@
   "name": "run-dom",
   "private": true,
   "workspaces": [
-    "packages/*",
-    "crates/dom-core"
+    "packages/*"
   ],
   "type": "module",
   "scripts": {
@@ -18,7 +17,6 @@
     "benchmark": "turbo run build --filter=@run-dom/jsdom >&2 && bun run --cwd packages/jsdom benchmark",
     "benchmark:framework": "node scripts/benchmark-framework.mjs",
     "conformance:types": "node scripts/types-alias.mjs",
-    "conformance:native": "node scripts/conformance-native-parser.mjs",
     "benchmark:lab": "node packages/jsdom/bench/lab/cli.ts"
   },
   "devDependencies": {

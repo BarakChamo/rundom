@@ -327,7 +327,12 @@ function parseText(text: string, canonical = false): DirectSelector | undefined 
   function pseudoElement(depth: number): DirectSimple | undefined {
     at++;
     const elementName = read(identifier)?.[0].toLowerCase();
-    if (depth > 0 || !elementName || !canonicalPseudoElements.has(elementName)) return undefined;
+    // The reference accepts any argument-free -webkit- pseudo-element outside strict contexts.
+    const known =
+      elementName !== undefined &&
+      (canonicalPseudoElements.has(elementName) ||
+        (elementName.startsWith("-webkit-") && text[at] !== "("));
+    if (depth > 0 || !elementName || !known) return undefined;
     return { kind: "pseudo", name: `:${elementName}` };
   }
   function pseudo(depth: number): DirectSimple | undefined {

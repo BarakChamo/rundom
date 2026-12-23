@@ -1,5 +1,7 @@
 # TurboDOM performance investigation
 
+2026-12-16: the Rust/native HTML parser track (crates, `@run-dom/html-parser`, `RUN_DOM_HTML_PARSER=rust`) was removed. Native-track content below is historical.
+
 Inspected version: **0.7.1**, the pinned competitor in the November 7 matched performance cohorts. The source of record is the installed package in `.cache/performance-lab-NH7dwk/turbo-dom/node_modules/@miaskiewicz/turbo-dom`; its lock and runtime hashes are recorded in that cohort's manifest. The older `.cache/qualification/turbodom-consumer` contains 0.6.0 and is not the source for this investigation. These findings come from implementation inspection and checked workloads, not the package's performance claims.
 
 ## Mechanisms and boundaries

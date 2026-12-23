@@ -294,3 +294,291 @@ describe("DOM mutations", () => {
     }
   });
 });
+
+// Expected orders were recorded from jsdom 31.3.0, which notifies in observer creation order.
+describe("MutationObserver delivery order", () => {
+  /** Builds a Window whose body holds one element per tag, plus a callback log. */
+  function fixture(...tags: string[]) {
+    const { window } = new JSDOM(tags.map((tag) => `<${tag}></${tag}>`).join(""));
+    const nodes = tags.map((tag) => {
+      const node = window.document.querySelector(tag);
+      if (!node) throw new Error(`Expected <${tag}>`);
+      return node;
+    });
+    const log: string[] = [];
+    const observer = (name: string) => new window.MutationObserver(() => log.push(name));
+    return { window, nodes, log, observer };
+  }
+
+  it("invokes callbacks in creation order when records arrive in reverse order", async () => {
+    // Given: observer A created before observer B, each watching its own element
+    const { window, nodes, log, observer } = fixture("a", "b");
+    const [a, b] = nodes;
+    if (!a || !b) throw new Error("Expected fixture nodes");
+    try {
+      observer("A").observe(a, { attributes: true });
+      observer("B").observe(b, { attributes: true });
+
+      // When: B's element changes first
+      b.setAttribute("x", "1");
+      a.setAttribute("x", "1");
+      await Promise.resolve();
+
+      // Then: A still runs first
+      expect(log).toEqual(["A", "B"]);
+    } finally {
+      window.close();
+    }
+  });
+
+  it("orders only the observers with records, skipping the ones without", async () => {
+    // Given: three observers, of which only the first and third will get records
+    const { window, nodes, log, observer } = fixture("a", "b", "i");
+    const [a, b, i] = nodes;
+    if (!a || !b || !i) throw new Error("Expected fixture nodes");
+    try {
+      observer("1").observe(a, { attributes: true });
+      observer("2").observe(b, { attributes: true });
+      observer("3").observe(i, { attributes: true });
+
+      // When: the third observer's element changes before the first's
+      i.setAttribute("x", "1");
+      a.setAttribute("x", "1");
+      await Promise.resolve();
+
+      // Then: the first runs before the third and the second does not run
+      expect(log).toEqual(["1", "3"]);
+    } finally {
+      window.close();
+    }
+  });
+
+  it("orders by construction, not by the first observe call", async () => {
+    // Given: A constructed before B, but B starts observing first
+    const { window, nodes, log, observer } = fixture("a", "b");
+    const [a, b] = nodes;
+    if (!a || !b) throw new Error("Expected fixture nodes");
+    try {
+      const first = observer("A");
+      observer("B").observe(b, { attributes: true });
+      first.observe(a, { attributes: true });
+
+      // When: B's element changes first
+      b.setAttribute("x", "1");
+      a.setAttribute("x", "1");
+      await Promise.resolve();
+
+      // Then: A runs first
+      expect(log).toEqual(["A", "B"]);
+    } finally {
+      window.close();
+    }
+  });
+
+  it("restores creation order in every later delivery", async () => {
+    // Given: A was already delivered once
+    const { window, nodes, log, observer } = fixture("a", "b");
+    const [a, b] = nodes;
+    if (!a || !b) throw new Error("Expected fixture nodes");
+    try {
+      observer("A").observe(a, { attributes: true });
+      a.setAttribute("x", "1");
+      await Promise.resolve();
+      log.push("|");
+
+      // When: a newer observer B gets a record before A in the next turn
+      observer("B").observe(b, { attributes: true });
+      b.setAttribute("x", "2");
+      a.setAttribute("x", "2");
+      await Promise.resolve();
+
+      // Then: A again runs before B
+      expect(log).toEqual(["A", "|", "A", "B"]);
+    } finally {
+      window.close();
+    }
+  });
+
+  it("delivers records queued by a callback in a later microtask, in creation order", async () => {
+    // Given: A's first callback changes B's element and then its own
+    const { window, nodes, log } = fixture("a", "b");
+    const [a, b] = nodes;
+    if (!a || !b) throw new Error("Expected fixture nodes");
+    try {
+      let first = true;
+      new window.MutationObserver(() => {
+        log.push("A");
+        if (!first) return;
+        first = false;
+        b.setAttribute("y", "1");
+        a.setAttribute("y", "1");
+      }).observe(a, { attributes: true });
+      new window.MutationObserver(() => log.push("B")).observe(b, { attributes: true });
+
+      // When: A's element changes and another microtask is queued behind the delivery
+      a.setAttribute("x", "1");
+      queueMicrotask(() => log.push("microtask"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      // Then: the callback's records wait for a follow-up delivery that runs A before B
+      expect(log).toEqual(["A", "microtask", "A", "B"]);
+    } finally {
+      window.close();
+    }
+  });
+
+  it("skips an observer whose records were taken and still runs the others", async () => {
+    // Given: two observers with pending records
+    const { window, nodes, log, observer } = fixture("a", "b");
+    const [a, b] = nodes;
+    if (!a || !b) throw new Error("Expected fixture nodes");
+    try {
+      const first = observer("A");
+      first.observe(a, { attributes: true });
+      observer("B").observe(b, { attributes: true });
+      b.setAttribute("x", "1");
+      a.setAttribute("x", "1");
+
+      // When: A takes its records before delivery
+      expect(first.takeRecords().length).toBe(1);
+      await Promise.resolve();
+
+      // Then: only B's callback runs
+      expect(log).toEqual(["B"]);
+    } finally {
+      window.close();
+    }
+  });
+
+  it("skips an observer disconnected before delivery", async () => {
+    // Given: two observers with pending records
+    const { window, nodes, log, observer } = fixture("a", "b");
+    const [a, b] = nodes;
+    if (!a || !b) throw new Error("Expected fixture nodes");
+    try {
+      observer("A").observe(a, { attributes: true });
+      const second = observer("B");
+      second.observe(b, { attributes: true });
+      b.setAttribute("x", "1");
+      a.setAttribute("x", "1");
+
+      // When: B disconnects before delivery
+      second.disconnect();
+      await Promise.resolve();
+
+      // Then: only A's callback runs
+      expect(log).toEqual(["A"]);
+    } finally {
+      window.close();
+    }
+  });
+
+  it("orders observers of different Windows by one process-wide creation order", async () => {
+    // Given: observers created in Window 1, then Window 2, then Window 1 again
+    const left = fixture("a");
+    const right = fixture("b");
+    const [a] = left.nodes;
+    const [b] = right.nodes;
+    if (!a || !b) throw new Error("Expected fixture nodes");
+    const log: string[] = [];
+    try {
+      const first = new left.window.MutationObserver(() => log.push("1-A"));
+      const second = new right.window.MutationObserver(() => log.push("2-B"));
+      const third = new left.window.MutationObserver(() => log.push("1-C"));
+      first.observe(a, { attributes: true });
+      second.observe(b, { attributes: true });
+      third.observe(a, { attributes: true });
+
+      // When: Window 2's element changes first
+      b.setAttribute("x", "1");
+      a.setAttribute("x", "1");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      // Then: callbacks interleave across Windows in creation order, as in jsdom
+      expect(log).toEqual(["1-A", "2-B", "1-C"]);
+    } finally {
+      left.window.close();
+      right.window.close();
+    }
+  });
+
+  it("reports a throwing callback and still runs the later observers", async () => {
+    // Given: A throws, and B was created after A
+    const { window, nodes, log } = fixture("a", "b");
+    const [a, b] = nodes;
+    if (!a || !b) throw new Error("Expected fixture nodes");
+    try {
+      window.addEventListener("error", (event) => {
+        log.push(`error:${"message" in event ? String(event.message) : ""}`);
+        event.preventDefault();
+      });
+      new window.MutationObserver(() => {
+        log.push("A");
+        throw new Error("boom");
+      }).observe(a, { attributes: true });
+      new window.MutationObserver(() => log.push("B")).observe(b, { attributes: true });
+
+      // When: both elements change, B's first
+      b.setAttribute("x", "1");
+      a.setAttribute("x", "1");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      // Then: A runs, its error is reported before B runs, and B still runs
+      expect(log).toEqual(["A", "error:boom", "B"]);
+    } finally {
+      window.close();
+    }
+  });
+
+  it("keeps queue order for one observer's records from several targets", async () => {
+    // Given: one observer watching two elements
+    const { window, nodes } = fixture("a", "b");
+    const [a, b] = nodes;
+    if (!a || !b) throw new Error("Expected fixture nodes");
+    try {
+      const seen: string[] = [];
+      const observer = new window.MutationObserver((records) => {
+        seen.push(...records.map((record) => `${record.target.nodeName}.${record.attributeName}`));
+      });
+      observer.observe(a, { attributes: true });
+      observer.observe(b, { attributes: true });
+
+      // When: the targets change alternately
+      b.setAttribute("x", "1");
+      a.setAttribute("y", "1");
+      b.setAttribute("z", "1");
+      await Promise.resolve();
+
+      // Then: one callback receives the records in the order they were queued
+      expect(seen).toEqual(["B.x", "A.y", "B.z"]);
+    } finally {
+      window.close();
+    }
+  });
+
+  it("keeps queue order for mixed record types in one callback", async () => {
+    // Given: an observer of every change type on a subtree
+    const { window } = new JSDOM("<div>t</div>");
+    try {
+      const div = window.document.querySelector("div");
+      const text = div?.firstChild;
+      if (!div || !(text instanceof window.Text)) throw new Error("Expected fixture nodes");
+      const seen: string[] = [];
+      new window.MutationObserver((records) => {
+        seen.push(...records.map((record) => record.type));
+      }).observe(div, { attributes: true, childList: true, characterData: true, subtree: true });
+
+      // When: text, attribute, child and text changes interleave
+      text.data = "u";
+      div.setAttribute("x", "1");
+      div.append("v");
+      text.data = "w";
+      await Promise.resolve();
+
+      // Then: the records keep that order
+      expect(seen).toEqual(["characterData", "attributes", "childList", "characterData"]);
+    } finally {
+      window.close();
+    }
+  });
+});

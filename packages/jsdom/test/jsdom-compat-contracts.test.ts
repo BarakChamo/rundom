@@ -1,12 +1,14 @@
-// Pins behavior differences found by differential sweeps to jsdom 31.0.1, run on both providers.
+// Pins behavior differences found by differential sweeps to jsdom 31.3.0, run on both providers.
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
-import { JSDOM, requestInterceptor } from "@run-dom/jsdom";
+import { JSDOM, VirtualConsole, requestInterceptor } from "@run-dom/jsdom";
 const require = createRequire(import.meta.url);
 const reference: Pick<
   typeof import("@run-dom/jsdom"),
   "JSDOM" | "requestInterceptor"
 > = require("jsdom");
+
+const reference31: Pick<typeof import("@run-dom/jsdom"), "VirtualConsole"> = require("jsdom");
 
 type Window = JSDOM["window"];
 type Declaration = ReturnType<Window["getComputedStyle"]>;
@@ -593,5 +595,29 @@ describe.each(providers)("$name shorthands read from their listed longhands", ({
     } finally {
       window.close();
     }
+  });
+});
+
+describe("Canvas without a canvas package", () => {
+  it("should name the package jsdom 31.3.0 loads in each not-implemented report", () => {
+    // Given: a canvas in each provider, with jsdomError reports collected
+    const reports = [
+      { Constructor: JSDOM, Console: VirtualConsole },
+      { Constructor: reference.JSDOM, Console: reference31.VirtualConsole },
+    ].map(({ Constructor, Console }) => {
+      const messages: string[] = [];
+      const virtualConsole = new Console();
+      virtualConsole.on("jsdomError", (error: Error) => messages.push(error.message));
+      const { window } = new Constructor("<canvas></canvas>", { virtualConsole });
+      const canvas = window.document.querySelector("canvas");
+      if (!(canvas instanceof window.HTMLCanvasElement)) throw new Error("Expected a canvas");
+      // When: each drawing entry point is called
+      const results = [canvas.getContext("2d"), canvas.toDataURL(), canvas.toBlob(() => {})];
+      window.close();
+      return { results, messages };
+    });
+    // Then: both answer nothing and report the same three messages
+    expect(reports[0]).toEqual(reports[1]);
+    expect(reports[0]!.messages).toHaveLength(3);
   });
 });

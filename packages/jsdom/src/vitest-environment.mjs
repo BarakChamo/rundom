@@ -446,7 +446,8 @@ export default {
     const NodeFormData = globalThis.FormData;
     const NodeBlob = globalThis.Blob;
     const NodeRequest = globalThis.Request;
-    const { CookieJar, JSDOM, VirtualConsole } = require("../dist/jsdom.cjs");
+    const api = require("../dist/jsdom.cjs");
+    const { JSDOM, VirtualConsole } = api;
     const {
       html = "<!DOCTYPE html>",
       userAgent,
@@ -470,7 +471,8 @@ export default {
       runScripts,
       url,
       virtualConsole,
-      cookieJar: cookieJar ? new CookieJar() : undefined,
+      // Read only when asked for, so a default environment never loads tough-cookie.
+      cookieJar: cookieJar ? new api.CookieJar() : undefined,
       includeNodeLocations,
       contentType,
       resources: userAgent ? { userAgent } : resources,

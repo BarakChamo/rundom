@@ -1,5 +1,7 @@
 # Measured optimization opportunities
 
+2026-12-16: the Rust/native HTML parser track (crates, `@run-dom/html-parser`, `RUN_DOM_HTML_PARSER=rust`) was removed. Native-track content below is historical.
+
 Select work by end-to-end cost and semantic coverage. Preserve one frozen baseline, profile distinct cost families across the scenario matrix, test a falsifiable change, and use nine rotated fresh processes for attribution. Full provider/framework/WPT matrices follow substantial candidates; they do not belong after every local change. Keep source changes, probes, backend versions and semantic failures explicit. All current timing remains shared-host, not speed certification.
 
 ## Query discovery and closed lookup storage — 2026-11-07

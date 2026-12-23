@@ -47,16 +47,15 @@
     "@run-dom/dom": "workspace:*",
     "@types/node": "24.10.1",
     "html-encoding-sniffer": "7.0.0",
-    "tough-cookie": "6.0.2",
-    "undici": "8.12.1",
+    "tough-cookie": "6.1.1",
+    "undici": "8.14.1",
     "whatwg-mimetype": "5.0.0"
   },
   "devDependencies": {
-    "@miaskiewicz/turbo-dom": "0.8.6",
-    "@run-dom/html-parser": "workspace:*",
+    "@miaskiewicz/turbo-dom": "0.8.10",
     "@testing-library/dom": "10.4.2",
     "happy-dom": "21.0.4",
-    "jsdom": "31.0.1",
+    "jsdom": "31.3.0",
     "zod": "4.6.7"
   }
 }

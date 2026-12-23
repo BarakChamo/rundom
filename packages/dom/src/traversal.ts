@@ -1,5 +1,6 @@
 // Owns filtered DOM traversal and keeps live iterator cursors valid across removals.
 import type { DefaultTreeAdapterTypes as Raw } from "parse5";
+import { positionOf } from "./child-position.js";
 
 export type IteratorFilter<Node> =
   | ((node: Node) => number)
@@ -63,7 +64,14 @@ function createFilter<Node extends { nodeType: number }>(
   };
 }
 
-type Pointer = { node: Raw.Node; before: boolean; index?: number };
+// `index` is the node's position when the pointer was made and `up` the walk's pointer to its parent;
+// both are hints, used only after checking them against the live tree.
+type Pointer = {
+  node: Raw.Node;
+  before: boolean;
+  index?: number | undefined;
+  up?: Pointer | undefined;
+};
 
 function parent(node: Raw.Node): Raw.ParentNode | null {
   return "parentNode" in node ? node.parentNode : null;
@@ -76,11 +84,25 @@ function isWithin(node: Raw.Node, ancestor: Raw.Node): boolean {
   return false;
 }
 
-function sibling(node: Raw.Node, direction: 1 | -1, hint?: number): Pointer | null {
+/** The pointer to `pointer.node`'s parent, reusing the walk's own one so the parent's position stays known. */
+function up(pointer: Pointer, before: boolean): Pointer | null {
+  const owner = parent(pointer.node);
+  if (!owner) return null;
+  const known = pointer.up;
+  if (known?.node !== owner) return { node: owner, before };
+  // Pointers are never mutated, so the walk's own one is shared when it already points the right way.
+  return known.before === before
+    ? known
+    : { node: owner, before, index: known.index, up: known.up };
+}
+
+function sibling(pointer: Pointer, direction: 1 | -1): Pointer | null {
+  const { node, index: hint } = pointer;
   if (!("parentNode" in node) || !node.parentNode) return null;
   const owner = node.parentNode;
   const children = owner.childNodes;
-  const position = hint !== undefined && children[hint] === node ? hint : children.indexOf(node);
+  const position =
+    hint !== undefined && children[hint] === node ? hint : positionOf(children, node);
   // Bulk replacement keeps detached siblings in the old array until the operation completes.
   for (
     let index = position + direction;
@@ -88,41 +110,38 @@ function sibling(node: Raw.Node, direction: 1 | -1, hint?: number): Pointer | nu
     index += direction
   ) {
     const candidate = children[index];
-    if (candidate?.parentNode === owner) return { node: candidate, index, before: direction < 0 };
+    if (candidate?.parentNode === owner)
+      return { node: candidate, index, before: direction < 0, up: pointer.up };
   }
   return null;
 }
 
 function following(pointer: Pointer, root: Raw.Node, skipChildren = false): Pointer | null {
-  const { node, index } = pointer;
+  const { node } = pointer;
   if (!skipChildren && "childNodes" in node) {
     const first = node.childNodes[0];
-    if (first) return { node: first, index: 0, before: false };
+    if (first) return { node: first, index: 0, before: false, up: pointer };
   }
   for (
-    let current: Raw.Node | null = node;
-    current && current !== root;
-    current = parent(current)
+    let current: Pointer | null = pointer;
+    current && current.node !== root;
+    current = up(current, false)
   ) {
-    const next = sibling(current, 1, current === node ? index : undefined);
+    const next = sibling(current, 1);
     if (next) return next;
   }
   return null;
 }
 
 function preceding(pointer: Pointer, root: Raw.Node): Pointer | null {
-  const { node, index } = pointer;
-  if (node === root) return null;
-  let previous = sibling(node, -1, index);
-  if (!previous) {
-    const owner = parent(node);
-    return owner ? { node: owner, before: true } : null;
-  }
+  if (pointer.node === root) return null;
+  let previous = sibling(pointer, -1);
+  if (!previous) return up(pointer, true);
   while ("childNodes" in previous.node) {
     const children: Raw.ChildNode[] = previous.node.childNodes;
     const child: Raw.ChildNode | undefined = children.at(-1);
     if (!child) break;
-    previous = { node: child, index: children.length - 1, before: true };
+    previous = { node: child, index: children.length - 1, before: true, up: previous };
   }
   return previous;
 }
@@ -241,11 +260,12 @@ export function createTraversal<Node extends { nodeType: number }>(input: {
     }
   }
 
-  function child(node: Raw.Node, direction: 1 | -1): Pointer | null {
+  function child(pointer: Pointer, direction: 1 | -1): Pointer | null {
+    const { node } = pointer;
     if (!("childNodes" in node)) return null;
     const index = direction === 1 ? 0 : node.childNodes.length - 1;
     const value = node.childNodes[index];
-    return value ? { node: value, index, before: false } : null;
+    return value ? { node: value, index, before: false, up: pointer } : null;
   }
 
   function adjacentBranch(
@@ -257,11 +277,11 @@ export function createTraversal<Node extends { nodeType: number }>(input: {
     let candidate = pointer;
     // Walk out of completed branches, but never cross the traversal boundary.
     for (;;) {
-      const next = sibling(candidate.node, direction, candidate.index);
+      const next = sibling(candidate, direction);
       if (next) return next;
-      const owner = parent(candidate.node);
-      if (!owner || owner === stop || owner === root) return null;
-      candidate = { node: owner, before: false };
+      const owner = up(candidate, false);
+      if (!owner || owner.node === stop || owner.node === root) return null;
+      candidate = owner;
     }
   }
 
@@ -307,13 +327,12 @@ export function createTraversal<Node extends { nodeType: number }>(input: {
     }
     parentNode(): Node | null {
       const root = this.#options.root;
-      let node = this.#current.node;
-      while (node !== root) {
-        const owner = parent(node);
+      let pointer = this.#current;
+      while (pointer.node !== root) {
+        const owner = up(pointer, false);
         if (!owner) return null;
-        const pointer = { node: owner, before: false };
-        if (this.#test(pointer) === FILTER_ACCEPT) return this.#move(pointer);
-        node = owner;
+        if (this.#test(owner) === FILTER_ACCEPT) return this.#move(owner);
+        pointer = owner;
       }
       return null;
     }
@@ -326,10 +345,10 @@ export function createTraversal<Node extends { nodeType: number }>(input: {
     #children(direction: 1 | -1): Node | null {
       const start = this.#current.node;
       const root = this.#options.root;
-      for (let pointer = child(start, direction); pointer;) {
+      for (let pointer = child(this.#current, direction); pointer;) {
         const result = this.#test(pointer);
         if (result === FILTER_ACCEPT) return this.#move(pointer);
-        const nested = result === FILTER_SKIP ? child(pointer.node, direction) : null;
+        const nested = result === FILTER_SKIP ? child(pointer, direction) : null;
         pointer = nested ?? adjacentBranch(pointer, direction, start, root);
       }
       return null;
@@ -344,17 +363,17 @@ export function createTraversal<Node extends { nodeType: number }>(input: {
       const root = this.#options.root;
       let pointer = this.#current;
       while (pointer.node !== root) {
-        let adjacent = sibling(pointer.node, direction, pointer.index);
+        let adjacent = sibling(pointer, direction);
         while (adjacent) {
           pointer = adjacent;
           const result = this.#test(pointer);
           if (result === FILTER_ACCEPT) return this.#move(pointer);
-          const nested = result !== FILTER_REJECT ? child(pointer.node, direction) : null;
-          adjacent = nested ?? sibling(pointer.node, direction, pointer.index);
+          const nested = result !== FILTER_REJECT ? child(pointer, direction) : null;
+          adjacent = nested ?? sibling(pointer, direction);
         }
-        const owner = parent(pointer.node);
-        if (!owner || owner === root) return null;
-        pointer = { node: owner, before: false };
+        const owner = up(pointer, false);
+        if (!owner || owner.node === root) return null;
+        pointer = owner;
         if (this.#test(pointer) === FILTER_ACCEPT) return null;
       }
       return null;
@@ -373,23 +392,23 @@ export function createTraversal<Node extends { nodeType: number }>(input: {
       const root = this.#options.root;
       let pointer = this.#current;
       while (pointer.node !== root) {
-        let previous = sibling(pointer.node, -1, pointer.index);
+        let previous = sibling(pointer, -1);
         while (previous) {
           pointer = previous;
           let result = this.#test(pointer);
           while (result !== FILTER_REJECT) {
-            const last = child(pointer.node, -1);
+            const last = child(pointer, -1);
             if (!last) break;
             pointer = last;
             result = this.#test(pointer);
           }
           if (result === FILTER_ACCEPT) return this.#move(pointer);
-          previous = sibling(pointer.node, -1, pointer.index);
+          previous = sibling(pointer, -1);
         }
         if (pointer.node === root) return null;
-        const owner = parent(pointer.node);
+        const owner = up(pointer, false);
         if (!owner) return null;
-        pointer = { node: owner, before: false };
+        pointer = owner;
         if (this.#test(pointer) === FILTER_ACCEPT) return this.#move(pointer);
       }
       return null;

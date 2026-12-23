@@ -17,7 +17,6 @@ const responseSchema = z.union([
   z.object({
     id: z.number().int(),
     wallMs: z.number().nonnegative(),
-    nativeCalls: z.number().int().nonnegative(),
     verified: z.literal(true),
   }),
 ]);
@@ -53,7 +52,6 @@ export const parallelResultSchema = z.object({
     mad: z.number(),
   }),
   scope: z.string(),
-  nativeCalls: z.number().int().nonnegative(),
 });
 
 /** Runs bounded tasks over independent DOMs. Shared mutable DOM parallelism is outside this contract. */
@@ -73,7 +71,6 @@ export async function parallelTrial(input: {
     number,
     { resolve: (milliseconds: number) => void; reject: (error: Error) => void }
   >();
-  let measuredNativeCalls = 0;
   let rejectReady: (error: Error) => void = () => {};
   let readyResolve: () => void = () => {};
   const allReady = new Promise<void>((resolve, reject) => {
@@ -99,11 +96,7 @@ export async function parallelTrial(input: {
     for (let index = 0; index < lanes; index++) {
       const worker = new Worker(join(input.cohort, "tools/lab/parallel-worker.ts"), {
         workerData: input,
-        env: {
-          ...process.env,
-          NODE_OPTIONS: "",
-          RUN_DOM_HTML_PARSER: input.provider === "run-dom-rust" ? "rust" : "",
-        },
+        env: { ...process.env, NODE_OPTIONS: "" },
         execArgv: ["--import", pathToFileURL(join(input.cohort, "guard.mjs")).href],
       });
       worker.on("error", fail);
@@ -126,7 +119,6 @@ export async function parallelTrial(input: {
           fail(new Error("Unexpected parallel task completion"));
           return;
         }
-        if (parsed.data.id >= lanes) measuredNativeCalls += parsed.data.nativeCalls;
         pending.delete(parsed.data.id);
         item.resolve(parsed.data.wallMs);
       });
@@ -164,7 +156,6 @@ export async function parallelTrial(input: {
       processSystemCpuMs: usage.system / 1000,
       processRssBytes: memory.rss,
       peakProcessRssBytes: process.resourceUsage().maxRSS * 1024,
-      nativeCalls: measuredNativeCalls,
       taskWorkMs: distribution(samples),
       taskSamplesMs: samples,
       scope:

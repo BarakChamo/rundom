@@ -1,5 +1,7 @@
 # Direct native materialization and immutable query-view data
 
+2026-12-16: the Rust/native HTML parser track (crates, `@run-dom/html-parser`, `RUN_DOM_HTML_PARSER=rust`) was removed. Native-track content below is historical.
+
 Finish qualification of the frozen bulk-fragment/realm candidate before measuring another source revision. The next substantial batch has independent target scenarios: native document parsing, unchanged cached query publication, small fragment cold/warm work and explicit parser configuration. Public default DOM behavior remains complete, with fresh independent public views. Native parsing remains opt-in and its actual-call/fallback counters stay visible.
 
 The native boundary prototypes an opaque validated arena rather than retaining a complete object snapshot before allocating the canonical raw tree. Complete shape/Unicode/namespace/ownership/cycle validation precedes DOM allocation. Object snapshot and arena routes share semantic ownership checks and typed failures. Raw words stay private, arena construction requires an internal token, and semantic read methods cannot be replaced through the exported view's prototype. Public snapshots and attributes are independently owned. Attribute storage is allocated to its exact checked count; no native compiler/profile/wire change is included in this first candidate.

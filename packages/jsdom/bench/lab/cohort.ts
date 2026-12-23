@@ -14,12 +14,7 @@ const hash = (file: string) => createHash("sha256").update(readFileSync(file)).d
 function files(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const path = join(directory, entry.name);
-    if (
-      entry.name === "node_modules" ||
-      entry.name === "dist" ||
-      entry.name === "native" ||
-      entry.name === ".turbo"
-    )
+    if (entry.name === "node_modules" || entry.name === "dist" || entry.name === ".turbo")
       return [];
     return entry.isDirectory() ? files(path) : [path];
   });
@@ -43,7 +38,7 @@ export function prepareCohort(options: { from?: string | undefined } = {}): Coho
       source.arch !== process.arch
     )
       throw new Error("Frozen source toolchain/platform differs");
-    for (const name of ["html-parser.tgz", "dom.tgz", "jsdom.tgz"]) {
+    for (const name of ["dom.tgz", "jsdom.tgz"]) {
       const file = join(source.directory, name);
       if (hash(file) !== source.artifactSHA256[name])
         throw new Error(`Frozen source artifact changed: ${name}`);
@@ -51,7 +46,7 @@ export function prepareCohort(options: { from?: string | undefined } = {}): Coho
     }
   } else {
     run("bun", ["run", "build", "--filter=@run-dom/jsdom"]);
-    for (const name of ["html-parser", "dom", "jsdom"])
+    for (const name of ["dom", "jsdom"])
       run(
         "bun",
         ["pm", "pack", "--filename", join(directory, `${name}.tgz`), "--quiet"],
@@ -61,14 +56,13 @@ export function prepareCohort(options: { from?: string | undefined } = {}): Coho
   const local = {
     jsdom: "file:../jsdom.tgz",
     "@run-dom/dom": "file:../dom.tgz",
-    "@run-dom/html-parser": "file:../html-parser.tgz",
     "@testing-library/dom": "10.4.2",
   };
   const consumers: Record<string, Record<string, string>> = {
     "run-dom": local,
-    jsdom: { jsdom: "31.0.1" },
+    jsdom: { jsdom: "31.3.0" },
     "happy-dom": { "happy-dom": "21.0.4" },
-    "turbo-dom": { "@miaskiewicz/turbo-dom": "0.8.6" },
+    "turbo-dom": { "@miaskiewicz/turbo-dom": "0.8.10" },
     tools: { zod: "4.6.7" },
   };
   for (const [name, dependencies] of Object.entries(consumers)) {
@@ -83,10 +77,7 @@ export function prepareCohort(options: { from?: string | undefined } = {}): Coho
           dependencies,
           ...(name === "run-dom"
             ? {
-                overrides: {
-                  "@run-dom/dom": local["@run-dom/dom"],
-                  "@run-dom/html-parser": local["@run-dom/html-parser"],
-                },
+                overrides: { "@run-dom/dom": local["@run-dom/dom"] },
               }
             : {}),
         },
@@ -105,17 +96,8 @@ export function prepareCohort(options: { from?: string | undefined } = {}): Coho
     join(directory, "guard.mjs"),
     `// Rejects producer dependencies in all frozen measurements.\nimport {registerHooks} from 'node:module';\nimport {pathToFileURL} from 'node:url';\nconst producer=${JSON.stringify(new URL("../../../../", import.meta.url).href)};\nconst cohort=pathToFileURL(${JSON.stringify(directory + "/")}).href;\nconst forbidden=url=>url?.startsWith(producer)&&!url.startsWith(cohort);\nregisterHooks({resolve(specifier,context,next){if(forbidden(context.parentURL))throw Error('Loaded producer parent: '+context.parentURL);const result=next(specifier,context);if(forbidden(result.url))throw Error('Loaded producer artifact: '+result.url);return result;}});\n`,
   );
-  const sourceFiles = ["packages", "crates", "scripts", "docs"].flatMap((name) =>
-    files(join(root, name)),
-  );
-  for (const name of [
-    "package.json",
-    "bun.lock",
-    "Cargo.toml",
-    "Cargo.lock",
-    "turbo.json",
-    "tsconfig.json",
-  ])
+  const sourceFiles = ["packages", "scripts", "docs"].flatMap((name) => files(join(root, name)));
+  for (const name of ["package.json", "bun.lock", "turbo.json", "tsconfig.json"])
     sourceFiles.push(join(root, name));
   const cohort = cohortSchema.parse({
     ...(source
@@ -136,10 +118,7 @@ export function prepareCohort(options: { from?: string | undefined } = {}): Coho
     cpu: cpus()[0]?.model ?? "unknown",
     sourceSHA256: Object.fromEntries(sourceFiles.map((file) => [relative(root, file), hash(file)])),
     artifactSHA256: Object.fromEntries(
-      ["html-parser.tgz", "dom.tgz", "jsdom.tgz"].map((name) => [
-        name,
-        hash(join(directory, name)),
-      ]),
+      ["dom.tgz", "jsdom.tgz"].map((name) => [name, hash(join(directory, name))]),
     ),
     lockSHA256: Object.fromEntries(
       Object.keys(consumers).map((name) => [name, hash(join(directory, name, "bun.lock"))]),
@@ -149,9 +128,9 @@ export function prepareCohort(options: { from?: string | undefined } = {}): Coho
     ),
     versions: {
       candidate: "0.0.1",
-      jsdom: "31.0.1",
+      jsdom: "31.3.0",
       happyDOM: "21.0.4",
-      turboDOM: "0.8.6",
+      turboDOM: "0.8.10",
       testingLibrary: "10.4.2",
     },
   });

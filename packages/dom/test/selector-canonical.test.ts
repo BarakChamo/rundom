@@ -63,6 +63,10 @@ const pseudoElements = [
   "BEFORE",
   "cue",
   "-webkit-scrollbar",
+  "-webkit-inner-spin-button",
+  "-WEBKIT-Search-Decoration",
+  "-webkit-",
+  "-moz-focus-inner",
   "hover",
 ];
 const nths = [
@@ -175,6 +179,35 @@ function corpus(): string[] {
     out.add(text);
   return [...out];
 }
+
+describe("canonicalSelectorList", () => {
+  it("rejects undefined vendor pseudos exactly where the pinned reference grammar does", () => {
+    // Given: -moz-, -ms- and -o- pseudos as Emotion's prefixer and Tailwind preflight emit them
+    for (const text of [
+      ".a::-moz-focus-inner",
+      ":-moz-focusring",
+      ".a:-moz-ui-invalid",
+      ".a::-moz-placeholder, .a::placeholder",
+      ".a:-ms-input-placeholder",
+      "a::-o-x",
+      ".a::-MOZ-selection",
+      ".a:hover:-moz-x .b",
+      ":is(:-moz-focusring, .a)",
+      ":where(.a:-moz-x)",
+      ":not(:-moz-x)",
+      ".a\\:-moz-x",
+      ".a::-webkit-x:-moz-y",
+      // Valid neighbours: -webkit- pseudo-elements and the standard placeholder.
+      ".a::-webkit-inner-spin-button",
+      "::-webkit-search-decoration",
+      ".a::placeholder",
+    ]) {
+      // When: the list is canonicalized
+      // Then: it is the reference result (undefined where the list is invalid)
+      expect(canonicalSelectorList(text), text).toBe(referenceSelectorList(text));
+    }
+  });
+});
 
 describe("canonicalDirectSelector", () => {
   it("serializes every accepted selector list exactly as the pinned reference grammar does", () => {

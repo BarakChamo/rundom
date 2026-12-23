@@ -120,7 +120,7 @@ export async function compareCohorts(
       ],
       {
         cwd: variant.cohort,
-        env: { ...process.env, NODE_OPTIONS: "", RUN_DOM_HTML_PARSER: "" },
+        env: { ...process.env, NODE_OPTIONS: "" },
         stdio: ["ignore", "pipe", "pipe"],
       },
     );

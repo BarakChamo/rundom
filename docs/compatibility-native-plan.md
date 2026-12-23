@@ -1,5 +1,7 @@
 # Compatibility, performance and native execution plan
 
+2026-12-16: the Rust/native HTML parser track (crates, `@run-dom/html-parser`, `RUN_DOM_HTML_PARSER=rust`) was removed. Native-track content below is historical.
+
 The compatibility target is the unchanged pinned jsdom contracts and framework behavior. The November 6 CSS checkpoint executes all 5,460 selected upstream WPT variants and matches 99.8503% of reference-passing assertions: 279 fail and 13 are missing out of 195,061. This percentage covers that selection; it does not measure all Web APIs or jsdom's separate local regression suite. The reference selection leaves 5,138 configured variants pending.
 
 ## Batch 1: close the local regression contracts

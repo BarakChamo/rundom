@@ -2,12 +2,14 @@
 import {
   Parser,
   html,
-  defaultTreeAdapter as tree,
   parseFragment,
   type DefaultTreeAdapterTypes as Raw,
   type ParserOptions,
   type TreeAdapter,
 } from "parse5";
+import { scanFragment } from "./fast-fragment.js";
+
+import { rawTreeAdapter as tree, withRawTreeAdapter } from "./raw-nodes.js";
 
 // node:assert/strict loads seven built-in modules at start-up; an invariant only fails on a
 // programmer error, so the module is loaded on that failure and throws the same AssertionError.
@@ -18,9 +20,15 @@ function invariant(value: unknown, message: string): asserts value {
   assert(value, message);
 }
 
-const ownedAdapters = new WeakSet<TreeAdapter<Raw.DefaultTreeAdapterMap>>();
+// Project-owned adapters and the composed element callbacks they add to the default adapter.
+const elementCallbacks = new WeakMap<
+  TreeAdapter<Raw.DefaultTreeAdapterMap>,
+  (node: Raw.Element) => void
+>();
 /** Adds a project-owned metadata callback without exposing private parser arrays to author code.
- * The callback must keep raw storage private. Foreign/custom base adapters retain their full protocol.
+ * The callback must keep raw storage private and only read the element it is given, because the
+ * one-pass scanner calls it after building the whole tree. Foreign/custom base adapters retain
+ * their full protocol.
  */
 export function createOwnedElementAdapter({
   adapter,
@@ -37,7 +45,13 @@ export function createOwnedElementAdapter({
       return node;
     },
   };
-  if (adapter === tree || ownedAdapters.has(adapter)) ownedAdapters.add(result);
+  const inner = elementCallbacks.get(adapter);
+  if (inner)
+    elementCallbacks.set(result, (node) => {
+      inner(node);
+      onElement(node);
+    });
+  else if (adapter === tree) elementCallbacks.set(result, onElement);
   return result;
 }
 
@@ -67,13 +81,17 @@ export function parseOwnedHTMLFragment({
   markup: string;
   options: ParserOptions<Raw.DefaultTreeAdapterMap>;
 }): Raw.DocumentFragment {
-  if (
-    options.treeAdapter &&
-    options.treeAdapter !== tree &&
-    !ownedAdapters.has(options.treeAdapter)
-  )
-    return parseFragment(context, markup, options);
-  const parser = Parser.getFragmentParser<Raw.DefaultTreeAdapterMap>(context, options);
+  const adapter = options.treeAdapter ?? tree;
+  const onElement = elementCallbacks.get(adapter);
+  if (adapter !== tree && !onElement) return parseFragment(context, markup, options);
+  if (!options.sourceCodeLocationInfo && !options.onParseError && tree.isElementNode(context)) {
+    const fragment = scanFragment({ context, markup, onElement });
+    if (fragment) return fragment;
+  }
+  const parser = Parser.getFragmentParser<Raw.DefaultTreeAdapterMap>(
+    context,
+    withRawTreeAdapter(options),
+  );
   parser.tokenizer.write(markup, true);
   return takeOwnedFragment(parser);
 }
@@ -87,6 +105,28 @@ type ReplacementEffects = {
 };
 
 const maximumReplacementIds = 128;
+// Fragment contexts whose insertion mode foster-parents, drops or relocates character tokens.
+const textMovingContexts = new Set([
+  "html",
+  "head",
+  "colgroup",
+  "frameset",
+  "table",
+  "tbody",
+  "thead",
+  "tfoot",
+  "tr",
+]);
+// Tokenizer states that read `&` literally; `noscript` is absent because its state follows scripting.
+const rawTextContexts = new Set([
+  "style",
+  "script",
+  "xmp",
+  "iframe",
+  "noembed",
+  "noframes",
+  "plaintext",
+]);
 
 /** Parses ordinary replacement markup and records conservative effects before the tree is published. */
 export function parseHTMLReplacement({
@@ -105,15 +145,16 @@ export function parseHTMLReplacement({
     hasScripts: false,
   };
   const base = options.treeAdapter ?? tree;
-  // HTML RAWTEXT without tokenizer transitions produces exactly one unchanged text node.
+  const isHTMLContext = tree.isElementNode(context) && context.namespaceURI === html.NS.HTML;
+  // Markup the tokenizer emits unchanged (no tag, character reference, newline normalization or
+  // NUL handling) becomes exactly one text node wherever the context's insertion mode inserts
+  // characters as they come; the listed contexts move or drop text instead.
   if (
-    (base === tree || ownedAdapters.has(base)) &&
+    (base === tree || elementCallbacks.has(base)) &&
     !options.sourceCodeLocationInfo &&
     tree.isElementNode(context) &&
-    context.namespaceURI === html.NS.HTML &&
-    context.tagName === "style" &&
-    !/[<\r]/.test(markup) &&
-    !markup.includes("\0")
+    !(isHTMLContext && textMovingContexts.has(context.tagName)) &&
+    !(isHTMLContext && rawTextContexts.has(context.tagName) ? /[<\r\0]/ : /[<&\r\0]/).test(markup)
   ) {
     const fragment = base.createDocumentFragment();
     if (markup) base.insertText(fragment, markup);

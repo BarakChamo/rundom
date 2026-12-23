@@ -19,6 +19,8 @@ import { withSignatureFilter } from "./selector-signature.js";
 import { checkedness, inputType, isInput } from "./input-state.js";
 import { hasCustomState } from "./custom-state.js";
 import { elementLocalName, xmlSpecial } from "./xml.js";
+import { positionOf } from "./child-position.js";
+import type { ChangeDependency } from "./change-epochs.js";
 import type { Options } from "css-select";
 import type { CssNode } from "css-tree";
 
@@ -62,6 +64,9 @@ function attribute(node: Raw.Element, name: string): string | undefined {
   for (const attr of node.attrs) if (!attr.namespace && attr.name === name) return attr.value;
   return undefined;
 }
+
+const asciiLowercase = (text: string): string =>
+  text.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
 
 function isClassSeparator(code: number): boolean {
   return code === 32 || code === 9 || code === 10 || code === 12 || code === 13;
@@ -305,11 +310,13 @@ function adaptSelector(
     strictSyntax,
     namespaces,
     scope,
+    quirks,
   }: {
     isXML: boolean;
     strictSyntax?: boolean;
     namespaces?: ReadonlyMap<string, string> | undefined;
     scope?: Raw.Node;
+    quirks?: boolean;
   },
   pseudos: Record<string, (element: Raw.Element, level?: number) => boolean>,
 ): string {
@@ -414,6 +421,28 @@ function adaptSelector(
       item.data = register((element) => hasCustomState(element, name));
     },
   });
+  // Quirks mode matches ids and class names ASCII case-insensitively against the null-namespace
+  // attribute, as jsdom does; attribute selectors keep their own case rules.
+  if (quirks)
+    walk(ast, {
+      enter(
+        node: import("css-tree").CssNode,
+        item: import("css-tree").ListItem<import("css-tree").CssNode>,
+      ) {
+        if (node.type !== "IdSelector" && node.type !== "ClassSelector") return;
+        const name = asciiLowercase(ident.decode(node.name));
+        item.data =
+          node.type === "IdSelector"
+            ? register((element) => {
+                const id = attribute(element, "id");
+                return id !== undefined && asciiLowercase(id) === name;
+              })
+            : register((element) => {
+                const text = attribute(element, "class");
+                return text !== undefined && hasClassToken(asciiLowercase(text), name);
+              });
+      },
+    });
   if (defaultNamespace !== undefined) {
     const implicitType = register((element) => element.namespaceURI === defaultNamespace);
     const functions: string[] = [];
@@ -1077,11 +1106,69 @@ function defaultChecked(node: Raw.Element): boolean {
   );
 }
 
+/** Element ordinals (1-based) among a parent's element children, overall and per namespace and local name. */
+interface SiblingOrdinals {
+  readonly ordinals: Map<Raw.Element, number>;
+  readonly total: number;
+  typed?: { readonly ordinals: Map<Raw.Element, number>; readonly totals: Map<string, number> };
+}
+// Valid while the owning Window's structure stamp is unchanged: a stamp change replaces every
+// parent's entry at once, so removed children are kept only until that Window's next stepped query.
+// `null` marks a parent asked once since the change; only a second question builds the table, so
+// one match after each edit still costs a walk rather than a whole-list build.
+const siblingOrdinals = new WeakMap<
+  ChangeDependency,
+  { stamp: number; parents: WeakMap<Raw.ParentNode, SiblingOrdinals | null> }
+>();
+
+function typeKey(node: Raw.Element): string {
+  return `${node.namespaceURI}\0${elementLocalName(node)}`;
+}
+
+function ordinalsOf(
+  parent: Raw.ParentNode,
+  structure: ChangeDependency,
+  typed: boolean,
+): SiblingOrdinals | undefined {
+  const stamp = structure.stamp();
+  let cache = siblingOrdinals.get(structure);
+  if (cache?.stamp !== stamp) {
+    cache = { stamp, parents: new WeakMap() };
+    siblingOrdinals.set(structure, cache);
+  }
+  let known = cache.parents.get(parent);
+  if (known === undefined) {
+    cache.parents.set(parent, null);
+    return undefined;
+  }
+  if (!known) {
+    const ordinals = new Map<Raw.Element, number>();
+    // Child lists are finite arrays.
+    for (const child of parent.childNodes)
+      if (tree.isElementNode(child)) ordinals.set(child, ordinals.size + 1);
+    known = { ordinals, total: ordinals.size };
+    cache.parents.set(parent, known);
+  }
+  if (typed && !known.typed) {
+    const ordinals = new Map<Raw.Element, number>();
+    const totals = new Map<string, number>();
+    for (const child of known.ordinals.keys()) {
+      const key = typeKey(child);
+      const ordinal = (totals.get(key) ?? 0) + 1;
+      totals.set(key, ordinal);
+      ordinals.set(child, ordinal);
+    }
+    known.typed = { ordinals, totals };
+  }
+  return known;
+}
+
 /** Compiles a direct parse with the same predicates the general adapter would register. */
 function compileDirect(
   selector: DirectSelector,
   isXML: boolean,
   statePseudos: Record<string, (element: Raw.Element, level?: number) => boolean>,
+  structure: ((node: Raw.Node) => ChangeDependency | undefined) | undefined,
 ): ((element: Raw.Element) => boolean) | undefined {
   type Predicate = (element: Raw.Element) => boolean;
   let supported = true;
@@ -1090,13 +1177,18 @@ function compileDirect(
     // css-select rejects an argument-free call of a predicate declaring a second parameter.
     return typeof predicate === "function" && predicate.length <= 1 ? predicate : undefined;
   }
-  function position(node: Raw.Element, last: boolean, typed: boolean): number {
+  // Counts matching element siblings before (or after, when `last`) node, stopping at `limit`.
+  // Walking outward from the node lets first/last/only and bounded An+B (A <= 0) stop early.
+  function before(node: Raw.Element, last: boolean, typed: boolean, limit: number): number {
     const siblings = node.parentNode ? node.parentNode.childNodes : [node];
-    const local = elementLocalName(node);
+    const at = positionOf(siblings, node);
+    const step = last ? 1 : -1;
+    const local = typed ? elementLocalName(node) : "";
     let count = 0;
-    for (let index = 0; index < siblings.length; index++) {
-      const sibling = siblings[last ? siblings.length - 1 - index : index];
-      if (sibling === node) return count + 1;
+    // A missing node counts every sibling, as the former full scan did.
+    let index = at < 0 ? (last ? -1 : siblings.length) : at;
+    for (index += step; count < limit && index >= 0 && index < siblings.length; index += step) {
+      const sibling = siblings[index];
       if (
         sibling &&
         tree.isElementNode(sibling) &&
@@ -1105,11 +1197,27 @@ function compileDirect(
       )
         count++;
     }
-    return count + 1;
+    return count;
+  }
+  // An+B with A > 0 reads cached ordinals for lists longer than a direct scan's cutoff, since
+  // no bounded walk can decide it; without a structure stamp it walks to the list end.
+  function counted(node: Raw.Element, last: boolean, typed: boolean): number {
+    const parent = node.parentNode;
+    const dependency = parent && parent.childNodes.length > 16 ? structure?.(parent) : undefined;
+    if (!parent || !dependency) return before(node, last, typed, Infinity);
+    const known = ordinalsOf(parent, dependency, typed);
+    const table = typed ? known?.typed : known;
+    const ordinal = table?.ordinals.get(node);
+    if (!table || ordinal === undefined) return before(node, last, typed, Infinity);
+    const total = "total" in table ? table.total : (table.totals.get(typeKey(node)) ?? 0);
+    return last ? total - ordinal : ordinal - 1;
   }
   function nth(a: number, b: number, last: boolean, typed: boolean): Predicate {
+    // With A <= 0 only positions up to B can match, so B earlier siblings already decide.
+    const limit = Math.max(b, 0);
     return (node) => {
-      const offset = position(node, last, typed) - b;
+      const offset =
+        (a > 0 ? counted(node, last, typed) : before(node, last, typed, limit)) + 1 - b;
       return a === 0 ? offset === 0 : offset / a >= 0 && offset % a === 0;
     };
   }
@@ -1142,7 +1250,8 @@ function compileDirect(
           const typed = name.endsWith("of-type");
           if (name.startsWith("first")) return nth(0, 1, false, typed);
           if (name.startsWith("last")) return nth(0, 1, true, typed);
-          return (node) => position(node, false, typed) === 1 && position(node, true, typed) === 1;
+          return (node) =>
+            before(node, false, typed, 1) === 0 && before(node, true, typed, 1) === 0;
         }
         const predicate = own(name) ?? (name === "checked" ? defaultChecked : undefined);
         if (predicate && (liveStatePseudos.has(name) || !Object.hasOwn(cssSelectAliases, name)))
@@ -1172,7 +1281,7 @@ function compileDirect(
         return false;
       }
       const siblings = node.parentNode?.childNodes ?? [];
-      for (let index = siblings.indexOf(node) - 1; index >= 0; index--) {
+      for (let index = positionOf(siblings, node) - 1; index >= 0; index--) {
         const sibling = siblings[index];
         if (!sibling || !tree.isElementNode(sibling)) continue;
         if (match(sibling, at - 1)) return true;
@@ -1208,10 +1317,21 @@ export function compileSelector(input: {
   namespaces?: ReadonlyMap<string, string> | undefined;
   DOMException?: typeof globalThis.DOMException;
   statePseudos: Record<string, (element: Raw.Element, level?: number) => boolean>;
+  /**
+   * The structure counter of the Window owning a parent node. With it, `:nth-*(An+B)` with A > 0
+   * caches sibling ordinals per parent; without it every such match walks the sibling list.
+   */
+  structure?: (node: Raw.Node) => ChangeDependency | undefined;
+  /**
+   * The matched tree's document is in quirks mode (jsdom: `compatMode` is "BackCompat"), so `#id`
+   * and `.class` match ASCII case-insensitively. Defaults to false.
+   */
+  quirks?: boolean;
 }): (element: Raw.Element) => boolean {
   // ASCII compound-free class and ID selectors need no grammar or state adapter.
-  // A default namespace still constrains these selectors in author stylesheets.
-  if (!input.namespaces?.size) {
+  // A default namespace still constrains these selectors in author stylesheets. In quirks mode
+  // a selector that may name an id or class takes the general path, which folds their case.
+  if (!input.namespaces?.size && !(input.quirks && /[#.]/.test(input.selector))) {
     const list = simpleSelectorList(input.selector);
     const fast =
       (list && compileSimpleList(list, input.isXML)) ||
@@ -1219,7 +1339,8 @@ export function compileSelector(input: {
       compileSimpleCompound(input.selector, input.isXML) ||
       compileSimpleSubject(input.selector);
     const direct = parseDirectSelector(input.selector);
-    const compiled = fast || (direct && compileDirect(direct, input.isXML, input.statePseudos));
+    const compiled =
+      fast || (direct && compileDirect(direct, input.isXML, input.statePseudos, input.structure));
     if (compiled) return withSignatureFilter(direct, compiled);
   }
   const { _compileUnsafe: compile }: typeof import("css-select") =

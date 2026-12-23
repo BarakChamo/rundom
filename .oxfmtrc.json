@@ -5,6 +5,7 @@
     ".turbo/**",
     ".cache/**",
     "target/**",
-    "**/dist/**"
+    "**/dist/**",
+    "packages/jsdom/test/fixtures/css-in-js/**"
   ]
 }

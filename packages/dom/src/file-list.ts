@@ -1,4 +1,6 @@
 // Owns live FileList and DataTransfer item stores without reading from disk.
+import { iterateAsArray } from "./interface-members.js";
+
 type Files = { read: () => readonly File[]; clear: () => void };
 const fileStores = new WeakMap<object, Files>();
 
@@ -58,9 +60,7 @@ export function createFileLists(
       if (arguments.length === 0) throw new TypeError("Expected an index");
       return storeOf(this).read()[Number(index) >>> 0] ?? null;
     }
-    *[Symbol.iterator](): IterableIterator<File> {
-      yield* storeOf(this).read();
-    }
+    declare [Symbol.iterator]: () => ArrayIterator<File>;
     get [Symbol.toStringTag](): string {
       return "FileList";
     }
@@ -160,13 +160,12 @@ export function createFileLists(
       for (const entry of entries) disabledItems.add(entry.item);
       entries.length = 0;
     }
-    *[Symbol.iterator](): IterableIterator<DataTransferItem> {
-      for (const { item } of entriesOf(this)) yield item;
-    }
+    declare [Symbol.iterator]: () => ArrayIterator<DataTransferItem>;
     get [Symbol.toStringTag](): string {
       return "DataTransferItemList";
     }
   }
+  iterateAsArray(FileList, DataTransferItemList);
 
   function normalizedFormat(type: string): string {
     return String(type)

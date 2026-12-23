@@ -1,5 +1,45 @@
 # Performance evidence and next batch
 
+2026-12-16: the Rust/native HTML parser track (crates, `@run-dom/html-parser`, `RUN_DOM_HTML_PARSER=rust`) was removed. Native-track content below is historical.
+
+## Finished parity-and-scaling branch — 2026-12-17
+
+Commit `a5d78cc` on `plan/jsdom-parity-and-scaling`, Node 24.22.3, against jsdom 31.0.1, Happy DOM 21.0.4 and TurboDOM 0.8.6. All 53 scenarios at default dimensions, five rotated fresh-process trials, `shared-host` conditions: other work ran on the machine, so these are exploratory and not eligible as speed claims. Re-run on an exclusive host before quoting any figure. Reports: `.cache/performance-lab-7ERsvr/timing-eGfJTO` (default) and `timing-UklocV` (4,096 items, three trials).
+
+Sixteen provider screens failed and are excluded: TurboDOM on nine scenarios and Happy DOM on seven (missing `NodeList.item`, events, style snapshots, `cloneNode` contracts and others).
+
+Scenarios where RunDOM's median was at or ahead of the other provider, out of those both passed:
+
+| Against   | Whole process | Warm batch |
+| --------- | ------------- | ---------- |
+| jsdom     | 53 of 53      | 48 of 53   |
+| Happy DOM | 46 of 46      | 32 of 46   |
+| TurboDOM  | 31 of 44      | 14 of 44   |
+
+Behind jsdom on warm batches: `id-write-lookup` (4.6×, and it grows with list size; see below), `style-inheritance` (1.3×), `element-sibling-walk` (1.06×), `style-read` (level), and the empty `control`.
+
+Behind TurboDOM on whole-process time: Window creation and the `parse-html` family (1.4 to 1.8×), `globals-read` (1.8×), `children-index` (1.4×), `style-read` and `role-query` (1.1×). On warm batches TurboDOM leads by much more on Window creation (74×), `globals-read` (95×), `parse-html` (2 to 14×), plain queries (4 to 14×) and plain writes (4 to 6×). RunDOM leads TurboDOM on fragment parsing (3 to 4×), `query-batched-mutation` (22×), `attr-write-then-query` (19×), `windows-style-live` (7×), `list-reconcile` (2×), `sibling-walk` (2×), `serialize` (3×) and `style-inline-invalidation` (1.6×).
+
+Wide lists, 4,096 items, warm-batch median in ms (512 operations per batch):
+
+| Scenario                 | RunDOM | jsdom | TurboDOM      |
+| ------------------------ | ------ | ----- | ------------- |
+| `children-index`         | 218    | 249   | 119           |
+| `sibling-walk`           | 19.8   | 34.3  | 490           |
+| `element-sibling-walk`   | 27.5   | 33.9  | 487           |
+| `live-collection-repeat` | 0.12   | 0.58  | 0.03          |
+| `label-control`          | 0.09   | 0.40  | 25.7          |
+| `id-write-lookup`        | 24.6   | 0.58  | 21.2          |
+| `attr-write-then-query`  | 0.21   | 188   | 56.9          |
+| `query-batched-mutation` | 1.17   | 43.3  | 64.5          |
+| `list-reconcile`         | 44.5   | 225   | 223           |
+| `style-inheritance`      | 13.7   | 11.0  | failed screen |
+| `style-read`             | 0.24   | 0.59  | 0.16          |
+
+Before this branch the plan recorded `children-index` at 276× jsdom, `live-collection-repeat` at 178×, `label-control` at 120×, `id-write-lookup` at 40× and sibling walks at 11 to 12× at this size. All are now at or ahead of jsdom except `id-write-lookup`, which was still about 42× behind in this run.
+
+That case was fixed in the next commit and re-measured in cohort `.cache/performance-lab-yc4Aip` (five trials, shared host). `id-write-lookup` warm-batch median: 0.30 ms at 256 items and 0.23 ms at 4,096, against jsdom's 0.47 and 0.59 and TurboDOM's 1.13 and 19.6. With that, RunDOM's warm-batch median is at or ahead of jsdom's in 49 of 53 scenarios.
+
 ## Qualified material-gap batch — 2026-11-08
 
 Frozen `deMMKD`, compared with qualified `d7Ap7o`, retains opaque native ownership/identity stores, allocation-free leaf text reads, and separately bounded recurring TypeScript templates and validated native arenas. No public API or parser default changes. The definitive matrix accepts 513 workload timing trials; the real React/Vitest comparison adds 72 passing trials across four pools. All are shared-host exploratory measurements, not an overall certified ratio. Each table row is its own matched report in milliseconds per existing canonical batch.

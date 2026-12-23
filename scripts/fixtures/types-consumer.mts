@@ -15,6 +15,7 @@ const dom = new JSDOM('<input value="start"><p></p>', {
   url: "https://example.test/",
   runScripts: "outside-only",
   includeNodeLocations: true,
+  exposeFetch: true,
   cookieJar: jar,
   virtualConsole: consoleSink,
   beforeParse(window) {
@@ -79,14 +80,3 @@ function invalidContracts(): void {
   void bad;
 }
 void invalidContracts;
-
-// The separately installed native package must share its binding across module formats.
-import { parseHTML, getParserStatistics } from "@run-dom/html-parser";
-const nativeDocument = parseHTML({
-  markup: "<!doctype html><p>packed native</p>",
-  scriptingEnabled: false,
-});
-if (nativeDocument.isErr()) throw new Error(nativeDocument.error.type);
-assert.equal(nativeDocument.value.mode, "no-quirks");
-assert.ok(nativeDocument.value.nodes.some((node) => node.name === "p"));
-assert.ok(getParserStatistics().nativeCalls >= 1);

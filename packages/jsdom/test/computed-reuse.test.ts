@@ -17,7 +17,7 @@ it("preserves overflow axes and CSS property aliases across snapshot materializa
       Reflect.get(initial, "overflow"),
       Reflect.get(initial, "overflowX"),
       Reflect.get(initial, "overflowY"),
-    ]).toEqual(["visible", "scroll", "visible"]);
+    ]).toEqual(["scroll visible", "scroll", "visible"]);
     expect(Reflect.get(initial, "maxWidth")).toBe("12px");
     expect(Reflect.get(clipped, "overflowX")).toBe("scroll");
     expect(clipped.getPropertyValue("overflow-x")).toBe("scroll");
@@ -277,7 +277,8 @@ it("recomputes viewport lengths and media-dependent winners", () => {
 });
 
 it("preserves target-dependent SVG currentColor when ancestor styles have been queried", () => {
-  // Given: an ancestor as a target resolves currentColor differently from inherited paint.
+  // Given: an ancestor as a target and a descendant inheriting its currentColor paint.
+  // jsdom 31.3.0 computes and inherits paint as the `currentcolor` keyword.
   const { window } = new JSDOM(
     '<svg style="color:blue;fill:currentColor"><g style="color:red"><rect/></g></svg>',
   );
@@ -285,10 +286,10 @@ it("preserves target-dependent SVG currentColor when ancestor styles have been q
     const svg = window.document.querySelector("svg"),
       rect = window.document.querySelector("rect");
     if (!svg || !rect) throw new Error("Expected SVG");
-    expect(window.getComputedStyle(svg).getPropertyValue("fill")).toBe("rgb(0, 0, 255)");
-    expect(window.getComputedStyle(svg).getPropertyValue("fill")).toBe("rgb(0, 0, 255)");
-    expect(window.getComputedStyle(rect).getPropertyValue("fill")).toBe("rgb(255, 0, 0)");
-    expect(window.getComputedStyle(svg).getPropertyValue("fill")).toBe("rgb(0, 0, 255)");
+    expect(window.getComputedStyle(svg).getPropertyValue("fill")).toBe("currentcolor");
+    expect(window.getComputedStyle(svg).getPropertyValue("fill")).toBe("currentcolor");
+    expect(window.getComputedStyle(rect).getPropertyValue("fill")).toBe("currentcolor");
+    expect(window.getComputedStyle(svg).getPropertyValue("fill")).toBe("currentcolor");
   } finally {
     window.close();
   }

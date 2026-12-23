@@ -34,6 +34,11 @@ export function prepareScenario(
   if (isTableFragment)
     markup = '<table id="fixture"><tbody id="row0"><tr><td>initial</td></tr></tbody></table>';
   else if (isListFragment) markup = '<main id="fixture"><ul id="row0"><li>initial</li></ul></main>';
+  else if (scenario === "label-control")
+    markup = `<!doctype html><main id="fixture"><form>${Array.from(
+      { length: dimensions.size },
+      (_, index) => `<input id="row${index}"><label for="row${index}">row${index}</label>`,
+    ).join("")}</form></main>`;
   else markup = markupFor(dimensions.size, dimensions.depth);
   let windows: LabWindow[] = [];
   let failures = 0,
@@ -70,6 +75,13 @@ export function prepareScenario(
         try {
           const document = window.document;
           if (!document.body) failures++;
+          // pretendToBeVisual is the only one of Vitest's options visible without running a script.
+          if (
+            dimensions.scriptMode === "vitest" &&
+            (document.URL !== "http://localhost:3000/" ||
+              typeof Reflect.get(window, "requestAnimationFrame") !== "function")
+          )
+            failures++;
           if (scenario === "globals-read") {
             // Mirrors Vitest's populateGlobal: one unguarded read of every own Window property.
             const names = Object.getOwnPropertyNames(window);
@@ -596,6 +608,88 @@ export function prepareScenario(
           expected = document.querySelector("button");
         assert(expected, "Expected role target");
         run = read(() => getByRole(document.body, "button", { name: "Save" }) === expected);
+        break;
+      }
+      case "children-index":
+      case "sibling-walk":
+      case "element-sibling-walk": {
+        const list = target.parentElement;
+        assert(list, "Expected row container");
+        const rows = Array.from(list.children);
+        run = read(() => {
+          let index = 0;
+          if (scenario === "children-index") {
+            const children = list.children;
+            for (; index < children.length; index++)
+              if (children[index] !== rows[index]) return false;
+          } else if (scenario === "sibling-walk") {
+            for (let node = list.firstChild; node; node = node.nextSibling)
+              if (node !== rows[index++]) return false;
+          } else {
+            for (let node = list.firstElementChild; node; node = node.nextElementSibling)
+              if (node !== rows[index++]) return false;
+          }
+          return index === dimensions.size;
+        });
+        break;
+      }
+      case "live-collection-repeat":
+        // No mutation between calls: jsdom returns its cached live collection and length.
+        run = read(
+          () =>
+            document.getElementsByTagName("p").length === dimensions.size &&
+            document.getElementsByClassName("item").length === dimensions.size,
+        );
+        break;
+      case "deep-computed-chain":
+        // Testing Library's role queries read visibility on the element and every ancestor.
+        run = read(() => {
+          let visited = 0;
+          for (let node: Element | null = target; node; node = node.parentElement) {
+            if (window.getComputedStyle(node).visibility !== "visible") return false;
+            visited++;
+          }
+          // The row, its sections, main, body and html.
+          return visited === dimensions.depth + 4;
+        });
+        break;
+      case "label-control": {
+        const labels = Array.from(document.querySelectorAll("label")),
+          inputs = Array.from(document.querySelectorAll("input"));
+        assert(labels.length === dimensions.size, "Expected one label per control");
+        run = read((index) => {
+          const ordinal = (index * 4093) % dimensions.size;
+          const label = labels[ordinal];
+          return label !== undefined && "control" in label && label.control === inputs[ordinal];
+        });
+        break;
+      }
+      case "id-write-lookup": {
+        const rows = Array.from(document.querySelectorAll(".item"));
+        run = read((index) => {
+          const row = rows[(index * 4093) % dimensions.size];
+          if (!row) return false;
+          const id = `unique${index}`;
+          row.id = id;
+          return document.getElementById(id) === row;
+        });
+        break;
+      }
+      case "attr-write-then-query": {
+        // Few marked elements, as in tests; the written attribute is not named by the selector.
+        const marked = [...new Set([0, Math.floor(dimensions.size / 2), dimensions.size - 1])].map(
+          (ordinal) => document.getElementById(`row${ordinal}`),
+        );
+        for (const node of marked) node?.setAttribute("data-testid", "marked");
+        run = read((index) => {
+          target.setAttribute("data-index", String(index));
+          const results = document.querySelectorAll("[data-testid]");
+          return (
+            target.getAttribute("data-index") === String(index) &&
+            results.length === marked.length &&
+            results[0] === target
+          );
+        });
         break;
       }
       case "windows-live":

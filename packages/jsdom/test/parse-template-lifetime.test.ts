@@ -82,4 +82,33 @@ describe("JSDOM repeated HTML", () => {
       }
     }
   });
+  it("keeps complete output when recurring shells exceed the aggregate source budget", () => {
+    // Given: eight individually eligible shells exceed the aggregate retained-character budget together.
+    const padding = "x".repeat(600000);
+    for (let cycle = 0; cycle < 3; cycle++)
+      for (let index = 0; index < 8; index++) {
+        // When/Then: rotation and eviction never change any document's content.
+        const dom = new JSDOM(`<p id="value">${index}<!--${padding}--></p>`);
+        try {
+          expect(dom.window.document.getElementById("value")?.textContent).toBe(String(index));
+        } finally {
+          dom.window.close();
+        }
+      }
+  });
+  it.each([
+    ["markup", `<!--${"x".repeat(1024 * 1024)}--><p id="tail">end</p>`],
+    ["topology", `${"<i></i>".repeat(33000)}<p id="tail">end</p>`],
+  ])("keeps complete output for repeated input above the %s budget", (_kind, markup) => {
+    // Given/When: repeated input exceeds one explicit retained-storage budget.
+    for (let index = 0; index < 3; index++) {
+      const dom = new JSDOM(markup);
+      try {
+        // Then: every construction still yields the complete document.
+        expect(dom.window.document.getElementById("tail")?.textContent).toBe("end");
+      } finally {
+        dom.window.close();
+      }
+    }
+  });
 });

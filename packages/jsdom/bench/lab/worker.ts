@@ -3,8 +3,11 @@ import { Session } from "node:inspector/promises";
 import { performance, PerformanceObserver } from "node:perf_hooks";
 import { createRequire } from "node:module";
 import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
+import { setFlagsFromString } from "node:v8";
+import vm from "node:vm";
+import { z } from "zod";
 import { requestSchema, resultSchema, type TrialResult } from "./contracts.ts";
 import { loadProvider } from "./providers.ts";
 import { prepareScenario, type Prepared } from "./scenarios.ts";
@@ -32,6 +35,36 @@ const observer =
         }
       });
 observer?.observe({ entryTypes: ["gc"] });
+/**
+ * Fetches a forced collector without starting the process under --expose-gc. V8 hashes its flags into
+ * code-cache checks at each deserialization, so the flag is set only while one throwaway context reads
+ * `gc`, then restored before any provider loads; RunDOM's shipped cache then stays valid.
+ */
+function memoryCollector(): () => void {
+  if (process.execArgv.some((flag) => /^--expose[-_]gc\b/.test(flag)))
+    throw new Error(
+      "Memory experiments must not start with --expose-gc: it rejects RunDOM's code cache",
+    );
+  setFlagsFromString("--expose-gc");
+  const collector: unknown = vm.runInNewContext("gc");
+  setFlagsFromString("--no-expose-gc");
+  return z.custom<() => void>((value) => typeof value === "function").parse(collector);
+}
+const collect = mode === "memory" ? memoryCollector() : undefined;
+// Per cached artifact, whether V8 accepted the data in this process; jsdom and others pass none.
+const codeCache: Record<string, boolean> = {};
+if (mode === "memory")
+  Reflect.set(
+    vm,
+    "Script",
+    class extends vm.Script {
+      constructor(code: string, options?: vm.ScriptOptions) {
+        super(code, options);
+        if (options?.cachedData && options.filename)
+          codeCache[basename(options.filename)] = this.cachedDataRejected !== true;
+      }
+    },
+  );
 const session = mode === "cpu" || mode === "allocation" ? new Session() : undefined;
 session?.connect();
 if (mode === "cpu") {
@@ -43,12 +76,11 @@ function snapshot() {
   return { ...process.memoryUsage(), peakRssBytes: process.resourceUsage().maxRSS * 1024 };
 }
 async function checkpoint(name: string) {
-  if (mode === "memory") {
-    if (!globalThis.gc) throw new Error("Memory experiments require --expose-gc");
+  if (collect) {
     // Separate turns permit weak references and finalizers to become eligible; this is not production behavior.
     for (let index = 0; index < 3; index++) {
       await setImmediate();
-      globalThis.gc();
+      collect();
     }
   }
   memory.push({ checkpoint: name, values: snapshot() });
@@ -130,15 +162,8 @@ await checkpoint("references-released");
 await setImmediate();
 observer?.disconnect();
 session?.disconnect();
-const parser =
-  provider === "run-dom-rust"
-    ? require(
-        createRequire(join(cohort, "run-dom/package.json")).resolve("@run-dom/html-parser"),
-      ).getParserStatistics()
-    : undefined;
-
 let templateCopies: unknown;
-if (provider === "run-dom" || provider === "run-dom-rust") {
+if (provider === "run-dom") {
   const runtime: unknown = createRequire(join(cohort, "run-dom/package.json"))("@run-dom/dom");
   if (
     typeof runtime === "object" &&
@@ -158,8 +183,8 @@ const result = resultSchema.parse({
   batchesMs,
   memory,
   gc,
-  ...(parser ? { parser } : {}),
   ...(templateCopies === undefined ? {} : { templateCopies }),
+  ...(mode === "memory" ? { codeCache: Object.keys(codeCache).length ? codeCache : null } : {}),
   modules: mode === "timing" ? [] : Object.keys(require.cache),
   checkedOperations,
   verified: true,

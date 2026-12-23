@@ -29,9 +29,3 @@ for rival in ["turbo-dom", "jsdom", "happy-dom"]:
         print(f" {k}: RunDOM worse in {len(lose)}/{len(both)}")
         for delta, s in lose[:14 if rival == "turbo-dom" else 6]:
             print(f"    {s:26s} {table[s]['run-dom'][k]:9.2f} vs {table[s][rival][k]:9.2f}  (+{delta:.2f}, {table[s]['run-dom'][k] / max(table[s][rival][k], 1e-9):.1f}x)")
-rust = [s for s in sorted(table) if "run-dom-rust" in table[s] and "run-dom" in table[s]]
-if rust:
-    print("\n### TS vs Rust warm/peak")
-    for s in rust:
-        a, b = table[s]["run-dom"], table[s]["run-dom-rust"]
-        print(f"  {s:24s} warm {a['warm']:8.2f}/{b['warm']:8.2f} peak {a['peak']:7.1f}/{b['peak']:7.1f} n={a['n']}")

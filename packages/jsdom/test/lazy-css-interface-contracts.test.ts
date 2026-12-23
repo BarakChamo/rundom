@@ -1,5 +1,6 @@
 // Pins that lazily published CSS interface objects reflect exactly like the classes they stand for.
 import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { types } from "node:util";
 import { describe, expect, it } from "vitest";
@@ -15,6 +16,7 @@ const lazyNames = [
   "CSSPageDescriptors",
 ] as const;
 type LazyName = (typeof lazyNames)[number];
+const reference: { JSDOM: typeof JSDOM } = createRequire(import.meta.url)("jsdom");
 
 const rules = `
   @function --double(--x) { result: calc(var(--x) * 2); }
@@ -73,7 +75,7 @@ function describeConstructor(window: Win, name: LazyName) {
   return {
     type: typeof C,
     stable: window[name] === C,
-    global: [window$.get?.name, window$.set, window$.enumerable, window$.configurable],
+    global: [window$.get?.name, typeof window$.set, window$.enumerable, window$.configurable],
     name: C.name,
     length: C.length,
     ownKeys: Reflect.ownKeys(C).map(String),
@@ -189,7 +191,145 @@ function mutate(readFirst: boolean) {
   }
 }
 
+type Probe = (C: Function & Record<string, unknown>) => unknown[];
+const getter = () => 1;
+/** Runs one step, keeping only the error class: Proxy traps word their TypeErrors differently. */
+const step = (operation: () => unknown): unknown => {
+  try {
+    const value = operation();
+    return typeof value === "function" ? `fn ${value.name}` : value;
+  } catch (cause) {
+    return `throws ${(cause as Error).name}`;
+  }
+};
+const own = (C: Function, key: string) => shape(Object.getOwnPropertyDescriptor(C, key), C);
+
+/** Reflection sequences that make the Proxy target and the real class disagree if mirroring lapses. */
+const probes: Record<string, Probe> = {
+  "partial {writable:false} on a non-configurable key": (C) => [
+    step(() => Reflect.defineProperty(C, "x", { value: 1, writable: true, configurable: false })),
+    step(() => Object.defineProperty(C, "x", { writable: false }) === C),
+    step(() => own(C, "x")),
+    step(() => C.x),
+  ],
+  "partial {value} on a non-configurable writable key": (C) => [
+    step(() => Reflect.defineProperty(C, "x", { value: 1, writable: true, configurable: false })),
+    step(() => Reflect.defineProperty(C, "x", { value: 2 })),
+    step(() => Reflect.set(C, "x", 3)),
+    step(() => Object.freeze(C) === C),
+    step(() => own(C, "x")),
+  ],
+  "partial {enumerable:true} on a non-configurable key": (C) => [
+    step(() => Reflect.defineProperty(C, "x", { value: 1, configurable: false })),
+    step(() => Object.defineProperty(C, "x", { enumerable: true }) === C),
+    step(() => own(C, "x")),
+  ],
+  "new data key whose attributes default to non-configurable": (C) => [
+    step(() => Object.defineProperty(C, "y", { value: 1 }) === C),
+    step(() => own(C, "y")),
+    step(() => Reflect.deleteProperty(C, "y")),
+  ],
+  "new accessor whose attributes default to non-configurable": (C) => [
+    step(() => Object.defineProperty(C, "y", { get: getter }) === C),
+    step(() => own(C, "y")),
+    step(() => C.y),
+  ],
+  "non-configurable accessor redefined": (C) => [
+    step(() => Reflect.defineProperty(C, "a", { get: getter, configurable: false })),
+    step(() => Reflect.defineProperty(C, "a", { get: () => 2 })),
+    step(() => Reflect.defineProperty(C, "a", { get: getter })),
+    step(() => own(C, "a")),
+  ],
+  "non-configurable key deleted": (C) => [
+    step(() => Reflect.defineProperty(C, "x", { value: 1, configurable: false })),
+    step(() => Reflect.deleteProperty(C, "x")),
+    step(() => own(C, "x")),
+  ],
+  "frozen, then read": (C) => [
+    step(() => Object.freeze(C) === C),
+    step(() => Reflect.ownKeys(C).map(String)),
+    step(() => ["name", "length", "prototype"].map((key) => own(C, key))),
+    step(() => [Object.isFrozen(C), "missing" in C, C.missing]),
+    step(() => Reflect.set(C, "z", 1)),
+  ],
+  "sealed, then defined and deleted": (C) => [
+    step(() => Object.seal(C) === C),
+    step(() => Reflect.defineProperty(C, "z", { value: 1 })),
+    step(() => Reflect.deleteProperty(C, "name")),
+    step(() => Reflect.defineProperty(C, "name", { value: "renamed" })),
+    step(() => own(C, "name")),
+  ],
+  "non-extensible, then reparented": (C) => [
+    step(() => Reflect.deleteProperty(C, "name")),
+    step(() => Reflect.preventExtensions(C)),
+    step(() => Reflect.setPrototypeOf(C, null)),
+    step(() => Reflect.setPrototypeOf(C, Object.getPrototypeOf(C))),
+    step(() => Reflect.ownKeys(C).map(String)),
+  ],
+  "reparented, then non-extensible": (C) => [
+    step(() => Reflect.setPrototypeOf(C, Function.prototype)),
+    step(() => Reflect.preventExtensions(C)),
+    step(() => Object.getPrototypeOf(C) === Function.prototype),
+  ],
+  "built-in prototype, name and length": (C) => [
+    step(() => own(C, "prototype")),
+    step(() => Reflect.set(C, "prototype", {})),
+    step(() => {
+      C.prototype = {};
+    }),
+    step(() => Reflect.defineProperty(C, "prototype", { writable: false })),
+    step(() => Reflect.defineProperty(C, "prototype", { value: {} })),
+    step(() => Reflect.deleteProperty(C, "prototype")),
+    step(() => own(C, "prototype")),
+    step(() => Reflect.defineProperty(C, "name", { configurable: false })),
+    step(() => Reflect.defineProperty(C, "name", { value: "renamed" })),
+    step(() => own(C, "name")),
+    step(() => Reflect.defineProperty(C, "length", { writable: true, configurable: false })),
+    step(() => Reflect.defineProperty(C, "length", { value: 7 })),
+    step(() => Object.defineProperty(C, "length", { writable: false }) === C),
+    step(() => own(C, "length")),
+  ],
+};
+
+type Subject = "lazy, unbuilt" | "lazy, built" | "eager" | "jsdom";
+
+/** Runs one probe on one interface object of a fresh Window in the given publication state. */
+function probe(subject: Subject, name: LazyName, run: Probe): unknown[] {
+  const markup = "<!doctype html><head></head><body></body>";
+  const window = (subject === "jsdom" ? new reference.JSDOM(markup) : new JSDOM(markup))
+    .window as Win;
+  try {
+    // Internal use publishes the real class before the Window property is read, as in "instance first".
+    if (subject === "eager") void (instances(window)[name] as { constructor: unknown }).constructor;
+    const C = window[name] as Function & Record<string, unknown>;
+    expect(types.isProxy(C)).toBe(subject.startsWith("lazy"));
+    if (subject === "lazy, built") void C.prototype;
+    return run(C);
+  } finally {
+    window.close();
+  }
+}
+
 describe("lazily published CSS interface objects", () => {
+  it("keep Proxy invariants through every reflection sequence, as jsdom and eager classes do", () => {
+    // Given: each interface object unbuilt, built and eagerly published, and jsdom's
+    const subjects: Subject[] = ["lazy, unbuilt", "lazy, built", "eager"];
+    const differences = Object.entries(probes).flatMap(([sequence, run]) =>
+      lazyNames.flatMap((name) => {
+        // When: the same reflection sequence runs on each
+        const expected = probe("jsdom", name, run);
+        return subjects.flatMap((subject) => {
+          const actual = probe(subject, name, run);
+          return JSON.stringify(actual) === JSON.stringify(expected)
+            ? []
+            : [{ sequence, name, subject, actual, expected }];
+        });
+      }),
+    );
+    // Then: every step returns, throws and leaves descriptors exactly as in jsdom
+    expect(differences).toEqual([]);
+  });
+
   it("reflect identically whether reflection, instances or a typeof read comes first", () => {
     // Given: three fresh Windows that meet the CSS interfaces in a different order
     // When: each interface object and one parsed instance of it are reflected
@@ -220,12 +360,12 @@ describe("lazily published CSS interface objects", () => {
   it("match jsdom's interface objects for name, length, keys and construction errors", () => {
     // Given: a fresh Window whose CSS interfaces were never used
     const { constructors } = reflect("constructor first");
-    // Then: each matches what jsdom 31.0.1 reports for the same interface
+    // Then: each matches what jsdom 31.3.0 reports for the same interface
     for (const name of lazyNames) {
       expect(constructors[name]).toMatchObject({
         type: "function",
         stable: true,
-        global: [`get ${name}`, undefined, false, true],
+        global: [`get ${name}`, "function", false, true],
         name,
         length: 0,
         ownKeys: ["length", "name", "prototype"],

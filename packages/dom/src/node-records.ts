@@ -17,6 +17,7 @@ export function createNodeRecords(): {
   /** Same result as `get`; faster for receivers that are nearly always nodes, slower for others. */
   read: (target: object) => NodeRecord | undefined;
   has: (target: object) => boolean;
+  /** Stamps a target that has never carried a record; a second stamp throws `TypeError`. */
   set: (target: object, record: NodeRecord) => void;
 } {
   class Records extends RecordTarget {
@@ -40,8 +41,8 @@ export function createNodeRecords(): {
       }
     }
     static set(target: object, record: NodeRecord): void {
-      if (#record in target) target.#record = record;
-      else new Records(target, record);
+      // Every caller stamps a wrapper it has just allocated; skipping `#record in` avoids a megamorphic lookup.
+      new Records(target, record);
     }
   }
   return {

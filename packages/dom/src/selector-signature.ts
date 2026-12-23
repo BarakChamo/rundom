@@ -49,16 +49,31 @@ function classValueMask(value: string): number {
 
 type Signature = { attrs: Raw.Element["attrs"]; length: number; names: number; values: number };
 const signatures = new WeakMap<Raw.Element, Signature>();
-// Role-style callers test many selectors against one element in a row.
+// Role-style callers test many selectors against one element in a row. The memo is released at the
+// end of the turn that set it, so it never keeps a discarded Window's tree reachable across turns.
 let lastNode: Raw.Element | undefined;
 let lastSignature: Signature | undefined;
+// Captured at load: fake timers that later replace the global must not see or delay this release.
+const hostQueueMicrotask = queueMicrotask;
+let releaseQueued = false;
+function releaseLast(): void {
+  lastNode = lastSignature = undefined;
+  releaseQueued = false;
+}
+function remember(node: Raw.Element, known: Signature): Signature {
+  lastNode = node;
+  if (!releaseQueued) {
+    releaseQueued = true;
+    hostQueueMicrotask(releaseLast);
+  }
+  return (lastSignature = known);
+}
 
 function signature(node: Raw.Element): Signature {
   const { attrs } = node;
   let known = node === lastNode ? lastSignature : signatures.get(node);
   if (known && known.attrs === attrs && known.length === attrs.length) {
-    lastNode = node;
-    return (lastSignature = known);
+    return remember(node, known);
   }
   // Any namespace contributes, so namespaced and no-namespace attribute tests stay covered.
   let names = tagBit(elementLocalName(node));
@@ -71,8 +86,7 @@ function signature(node: Raw.Element): Signature {
   }
   known = { attrs, length: attrs.length, names, values };
   signatures.set(node, known);
-  lastNode = node;
-  return (lastSignature = known);
+  return remember(node, known);
 }
 
 /** Drops an element's cached signature; called whenever one of its attributes changes. */

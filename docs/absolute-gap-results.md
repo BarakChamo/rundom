@@ -1,5 +1,7 @@
 # Absolute-gap optimization results
 
+2026-12-16: the Rust/native HTML parser track (crates, `@run-dom/html-parser`, `RUN_DOM_HTML_PARSER=rust`) was removed. Native-track content below is historical.
+
 Baseline: sealed 3xApqF. This batch targets unchanged workloads with absolute deficits above 5 ms, separating first-use latency from warm throughput. Results are exploratory shared-host measurements with nine rotated fresh processes, not certified overall ratios.
 
 ## Candidate decisions

@@ -29,7 +29,12 @@ const inputTypes = new Set([
 ]);
 
 function attribute(node: Raw.Element, name: string): string | undefined {
-  return node.attrs.find((attr) => !attr.namespace && attr.name === name)?.value;
+  const { attrs } = node;
+  for (let index = 0; index < attrs.length; index++) {
+    const attr = attrs[index];
+    if (attr && !attr.namespace && attr.name === name) return attr.value;
+  }
+  return undefined;
 }
 
 /** Identifies an HTML input record without allocating its wrapper. */
@@ -39,8 +44,12 @@ export function isInput(node: Raw.Element): boolean {
 
 /** Normalizes a type attribute using ASCII case folding and the supported input states. */
 export function normalizedInputType(value: string | null | undefined): string {
-  const type = value?.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-  return type && inputTypes.has(type) ? type : "text";
+  if (!value) return "text";
+  // Almost every type is already lowercase; skip the replace then.
+  const type = /[A-Z]/.test(value)
+    ? value.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+    : value;
+  return inputTypes.has(type) ? type : "text";
 }
 
 /** Returns the normalized input type, defaulting unsupported values to text. */
