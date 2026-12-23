@@ -44,7 +44,6 @@ import {
   independentLonghand,
   InlineDeclaration,
   isBalanced,
-  parseInlineBlock,
   type InlineWrite,
 } from "./inline-declaration.js";
 import { parseSizeDeclaration } from "./css-sizing.js";
@@ -350,8 +349,6 @@ function leavesPlace(name: string, value: string): boolean {
   return (name === "background" || borderShorthands.has(name)) && /var\(/i.test(value);
 }
 const orderedStyles = new WeakMap<object, ReturnType<typeof orderedDeclaration>>();
-const logicalBoxName =
-  /^(?:(?:margin|padding|inset|border|scroll-margin|scroll-padding|overflow|overflow-clip-margin|overscroll-behavior)-(?:block|inline)(?:-|$)|border-(?:start|end)-(?:start|end)-radius$|(?:min-|max-)?(?:block|inline)-size$)/;
 const computedGapRules = new WeakMap<object, SubstitutionFrame>();
 let shorthandSources: WeakMap<object, Map<string, ShorthandSource>> | undefined;
 function setShorthandSource(owner: object, child: string, value: ShorthandSource): void {
@@ -1535,7 +1532,6 @@ function createDeclarationInterface(key: symbol) {
     /** Set on a computed declaration whose colors use the dark scheme. */
     _dark?: boolean;
     _updating: boolean;
-    _onChange: ((text: string) => void) | undefined;
     _setProperty(property: string, value: string, priority: string): void;
     _removeIndexedProperty(index: number): void;
     _clearIndexedProperties(): void;
@@ -1762,20 +1758,18 @@ function createDeclarationInterface(key: symbol) {
     return emitted ? output.join(" ") : "";
   }
   class CSSStyleDeclaration extends Base {
-    constructor(token: symbol, onChange?: (text: string) => void) {
+    constructor(token: symbol, isInline = false) {
       if (token !== key) throw new TypeError("Illegal constructor");
-      super(onChange);
+      super();
+      this.#isInline = isInline;
       styleMutationOwners.set(this, mutationOperations);
     }
     #writeRevision = 0;
-    #precisionRevision = 0;
-    // The block's serialization after the last published write; every mutation clears it.
-    #serialized: string | undefined;
+    readonly #isInline: boolean;
 
     override _setProperty(property: string, value: string, priority?: string): void {
-      this.#serialized = undefined;
       this.#indexRevision++;
-      if (calculationSources?.get(this)?.delete(property)) this.#precisionRevision++;
+      calculationSources?.get(this)?.delete(property);
       shorthandSources?.get(this)?.delete(property);
       if (value && urlDependentValue.test(value)) {
         const reader = inlineBaseReaders.get(this);
@@ -1783,9 +1777,7 @@ function createDeclarationInterface(key: symbol) {
           declarationBases ??= new WeakMap();
           let bases = declarationBases.get(this);
           if (!bases) declarationBases.set(this, (bases = new Map()));
-          const base = reader();
-          if (bases.get(property) !== base) this.#precisionRevision++;
-          bases.set(property, base);
+          bases.set(property, reader());
         }
       } else declarationBases?.get(this)?.delete(property);
       const requested = requestedStyleWrites.get(this);
@@ -1875,7 +1867,6 @@ function createDeclarationInterface(key: symbol) {
     }
 
     restoreBlock(block: DeclarationBlock): void {
-      this.#serialized = undefined;
       this.#indexRevision++;
       this._values = new Map(block.values);
       this._priorities = new Map(block.priorities);
@@ -1889,13 +1880,9 @@ function createDeclarationInterface(key: symbol) {
       if (block.borderOrder) borderColorSourceOrder.set(this, new Map(block.borderOrder));
     }
     override get cssText(): string {
-      // Only a published write fills this, after the mutation and with change reporting
-      // restored; every mutation path (`_setProperty`, `removeProperty`, the setters)
-      // clears it first, so cssstyle's own before/after comparison never sees it.
       // Computed declarations serialize empty, as in jsdom; their contexts inherit from a
       // declaration and carry no private fields of their own.
       if (this._computed) return "";
-      if (this.#serialized !== undefined) return this.#serialized;
       const ordered =
         this.#overlap === overlappingBlock ? this.reference() : orderedStyles.get(this);
       if (ordered) return ordered.cssText;
@@ -2161,32 +2148,12 @@ function createDeclarationInterface(key: symbol) {
       return text;
     }
     #plainRescan = false;
-    #updateStyle<T>(write: () => T, publish: "changed" | "always" = "changed"): T {
-      const changed = this._onChange;
-      if (!changed || this._updating) return write();
-      const before = this.#serialized ?? this.cssText;
-      const precisionRevision = this.#precisionRevision;
-      this.#serialized = undefined;
-      this._onChange = undefined;
-      let result: T;
-      try {
-        result = write();
-      } finally {
-        this._onChange = changed;
-      }
-      const after = this.cssText;
-      this.#serialized = after;
-      if (publish === "always" || after !== before || precisionRevision !== this.#precisionRevision)
-        changed(after);
-      return result;
-    }
     /** Hands the block to jsdom's declaration before a write cssstyle's store cannot represent. */
     #trackWrite(name: string, value: string, important: boolean): void {
       if (this.#parsing || orderedStyles.has(this)) return;
       const overlap = this.#overlapAfter(name, value, important);
-      if (overlap === overlappingBlock || (this._onChange && logicalBoxName.test(name))) {
+      if (overlap === overlappingBlock) {
         if (this.#overlap !== overlappingBlock) this.#source = undefined;
-        this.#serialized = undefined;
         this.#overlap = overlappingBlock;
         this.reference();
       } else if (overlap !== this.#overlap || this.#source) {
@@ -2206,15 +2173,12 @@ function createDeclarationInterface(key: symbol) {
           `Cannot remove property "${property}" from a read-only style declaration.`,
           "NoModificationAllowedError",
         );
-      this.#serialized = undefined;
       // Native shorthand setters remove their serialized entry while rebuilding
       // longhands. Only a public removal expands to the complete declaration.
       if (requestedStyleWrites.has(this)) return super.removeProperty(name);
       this.#trackWrite(name, "", false);
-      return this.#updateStyle(() => {
-        orderedStyles.get(this)?.removeProperty(name);
-        return this.#removeProperty(name);
-      });
+      orderedStyles.get(this)?.removeProperty(name);
+      return this.#removeProperty(name);
     }
     override set cssText(text: string) {
       const owner = styleMutationOwners.get(this);
@@ -2233,25 +2197,22 @@ function createDeclarationInterface(key: symbol) {
           "NoModificationAllowedError",
         );
       }
-      this.#serialized = undefined;
       const trackOrder =
-        this._onChange &&
+        this.#isInline &&
         /(?:margin|inset|border|padding|overflow|overscroll-behavior)-(?:block|inline|start|end)-?|(?:block|inline)-size/i.test(
           value,
         );
-      this.#updateStyle(() => {
-        orderedStyles.delete(this);
-        declarationBases?.delete(this);
-        calculationSources?.delete(this);
-        this.#overlap = exactBlock;
-        this.#source = undefined;
-        this.#setCSSText(value);
-        if (trackOrder) this.#overlap = overlappingBlock;
-        if (this.#overlap !== exactBlock && !this.#keyframe) this.#source = () => value;
-        // Priorities must refer to entries in the finite parsed declaration block.
-        for (const name of this._priorities.keys())
-          if (!this._values.has(name)) this._priorities.delete(name);
-      }, "always");
+      orderedStyles.delete(this);
+      declarationBases?.delete(this);
+      calculationSources?.delete(this);
+      this.#overlap = exactBlock;
+      this.#source = undefined;
+      this.#setCSSText(value);
+      if (trackOrder) this.#overlap = overlappingBlock;
+      if (this.#overlap !== exactBlock && !this.#keyframe) this.#source = () => value;
+      // Priorities must refer to entries in the finite parsed declaration block.
+      for (const name of this._priorities.keys())
+        if (!this._values.has(name)) this._priorities.delete(name);
     }
     #setCSSText(text: string): void {
       if (this._readonly) {
@@ -2370,10 +2331,9 @@ function createDeclarationInterface(key: symbol) {
     }
     declare [Symbol.iterator]: () => ArrayIterator<string>;
     #removeProperty(property: string): string {
-      this.#serialized = undefined;
       const name = property.toLowerCase();
       declarationBases?.get(this)?.delete(name);
-      if (calculationSources?.get(this)?.delete(name)) this.#precisionRevision++;
+      calculationSources?.get(this)?.delete(name);
       const longhands =
         name === "background-repeat"
           ? ["background-repeat-x", "background-repeat-y"]
@@ -2394,31 +2354,23 @@ function createDeclarationInterface(key: symbol) {
         return super.removeProperty(property);
       }
       const previous = this.getPropertyValue(name);
-      const changed = this._onChange;
-      const original = changed && !this._updating ? this.cssText : undefined;
-      this._onChange = undefined;
-      try {
-        super.removeProperty(name);
-        for (const child of longhands) {
-          calculationSources?.get(this)?.delete(child);
-          shorthandSources?.get(this)?.delete(child);
-          super.removeProperty(child);
-        }
-        // Longhands listed only in jsdom's table (background-repeat-x) are removed with it too.
-        if (name !== "all" && mayBeReferenceShorthand(name))
-          for (const child of referenceShorthands().get(name)?.flat() ?? [])
-            if (this._values.has(child)) super.removeProperty(child);
-        if (isPhysicalBorder(name)) {
-          const removed = new Set([name, ...longhands]);
-          for (const parent of borderShorthands) {
-            if (shorthandLonghands(parent, propertyDefinitions).some((child) => removed.has(child)))
-              super.removeProperty(parent);
-          }
-        }
-      } finally {
-        this._onChange = changed;
+      super.removeProperty(name);
+      for (const child of longhands) {
+        calculationSources?.get(this)?.delete(child);
+        shorthandSources?.get(this)?.delete(child);
+        super.removeProperty(child);
       }
-      if (original !== undefined && original !== this.cssText) changed?.(this.cssText);
+      // Longhands listed only in jsdom's table (background-repeat-x) are removed with it too.
+      if (name !== "all" && mayBeReferenceShorthand(name))
+        for (const child of referenceShorthands().get(name)?.flat() ?? [])
+          if (this._values.has(child)) super.removeProperty(child);
+      if (isPhysicalBorder(name)) {
+        const removed = new Set([name, ...longhands]);
+        for (const parent of borderShorthands) {
+          if (shorthandLonghands(parent, propertyDefinitions).some((child) => removed.has(child)))
+            super.removeProperty(parent);
+        }
+      }
       return previous;
     }
     /** A longhand cssstyle keeps only inside its stored shorthand's value. */
@@ -2886,39 +2838,23 @@ function createDeclarationInterface(key: symbol) {
       if (text && importance && importance !== "important") return;
       if (this.#rejects(name, importance !== "")) return;
       const tracked = orderedStyles.has(this);
-      // Frameworks rewrite whole style objects: a plain longhand already holding this exact value and
-      // priority would serialize to the same block, so nothing is written or published.
-      if (
-        text &&
-        this._onChange &&
-        !tracked &&
-        this._values.get(name) === text &&
-        (this._priorities.get(name) ?? "") === importance &&
-        !(plainNameKind(name) & (plainShorthand | plainGeneral)) &&
-        !/[("'\\]/.test(text) &&
-        !shorthandSources?.get(this)?.size &&
-        !calculationSources?.get(this)?.size
-      )
-        return;
       if (!tracked) this.#trackWrite(name, text, importance !== "");
       const ordered = orderedStyles.get(this);
-      this.#updateStyle(() => {
-        const previous = requestedStyleWrites.get(this);
-        const order = this.#storedNames();
-        requestedStyleWrites.set(this, { property: name.toLowerCase(), priority: importance });
-        try {
-          this.#setPropertyValue(name, text, importance);
-          ordered?.setProperty(name, text, importance);
-          // jsdom moves a rewritten side behind its flow-relative counterpart.
-          const written = ordered?.length ? new Set([name, ...writes(name)]) : undefined;
-          const moved = ordered && written?.has(ordered.item(ordered.length - 1));
-          if (!leavesPlace(name, text))
-            this.#restoreOrder(name, moved ? order.filter((each) => !written?.has(each)) : order);
-        } finally {
-          if (previous) requestedStyleWrites.set(this, previous);
-          else requestedStyleWrites.delete(this);
-        }
-      });
+      const previous = requestedStyleWrites.get(this);
+      const order = this.#storedNames();
+      requestedStyleWrites.set(this, { property: name.toLowerCase(), priority: importance });
+      try {
+        this.#setPropertyValue(name, text, importance);
+        ordered?.setProperty(name, text, importance);
+        // jsdom moves a rewritten side behind its flow-relative counterpart.
+        const written = ordered?.length ? new Set([name, ...writes(name)]) : undefined;
+        const moved = ordered && written?.has(ordered.item(ordered.length - 1));
+        if (!leavesPlace(name, text))
+          this.#restoreOrder(name, moved ? order.filter((each) => !written?.has(each)) : order);
+      } finally {
+        if (previous) requestedStyleWrites.set(this, previous);
+        else requestedStyleWrites.delete(this);
+      }
     }
     #storedNames(): string[] {
       return Array.from({ length: this._length }, (_, index) => this[index] ?? "");
@@ -3352,7 +3288,6 @@ function createDeclarationInterface(key: symbol) {
       let source = calculationSources.get(this);
       if (!source) calculationSources.set(this, (source = new Map()));
       source.set(name, value);
-      this.#precisionRevision++;
     }
     /** Stores jsdom's parse of a value cssstyle would reject or keep in the author's spelling. */
     #setSpecified(name: string, value: string, priority: string): void {
@@ -4741,13 +4676,27 @@ function declaredText({ authored, block }: InlineBlock): string {
       pending && pending !== name ? [[pending, { source, important }]] : [],
     ),
   );
-  for (const record of records) {
+  let listed = 0;
+  for (const [index, record] of records.entries()) {
+    if (index < listed) continue;
     const { name, pending } = record;
     for (const [shorthand, { source, important }] of unlisted)
       if (shorthand === pending || referenceShorthands().get(shorthand)?.flat().includes(name)) {
         unlisted.delete(shorthand);
         list(shorthand, source, important);
       }
+    // An uninterrupted shorthand keeps its own text, which cssstyle may know when its parts are new.
+    for (const [shorthand, groups] of referenceShorthands()) {
+      const members = groups.flat();
+      if (members[0] !== name || members.some((each, at) => records[index + at]?.name !== each))
+        continue;
+      const value = block.getPropertyValue(shorthand);
+      if (!value) continue;
+      list(shorthand, value, record.important);
+      listed = index + members.length;
+      break;
+    }
+    if (index < listed) continue;
     if (!pending || pending === name)
       list(name, authored.get(record) ?? block.getPropertyValue(name), record.important);
   }
@@ -6189,12 +6138,16 @@ function createVariableResolver(lookup: (name: string) => string | undefined) {
   } = require("./css-runtime.cjs").cssTree;
   const active: string[] = [];
   const cyclic = new Set<string>();
-  const resolved = new Map<string, { ast: Value; text: string } | undefined>();
+  const resolved = new Map<string, string | undefined>();
 
   function readValue(text: string): Value | undefined {
     if (text.length > maximumExpandedValueLength) return;
     try {
-      const value = css.parse(text, { context: "value", parseCustomProperty: true });
+      const value = css.parse(text, {
+        context: "value",
+        parseCustomProperty: true,
+        positions: true,
+      });
       if (value.type === "Value") return value;
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
@@ -6214,45 +6167,50 @@ function createVariableResolver(lookup: (name: string) => string | undefined) {
     const ast = readValue(source);
     if (!ast) return;
     active.push(name);
-    const text = substitute(ast, source.length, depth);
+    const text = substitute(ast, source, source.length, depth);
     active.pop();
-    const result = text === undefined || cyclic.has(name) ? undefined : { ast, text };
+    const result = cyclic.has(name) ? undefined : text;
     resolved.set(name, result);
     return result;
   }
 
   // Bound recursion through nested fallbacks and custom property references, and cap expansion.
-  function substitute(ast: Value, length: number, depth: number): string | undefined {
-    if (depth > maximumVariableDepth) return;
+  // Each var() is replaced in the source text, so the rest keeps its authored spacing.
+  function substitute(
+    ast: Value,
+    source: string,
+    length: number,
+    depth: number,
+  ): string | undefined {
+    if (depth > maximumVariableDepth || !ast.loc) return;
     let invalid = false;
+    let text = "";
+    let copied = ast.loc.start.offset;
     // Filter inside the callback because the typed visit filter discards skip signals.
     const substitution: WalkOptionsNoVisit = {
-      enter(node, item, list) {
+      enter(node) {
         if (node.type !== "Function" || css.ident.decode(node.name).toLowerCase() !== "var") return;
         const [reference, comma, fallback] = node.children.toArray();
         const name = reference?.type === "Identifier" ? css.ident.decode(reference.name) : "";
-        const value = name.startsWith("--") ? readVariable(name, depth + 1) : undefined;
         const replacement =
-          value?.ast ??
-          (comma?.type === "Operator" && fallback?.type === "Value" ? fallback : undefined);
-        const text = value?.text ?? (replacement && substitute(replacement, length, depth + 1));
-        if (replacement === undefined || text === undefined) {
+          (name.startsWith("--") ? readVariable(name, depth + 1) : undefined) ??
+          (comma?.type === "Operator" && fallback?.type === "Value"
+            ? substitute(fallback, source, length, depth + 1)?.trim()
+            : undefined);
+        length += replacement?.length ?? 0;
+        if (replacement === undefined || !node.loc || length > maximumExpandedValueLength) {
           invalid = true;
           return this.break;
         }
-        length += text.length;
-        if (length > maximumExpandedValueLength) {
-          invalid = true;
-          return this.break;
-        }
-        list.replace(item, replacement.children.copy());
+        text += source.slice(copied, node.loc.start.offset) + replacement;
+        copied = node.loc.end.offset;
         return this.skip;
       },
     };
     const sourceLength = length;
     css.walk(ast, substitution);
     if (invalid) return;
-    const text = css.generate(ast);
+    text += source.slice(copied, ast.loc.end.offset);
     // Every token has at least one character, so ordinary values are never counted.
     if (length === sourceLength || text.length <= maximumExpandedTokens) return text;
     let tokens = 0;
@@ -6261,9 +6219,9 @@ function createVariableResolver(lookup: (name: string) => string | undefined) {
   }
 
   return (name: string, source: string): string | undefined => {
-    if (name.startsWith("--")) return readVariable(name, 0)?.text;
+    if (name.startsWith("--")) return readVariable(name, 0);
     const ast = readValue(source);
-    return ast && substitute(ast, source.length, 0);
+    return ast && substitute(ast, source, source.length, 0);
   };
 }
 
@@ -6681,9 +6639,9 @@ export function createStyles(input: {
   function declarationInterface() {
     return (sharedDeclarationInterface ??= createDeclarationInterface(declarationKey));
   }
-  function declaration(onChange?: (text: string) => void) {
+  function declaration(isInline = false) {
     const { CSSStyleProperties } = declarationInterface();
-    const style = new CSSStyleProperties(declarationKey, onChange);
+    const style = new CSSStyleProperties(declarationKey, isInline);
     views().register(style, true);
     return style;
   }
@@ -7410,7 +7368,7 @@ export function createStyles(input: {
     const entry = inlineEntry(node);
     if (entry.cascade) return entry.cascade;
     const { block } = entry.script;
-    const style = declaration(() => {});
+    const style = declaration(true);
     inlineBaseReaders.set(style, () => block._baseURL);
     style.cssText =
       entry.state === "written"
@@ -7545,7 +7503,7 @@ export function createStyles(input: {
   function cssomEdited(declaration?: DeclarationImplementation): void {
     if (declaration && !ruleDeclarations.has(declaration)) {
       // Inline declarations rewrite the style attribute, which advances the tree revision.
-      if (Reflect.get(declaration, "_onChange")) return;
+      if (declaration instanceof InlineDeclaration) return;
       declaration = undefined;
     }
     cssomRevision++;
