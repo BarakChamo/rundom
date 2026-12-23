@@ -122,16 +122,20 @@ const referencePlugins = [
     name: "deferred-url-and-encoding",
     setup(build) {
       const namespace = "deferred-dependency";
-      build.onResolve(
-        { filter: /^(?:whatwg-url|@exodus\/bytes\/encoding\.js)$/ },
-        ({ path, importer }) =>
-          importer === path ? { path, external: true } : { path, namespace },
-      );
+      build.onResolve({ filter: /^(?:whatwg-url|@exodus\/bytes\/encoding\.js)$/ }, ({ path }) => ({
+        path,
+        namespace,
+      }));
+      // The stub asks for the package by its own name; Bun versions report its importer differently.
+      build.onResolve({ filter: /^external:/ }, ({ path }) => ({
+        path: path.slice("external:".length),
+        external: true,
+      }));
       build.onLoad({ filter: /.*/, namespace }, ({ path }) => {
         const names = Object.keys(createRequire(import.meta.url)(path));
         return {
           contents: `let loaded;
-const load = () => (loaded ??= require(${JSON.stringify(path)}));
+const load = () => (loaded ??= require(${JSON.stringify(`external:${path}`)}));
 module.exports = {
 ${names.map((name) => `  ${name}: function (...args) { return new.target ? new (load().${name})(...args) : load().${name}(...args); },`).join("\n")}
 };`,
