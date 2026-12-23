@@ -11485,7 +11485,11 @@ function buildWindow(
         const files = inputFiles.get(control);
         if (files?.length) {
           for (const file of files) data.append(name, file);
-        } else data.append(name, new window.File([], "", { type: "application/octet-stream" }));
+        } else {
+          const type = "application/octet-stream";
+          const empty = realmInterfaces()?.createFile([], "", { type });
+          data.append(name, empty ?? new window.File([], "", { type }));
+        }
       } else if (tag === "button") {
         data.append(name, attribute(control, "value") ?? "");
       } else if (type === "hidden" && asciiLower(name) === "_charset_") {

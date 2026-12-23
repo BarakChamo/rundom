@@ -624,3 +624,23 @@ for (const [group, cases] of Object.entries(groups))
         expect(ours).toEqual(theirs);
       });
   });
+
+describe("Files made outside the page", () => {
+  it("keep their identity in FormData and satisfy Node's fetch", async () => {
+    // Given: a Window with a script realm, whose File replaces Node's as test environments do.
+    const { window } = new rundom.JSDOM("", { runScripts: "dangerously" });
+    const file = new window.File(["payload"], "a.txt", { type: "text/plain" });
+    // When: Node code appends the file and a script appends its own.
+    const data = new window.FormData();
+    data.append("outer", file);
+    window.eval("window.own = new File(['x'], 'b.txt')");
+    data.append("inner", Reflect.get(window, "own"));
+    // Then: both come back as they were, and Node can send them.
+    expect(data.get("outer")).toBe(file);
+    expect(data.get("inner")).toBe(Reflect.get(window, "own"));
+    expect(Object.getPrototypeOf(file)).toBe(File.prototype);
+    expect(file).toBeInstanceOf(window.File);
+    expect(await new Response(data).text()).toContain('filename="a.txt"');
+    window.close();
+  });
+});

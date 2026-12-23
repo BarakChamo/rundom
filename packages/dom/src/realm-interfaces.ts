@@ -135,7 +135,12 @@ export function createRealmInterfaces(realm: Realm) {
     const File: typeof HostFile = Object.setPrototypeOf(
       class File {
         constructor(...args: ConstructorParameters<typeof HostFile>) {
-          return Object.setPrototypeOf(new HostFile(...args), new.target.prototype);
+          const file = new HostFile(...args);
+          // Node's fetch builds the files of a parsed body with the global `File`, which test environments
+          // replace by this one, and then accepts only its own. Its lists come from outside this realm.
+          if (new.target === File && Object.getPrototypeOf(args[0]) !== realm.Array.prototype)
+            return file;
+          return Object.setPrototypeOf(file, new.target.prototype);
         }
       },
       interfaces.Blob,
@@ -184,10 +189,12 @@ export function createRealmInterfaces(realm: Realm) {
         return value;
       }
       const from = value instanceof interfaces.File ? value : undefined;
+      if (from && fileName === undefined && isPrototypeOf.call(HostFile.prototype, from))
+        return from;
       const file =
         from && fileName === undefined && isPrototypeOf.call(interfaces.File.prototype, from)
           ? from
-          : new interfaces.File([value], fileName ?? from?.name ?? "blob", {
+          : interfaces.createFile([value], fileName ?? from?.name ?? "blob", {
               type: value.type,
               lastModified: from?.lastModified ?? Date.now(),
             });
@@ -274,6 +281,14 @@ export function createRealmInterfaces(realm: Realm) {
   }
 
   const interfaces = {
+    /** Creates a File of this realm for the engine, whose own lists come from outside it. */
+    createFile(
+      parts: readonly HostBlob[],
+      name: string,
+      options: ConstructorParameters<typeof HostFile>[2],
+    ): HostFile {
+      return new interfaces.File(realm.Array.from(parts), name, options);
+    },
     get Blob(): typeof HostBlob {
       return (blobClass ??= buildBlob());
     },

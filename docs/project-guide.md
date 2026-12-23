@@ -411,7 +411,7 @@ First-use CSS cost (2026-12-17). A contextual longhand (easing lists, CSS-wide k
 
 **Focus is fixed up once per frame.** When a rule hides the focused element, focus moves to the body at the next rendering step, not at the write. That step uses a host timer, so animation frame ids never collide with timer ids.
 
-**A script realm has its own `File` and `FormData`.** Node's `FormData` copies any `File` outside its own prototype chain. The realm's version keeps the appended object for readers and a Node copy for request bodies (`realm-interfaces.ts`). Engine code must create these through `window.File` and `window.Blob`, never the globals.
+**A script realm has its own `File` and `FormData`.** Node's `FormData` copies any `File` outside its own prototype chain. The realm's version keeps the appended object for readers and a Node copy for request bodies (`realm-interfaces.ts`). A `File` built from an array of another realm stays a plain Node one, because Node's fetch builds upload files with the global `File`, which Vitest replaces by the page's, and accepts only its own. Engine code creates page Files with `createFile`.
 
 **State that selectors read outside the tree.** The fragment target and user validity are not attributes, so code that changes them calls `elementStateChanged()`; otherwise computed styles go stale.
 
