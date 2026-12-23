@@ -2000,7 +2000,7 @@ it("preserves animation keyframes and supports CSSOM edits", () => {
     expect(animation.findRule("25%,40%")).toBe(start);
     expect(animation.findRule("to")).toBeNull();
     expect(animation.cssText).toBe(
-      "@keyframes pulse { 25%, 40% { opacity: 0; } 50% { opacity: 0.5; } }",
+      "@keyframes pulse {\n25%, 40% { opacity: 0; }\n50% { opacity: 0.5; }\n}",
     );
     expect(() => (start.keyText = "invalid")).toThrow("Invalid keyframe selector");
   } finally {

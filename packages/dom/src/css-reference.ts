@@ -459,15 +459,27 @@ interface ConditionSyntax {
   name: string;
   query: string;
 }
+const ruleContexts = new Map<string, object>();
+/** The parse context of a top-level rule such as `@container` in a detached stylesheet. */
+export function ruleContext(name: string): object {
+  const {
+    createVirtualContext,
+  }: {
+    createVirtualContext(global: object, rule: string): object;
+  } = require("rundom-css-reference/lib/jsdom/living/css/parse/context.js");
+  return remembered(ruleContexts, name, 16, () => createVirtualContext(globalThis, name));
+}
+
 export function parseContainerConditions(
   text: string,
 ): { text: string; conditions: readonly ConditionSyntax[] } | undefined {
   const {
     parseGrammar,
   }: {
-    parseGrammar(text: string, grammar: string): unknown;
+    parseGrammar(text: string, grammar: string, context: object): unknown;
   } = require("rundom-css-reference/lib/jsdom/living/css/parse/parser.js");
-  const ast = parseGrammar(text, "<container-condition>#");
+  // Without its rule, the grammar takes every feature for unknown syntax and keeps its spelling.
+  const ast = parseGrammar(text, "<container-condition>#", ruleContext("@container"));
   if (!Array.isArray(ast)) return;
   const {
     serializeComponentValue,
@@ -832,10 +844,10 @@ export function createDescriptorRuleParser(
     Error,
     Number,
     String,
-    DOMException,
     _document: { baseURLSerialized: baseURL, _clearStyleSheetCache: changed },
   };
   for (const name of [
+    "DOMException",
     "CSSRule",
     "CSSPositionTryRule",
     "CSSFontFeatureValuesRule",

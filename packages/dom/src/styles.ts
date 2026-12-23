@@ -1272,6 +1272,8 @@ const unstoredLonghand = /^(?:overflow-[xy]|border-image-|background-(?:position
 
 // Physical border components keep cssstyle's setters, which recombine the border shorthands.
 const borderComponent = /^border-(?:top|right|bottom|left)-(?:width|style|color)$/;
+// An animation cannot animate itself; only its easing applies between keyframes.
+const keyframeExcluded = /^(?:-webkit-)?animation(?!-timing-function$)/;
 // Longhands whose lone keywords and numbers jsdom rewrites or judges differently from cssstyle.
 const grammarOwnedLonghand =
   /^(?:counter-reset$|counter-increment$|counter-set$|(?:animation|transition)-timing-function$|grid-auto-flow$|grid-(?:column|row)-(?:start|end)$|paint-order$|color-scheme$|container-name$|grid-template-areas$|box-shadow$|vertical-align$|transform$|shape-outside$|scale$|object-position$|perspective-origin$|transform-origin$|list-style-image$|text-box-edge$|font-palette$|clip-path$|text-autospace$|text-spacing-|text-transform$|font-variation-settings$|font-synthesis-|font-family$|will-change$|content$|offset-path$|mask-|border-image-|white-space-|text-decoration-line$|position-area|row-rule-|column-rule-|view-transition-|corner-|text-box-|animation-range-|animation-delay-(?:start|end)|alignment-baseline$|zoom$|background-size$|box-shadow-offset$|break-(?:after|before)$|offset-(?:anchor|position)$|stroke-width$)/;
@@ -1816,6 +1818,14 @@ function createDeclarationInterface(key: symbol) {
     #source: (() => string) | undefined;
     // While parsed declarations are stored, overlaps are only recorded.
     #parsing = false;
+    #keyframe = false;
+    /** Limits the block to the declarations a keyframe accepts. */
+    restrictToKeyframe(): void {
+      this.#keyframe = true;
+    }
+    #rejects(name: string, important: boolean): boolean {
+      return this.#keyframe && (important || keyframeExcluded.test(name));
+    }
     retainSource(read: () => string): void {
       this.#source = read;
     }
@@ -2016,7 +2026,7 @@ function createDeclarationInterface(key: symbol) {
         this.#source = undefined;
         this.#setCSSText(value);
         if (trackOrder) this.#overlap = overlappingBlock;
-        if (this.#overlap !== exactBlock) this.#source = () => value;
+        if (this.#overlap !== exactBlock && !this.#keyframe) this.#source = () => value;
         // Priorities must refer to entries in the finite parsed declaration block.
         for (const name of this._priorities.keys())
           if (!this._values.has(name)) this._priorities.delete(name);
@@ -2068,6 +2078,7 @@ function createDeclarationInterface(key: symbol) {
     // never replaces an earlier important one, including the longhands a later shorthand covers.
     [setParsedDeclaration](name: string, value: string, important: boolean): void {
       if (!name.startsWith("--")) name = canonicalProperty(name);
+      if (this.#rejects(name, important)) return;
       this.#overlap = this.#overlapAfter(name, value, important);
       this.#parsing = true;
       try {
@@ -2635,6 +2646,7 @@ function createDeclarationInterface(key: symbol) {
           "NoModificationAllowedError",
         );
       if (text && importance && importance !== "important") return;
+      if (this.#rejects(name, importance !== "")) return;
       const tracked = orderedStyles.has(this);
       // Frameworks rewrite whole style objects: a plain longhand already holding this exact value and
       // priority would serialize to the same block, so nothing is written or published.
@@ -3276,6 +3288,20 @@ function createRuleInterfaces(
   const key = Symbol();
   const listMembers = new WeakMap<CSSRuleList, readonly Rule[]>();
 
+  /** Rethrows the reference's own DOMException as this Window's. */
+  function editReference<Result>(edit: () => Result): Result {
+    try {
+      return edit();
+    } catch (error) {
+      // Its wrapper has no Error prototype in the reference's bare global.
+      if (error && typeof error === "object" && !(error instanceof Error)) {
+        const { message, name } = error as DOMException;
+        throw new Exception(message, name);
+      }
+      throw error;
+    }
+  }
+
   function members(list: CSSRuleList): readonly Rule[] {
     const entries = listMembers.get(list);
     if (!entries) throw new TypeError("Illegal invocation");
@@ -3483,6 +3509,11 @@ function createRuleInterfaces(
     get style(): PublicDeclaration {
       return exposeDeclaration(ruleDeclaration(this));
     }
+    set style(value: string) {
+      const style = ruleDeclaration(this);
+      style.cssText = `${value}`;
+      edited(style);
+    }
     get keyText(): string {
       return this.#keyText;
     }
@@ -3493,7 +3524,8 @@ function createRuleInterfaces(
       edited();
     }
     get cssText(): string {
-      return `${this.#keyText} { ${this.style.cssText} }`;
+      const text = this.style.cssText;
+      return `${this.#keyText} { ${text}${text ? " " : ""}}`;
     }
     get [Symbol.toStringTag](): string {
       return "CSSKeyframeRule";
@@ -3593,7 +3625,8 @@ function createRuleInterfaces(
       const name = reservedKeyframesName.test(state.name)
         ? string.encode(state.name)
         : ident.encode(state.name);
-      return `@keyframes ${name} { ${state.rules.map((rule) => rule.view.cssText).join(" ")} }`;
+      const body = state.rules.map((rule) => `${rule.view.cssText}\n`).join("");
+      return `@keyframes ${name} {\n${body}}`;
     }
     get [Symbol.toStringTag](): string {
       return "CSSKeyframesRule";
@@ -3972,7 +4005,8 @@ function createRuleInterfaces(
       return this.#data.cssText;
     }
     override insertRule(text: string, index = 0) {
-      const position = this.#data.insertRule(text, index);
+      if (!arguments.length) throw new TypeError("CSS rule text is required");
+      const position = editReference(() => this.#data.insertRule(text, index));
       const entry: Rule = {
         kind: "margin",
         view: new CSSMarginRule(key, this.#data.cssRules[position]!),
@@ -3984,7 +4018,7 @@ function createRuleInterfaces(
     }
     override deleteRule(index: number) {
       const position = +index >>> 0;
-      this.#data.deleteRule(position);
+      editReference(() => this.#data.deleteRule(position));
       const [removed] = this.#rules.splice(position, 1);
       if (removed) detach(removed);
       edited();
@@ -4017,12 +4051,12 @@ function createRuleInterfaces(
       return this.#data.cssRules;
     }
     override insertRule(...args: [string, number?]) {
-      const position = this.#data.insertRule(...args);
+      const position = editReference(() => this.#data.insertRule(...args));
       edited();
       return position;
     }
     override deleteRule(...args: [number]) {
-      this.#data.deleteRule(...args);
+      editReference(() => this.#data.deleteRule(...args));
       edited();
     }
     get [Symbol.toStringTag]() {
@@ -4078,8 +4112,7 @@ function createRuleInterfaces(
       return matchesMedia(this.media);
     }
     get cssText(): string {
-      const heading = this.conditionText ? `@media ${this.conditionText}` : "@media";
-      return groupingText(this, heading);
+      return groupingText(this, `@media ${this.conditionText}`);
     }
   }
 
@@ -5037,9 +5070,12 @@ function parseRuleSelection({
   )
     return;
   let canonicalText: string | undefined;
-  if (!nesting && (selectorText.includes(":") || selectorText.includes("\\"))) {
-    canonicalText = canonicalSelectorList(selectorText, namespaces);
-    if (canonicalText === undefined) return;
+  // An undeclared namespace prefix invalidates the list, which only the grammar decides.
+  const qualified = /\|(?!=)/.test(selectorText);
+  if (qualified || (!nesting && (selectorText.includes(":") || selectorText.includes("\\")))) {
+    const canonical = canonicalSelectorList(selectorText, namespaces);
+    if (canonical === undefined) return;
+    if (!nesting) canonicalText = canonical;
   }
   // State-independent functional selectors and pseudo-elements can share the
   // same compiled matchers across Windows. Unknown or escaped pseudos stay local.
@@ -5518,6 +5554,7 @@ type StylesheetDeclaration = Declaration & {
   snapshotBlock: (limit?: number, characterLimit?: number) => DeclarationBlock | undefined;
   restoreBlock: (block: DeclarationBlock) => void;
   retainSource: (read: () => string) => void;
+  restrictToKeyframe: () => void;
 };
 
 function readStylesheetDeclaration(
@@ -6077,8 +6114,14 @@ function parseSheet(
         }
         const root = parsed.root?.loc;
         const limit = parsed.limit?.loc;
-        if (root) bounds.start = text.slice(root.start.offset, root.end.offset);
-        if (limit) bounds.end = text.slice(limit.start.offset, limit.end.offset);
+        const start =
+          root && canonicalSelectorList(text.slice(root.start.offset, root.end.offset), namespaces);
+        const end =
+          limit &&
+          canonicalSelectorList(text.slice(limit.start.offset, limit.end.offset), namespaces);
+        if ((root && start === undefined) || (limit && end === undefined)) return;
+        bounds.start = start ?? null;
+        bounds.end = end ?? null;
       }
       const nested: Rule[] = [];
       readContents(node.block, nested, "scope");
@@ -6113,6 +6156,7 @@ function parseSheet(
         // url() values keep eager parsing because their base is captured when they are set.
         const build = (): Declaration => {
           const style = declaration();
+          style.restrictToKeyframe();
           for (const entry of child.block.children) {
             if (entry.type === "Declaration" && !entry.important)
               style.setProperty(entry.property, generate(entry.value));
@@ -6175,9 +6219,10 @@ function parseSheet(
         return;
       }
       if (prelude.type !== "AtrulePrelude") return;
-      const [first, second] = prelude.children.toArray();
+      const [first, second, ...rest] = prelude.children.toArray();
       const prefix = first?.type === "Identifier" ? ident.decode(first.name) : "";
       const uri = prefix ? second : first;
+      if (rest.length || (!prefix && second)) return;
       if (uri?.type === "String" || uri?.type === "Url") {
         (namespaces ??= new Map()).set(prefix, uri.value);
         target.push({
@@ -6317,7 +6362,8 @@ function parseSheet(
             : generate(item);
           condition.supportsText = raw.slice(raw.indexOf("(") + 1, -1).trim();
         }
-        if (item.type === "MediaQueryList") condition.media = generate(item);
+        if (item.type === "MediaQueryList")
+          condition.media = item.loc ? source.slice(item.loc.start.offset) : generate(item);
       }
       target.push({
         kind: "import",
@@ -6991,6 +7037,7 @@ export function createStyles(input: {
   objectPrototype: object;
   functionPrototype: object;
   arrayValues: typeof Array.prototype.values;
+  Promise: PromiseConstructor;
   report: (text: string, error: SyntaxError) => void;
   baseURL: (owner?: Raw.Document) => string;
   reportInvalidImport: (url: string, base: string) => void;
@@ -7129,6 +7176,7 @@ export function createStyles(input: {
 
   type SheetState = {
     attached?: true;
+    disabled?: boolean;
     mayHaveNamespace?: true;
     modificationDisallowed?: boolean;
     rules: Rule[];
@@ -7141,7 +7189,7 @@ export function createStyles(input: {
     base?: string;
     encoding?: string;
   };
-  const sheetStates = new WeakMap<Sheet, SheetState>();
+  const sheetStates = new WeakMap<object, SheetState>();
   const attachedOptions = { disabled: false };
 
   function checkAdoption(root: Raw.ParentNode, sheet: Sheet): void {
@@ -7199,7 +7247,7 @@ export function createStyles(input: {
     for (const sheet of replacement) values.push(sheet);
   }
 
-  function sheetState(sheet: Sheet): SheetState {
+  function sheetState(sheet: object): SheetState {
     const state = sheetStates.get(sheet);
     if (!state) throw new TypeError("Illegal invocation");
     return state;
@@ -7248,12 +7296,14 @@ export function createStyles(input: {
     }
     appendMedium(medium: string): void {
       const state = mediaListState(this);
+      if (!arguments.length) throw new TypeError("A medium is required");
       const [entry, extra] = parseMediaQuery(`${medium}`).queries;
       if (!entry || extra || state.queries.includes(entry)) return;
       this.mediaText = [...state.queries, entry].join(", ");
     }
     deleteMedium(medium: string): void {
       const state = mediaListState(this);
+      if (!arguments.length) throw new TypeError("A medium is required");
       const [entry, extra] = parseMediaQuery(`${medium}`).queries;
       if (!entry || extra) return;
       if (!state.queries.includes(entry))
@@ -7271,6 +7321,12 @@ export function createStyles(input: {
     constructor(key: symbol) {
       if (key !== styleSheetKey) throw new TypeError("Illegal constructor");
     }
+    get disabled(): boolean {
+      return sheetState(this).disabled ?? false;
+    }
+    set disabled(value: boolean) {
+      sheetState(this).disabled = Boolean(value);
+    }
     get type(): string {
       return "text/css";
     }
@@ -7284,7 +7340,6 @@ export function createStyles(input: {
   }
 
   class CSSStyleSheet extends StyleSheet implements Sheet {
-    disabled = false;
     constructor(options?: {
       baseURL?: string | null;
       disabled?: boolean;
@@ -7302,9 +7357,9 @@ export function createStyles(input: {
         return;
       }
       constructedSheetDocuments.set(this, input.document);
-      this.disabled = Boolean(options?.disabled);
       sheetStates.set(this, {
         rules: [],
+        disabled: Boolean(options?.disabled),
         ...(base === undefined ? {} : { base }),
       });
       const media = options?.media;
@@ -7320,7 +7375,7 @@ export function createStyles(input: {
     }
     get ownerNode(): object | null {
       const owner = sheetState(this).owner;
-      return owner ? input.wrapOwner(owner) : null;
+      return owner && input.isConnected(owner) ? input.wrapOwner(owner) : null;
     }
     get ownerRule(): (ImportRule & RuleParents) | null {
       return sheetState(this).importRule ?? null;
@@ -7482,26 +7537,35 @@ export function createStyles(input: {
         throw new input.DOMException("This stylesheet cannot be replaced", "NotAllowedError");
       replaceSheetContents(this, String(text));
     }
-    async replace(text: string): Promise<this> {
-      const state = sheetState(this);
-      if (arguments.length === 0) throw new TypeError("Stylesheet text is required");
-      if (state.attached || state.modificationDisallowed)
-        throw new input.DOMException("This stylesheet cannot be replaced", "NotAllowedError");
-      const source = String(text);
-      state.modificationDisallowed = true;
-      try {
-        await Promise.resolve();
-        replaceSheetContents(this, source);
-      } finally {
-        state.modificationDisallowed = false;
-      }
-      return this;
+    replace(text: string): Promise<this> {
+      const missing = arguments.length === 0;
+      return new input.Promise((resolve) => resolve(replaceSheet(this, text, missing)));
     }
   }
   Object.defineProperty(CSSStyleSheet.prototype, Symbol.toStringTag, {
     value: "CSSStyleSheet",
     configurable: true,
   });
+
+  async function replaceSheet<Target extends Sheet>(
+    sheet: Target,
+    text: string,
+    missing: boolean,
+  ): Promise<Target> {
+    const state = sheetState(sheet);
+    if (missing) throw new TypeError("Stylesheet text is required");
+    if (state.attached || state.modificationDisallowed)
+      throw new input.DOMException("This stylesheet cannot be replaced", "NotAllowedError");
+    const source = String(text);
+    state.modificationDisallowed = true;
+    try {
+      await Promise.resolve();
+      replaceSheetContents(sheet, source);
+    } finally {
+      state.modificationDisallowed = false;
+    }
+    return sheet;
+  }
 
   function replaceSheetContents(sheet: Sheet, text: string): void {
     const state = sheetState(sheet);

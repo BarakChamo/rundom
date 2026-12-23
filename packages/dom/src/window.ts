@@ -3058,6 +3058,7 @@ function buildWindow(
       objectPrototype: Object.getPrototypeOf(EventTarget.prototype),
       functionPrototype: Object.getPrototypeOf(EventTarget),
       arrayValues: realmArray.prototype.values,
+      Promise: registryPromise,
       document: source,
       ownerDocument: actualOwnerRecord,
       wrapOwner: wrapElement,
@@ -3087,14 +3088,17 @@ function buildWindow(
       track: trackStylesheet,
       resourcesEnabled: options.loadTextResource !== undefined,
       queueInlineLoad: (owner) => {
-        if (!closed)
-          timers.setTimeout(() => {
-            if (!closed)
-              Node.prototype.dispatchEvent.call(
-                wrapElement(owner),
-                events.trusted(new Event("load")),
-              );
-          });
+        if (closed) return;
+        const dispatched = Promise.withResolvers<void>();
+        timers.setTimeout(() => {
+          if (!closed)
+            Node.prototype.dispatchEvent.call(
+              wrapElement(owner),
+              events.trusted(new Event("load")),
+            );
+          dispatched.resolve();
+        });
+        trackResource(dispatched.promise, "load");
       },
       importCompleted: (owner, kind) => {
         if (!closed)
@@ -4947,7 +4951,10 @@ function buildWindow(
     children.forEach(invalidateDocumentBaseIn);
     updateQueryIndices(target, removed, false);
     target.childNodes = children;
-    const sourceChanged = mayBeStyleSource(target) && invalidateStyleSource(target);
+    const sourceChanged =
+      (removed.length !== 0 || children.length !== 0) &&
+      mayBeStyleSource(target) &&
+      invalidateStyleSource(target);
     rangeIndex()?.inserted(target, 0, children.length);
     const destination =
       (exposedTemplateHosts || hasCustomElements || hasAdoptedStylesheets()) && ownerRecord(target);
