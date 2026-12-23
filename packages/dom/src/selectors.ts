@@ -509,7 +509,8 @@ function adaptSelector(
         legacyPseudoElements.has(ident.decode(node.name).toLowerCase()))
     ) {
       const name = ident.decode(node.name).toLowerCase();
-      if (!elementlessPseudos.has(name)) throw new Error(`Unknown pseudo-element ::${name}`);
+      if (!elementlessPseudos.has(name) && !validPseudoSelectorList(source, namespaces))
+        throw new Error(`Unknown pseudo-element ::${name}`);
       item.data = register(() => false);
       return;
     }

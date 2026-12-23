@@ -2796,6 +2796,8 @@ function buildWindow(
   let hasAdditionalDocuments = false;
   let hasClonableShadows = false;
   let hasShadowRoots = false;
+  // Weak, so a removed host and its shadow tree can still be collected.
+  let shadowTrees: WeakRef<Raw.DocumentFragment>[] = [];
   if (!sourceIsXML && !options.detachedDocument) declarativeShadowDocuments.add(source);
   let url = options.url === undefined ? blankURL : new URL(options.url);
   const windowOrigin = options.inheritedOrigin ?? url.origin;
@@ -3065,6 +3067,13 @@ function buildWindow(
       assignedSlot,
       shadowRoot: (node) => shadowRoots.get(node),
       shadowHost: (root) => shadowHosts.get(root),
+      shadowTrees: () => {
+        const live = shadowTrees.flatMap((reference) => reference.deref() ?? []);
+        if (live.length < shadowTrees.length)
+          shadowTrees = shadowTrees.filter((reference) => reference.deref());
+        return live;
+      },
+      hasShadowTrees: () => shadowTrees.length !== 0,
       isConnected: (node) => isDocumentRecord(treeRoot(node, true)),
       styleScope,
       viewport: mediaViewport,
@@ -3911,6 +3920,8 @@ function buildWindow(
     idsChanged = true,
     stylesheetMembershipChanged = true,
     styleChanged = true,
+    // Where a stylesheet owner moved in or out, when that is the only place membership changed.
+    stylesheetParent = undefined as Raw.ParentNode | undefined,
     // What changed, for the change counters; "recorded" when the caller already noted it.
     changed = "everything" as ChangeKind | "everything" | "recorded",
     // True when the caller applied its structure change to the query indices (updateQueryIndices).
@@ -3921,7 +3932,9 @@ function buildWindow(
     revision++;
     if (stylesheetMembershipChanged) {
       stylesheetDiscoveryRevision++;
-      styleBinding?.invalidateSheetMembership();
+      styleBinding?.invalidateSheetMembership(
+        stylesheetParent && hasShadowRoots ? treeRoot(stylesheetParent) : stylesheetParent,
+      );
     }
     if (idsChanged) resetDocumentIds();
     if (namesChanged) {
@@ -4994,6 +5007,7 @@ function buildWindow(
         sourceChanged ||
         removed.some(containsSheetOwner) ||
         children.some(containsSheetOwner),
+      stylesheetParent: target,
       // Cleanup may have repopulated keys before a foreign rename; only resource-free edits preserve them.
       idsChanged: canReenter,
       changed: "structure",
@@ -5122,7 +5136,7 @@ function buildWindow(
     invalidateDocumentBaseIn(node);
     if (mayBeStyleSource(target) && invalidateStyleSource(target)) {
       stylesheetDiscoveryRevision++;
-      styleBinding?.invalidateSheetMembership();
+      styleBinding?.invalidateSheetMembership(treeRoot(target));
     }
     clearParserFormOwners(node);
     clearRemovedModals(node);
@@ -5542,6 +5556,7 @@ function buildWindow(
         sourceChanged ||
         added.some(containsSheetOwner) ||
         removed.some(containsSheetOwner),
+      stylesheetParent: target,
       idsChanged: false,
       changed: "structure",
       queryIndicesKept: true,
@@ -5568,7 +5583,7 @@ function buildWindow(
   }
 
   function removeNodeRecord(node: Raw.ChildNode): void {
-    const formerParent = hasFormLifecycleCallbacks && node.parentNode;
+    const parent = node.parentNode;
     const reactions = hasCustomElements ? customDisconnectReactions([node]) : undefined;
     detachWithRecord(node);
     disconnectResourcesIn(node);
@@ -5576,11 +5591,12 @@ function buildWindow(
       namesChanged: containsDocumentNames(node),
       idsChanged: false,
       stylesheetMembershipChanged: !styleBinding || containsSheetOwner(node),
+      stylesheetParent: parent ?? undefined,
       changed: "structure",
       queryIndicesKept: true,
     });
     reactions?.forEach((react) => react());
-    if (formerParent) refreshCustomFormLifecycle([formerParent, node]);
+    if (hasFormLifecycleCallbacks && parent) refreshCustomFormLifecycle([parent, node]);
   }
 
   function createChildList(node: Node): NodeList<Node> {
@@ -16021,6 +16037,7 @@ function buildWindow(
     const shadow = new ShadowRoot(token, fragment, handle, mode, delegatesFocus);
     shadowHosts.set(fragment, host);
     shadowRoots.set(host, fragment);
+    shadowTrees.push(new WeakRef(fragment));
     computedStyleRevision++;
     if (customStates.get(host) || constructingCustomElements.has(host))
       internalsVisibleShadows.add(fragment);

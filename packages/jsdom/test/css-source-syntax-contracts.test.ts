@@ -106,4 +106,115 @@ describe.each([
     for (const selector of ["#--3", "#\\31 ", ":is(#1)"])
       expect(document.querySelector(selector)).toBeNull();
   });
+
+  it("knows which pseudo-elements take a selector after them", () => {
+    // Given/When/Then: supported pseudo-elements match nothing, and misplaced ones throw.
+    for (const selector of ["::checkmark", "::picker-icon", "::slotted(*)::checkmark"])
+      expect(document.querySelector(selector)).toBeNull();
+    for (const selector of ["::checkmark *", "::checkmark::before", "::unknown"])
+      expect(() => document.querySelector(selector)).toThrow(dom.window.DOMException);
+  });
+
+  it("exposes this Window's interfaces for rules inside @function", () => {
+    // Given: a function with a conditional group.
+    document.querySelector("style")!.textContent =
+      "@function --f() { result: 1px; @media (width > 1px) { result: 2px } }";
+    // When: its children are read.
+    const children: unknown = Reflect.get(document.styleSheets[0]!.cssRules[0]!, "cssRules");
+    const media: unknown = Reflect.get(Object(children), 1);
+    // Then: they are ordinary CSSOM objects.
+    expect(children).toBeInstanceOf(dom.window.CSSRuleList);
+    expect(media).toBeInstanceOf(dom.window.CSSMediaRule);
+    expect(Reflect.get(Object(media), "media")).toBeInstanceOf(dom.window.MediaList);
+  });
+});
+
+describe.each([
+  { name: "RunDOM", Constructor: JSDOM },
+  { name: "jsdom", Constructor: reference.JSDOM },
+])("$name registered custom properties", ({ Constructor }) => {
+  const property = (name: string, initial: string, syntax = "<length>", inherits = false) =>
+    `@property ${name} { syntax: "${syntax}"; inherits: ${inherits}; initial-value: ${initial} }`;
+
+  it("registers @property from a shadow tree while its host is connected", () => {
+    // Given: a computed style read before any registration.
+    const { window: w } = new Constructor("<p style='--n: calc(1px + 1px)'></p>");
+    const { document } = w;
+    const value = (name: string) =>
+      w.getComputedStyle(document.querySelector("p")!).getPropertyValue(name);
+    expect(value("--n")).toBe("calc(1px + 1px)");
+    // When: a closed shadow tree declares the property.
+    const host = document.createElement("div");
+    host.attachShadow({
+      mode: "closed",
+    }).innerHTML = `<style>${property("--n", "0px")}${property("--only", "7px")}</style>`;
+    document.body!.append(host);
+    // Then: the document sees it, only as long as the tree is connected.
+    expect([value("--n"), value("--only")]).toEqual(["2px", "7px"]);
+    host.remove();
+    expect([value("--n"), value("--only")]).toEqual(["calc(1px + 1px)", ""]);
+    document.body!.append(host);
+    expect(value("--only")).toBe("7px");
+    w.close();
+  });
+
+  it("registers a rule inserted into or adopted by a shadow tree", () => {
+    // Given: shadow trees without registrations, already read.
+    const { window: w } = new Constructor("<div></div><section></section>");
+    const { document } = w;
+    const value = (name: string) => w.getComputedStyle(document.body!).getPropertyValue(name);
+    const inserted = document.querySelector("div")!.attachShadow({ mode: "open" });
+    inserted.innerHTML = "<style>b { color: red }</style>";
+    const adopting = document.querySelector("section")!.attachShadow({ mode: "open" });
+    expect([value("--a"), value("--b")]).toEqual(["", ""]);
+    // When/Then: each later edit registers.
+    inserted.styleSheets[0]!.insertRule(property("--a", "3px"));
+    expect(value("--a")).toBe("3px");
+    const sheet = new w.CSSStyleSheet();
+    sheet.replaceSync(property("--b", "4px"));
+    adopting.adoptedStyleSheets = [sheet];
+    expect(value("--b")).toBe("4px");
+    adopting.adoptedStyleSheets = [];
+    expect(value("--b")).toBe("");
+    inserted.append(
+      Object.assign(document.createElement("style"), { textContent: property("--c", "5px") }),
+    );
+    expect(value("--c")).toBe("5px");
+    w.close();
+  });
+
+  it("resolves an initial URL against the base at registration", () => {
+    // Given: a base element that changes after registration.
+    const { window: w } = new Constructor("<base href='https://a.test/first/'>");
+    const { document } = w;
+    w.CSS.registerProperty({
+      name: "--u",
+      syntax: "<url>",
+      inherits: false,
+      initialValue: "url(x.png)",
+    });
+    // When: the base moves.
+    document.querySelector("base")!.setAttribute("href", "https://a.test/second/");
+    // Then: the initial value keeps the first base.
+    expect(w.getComputedStyle(document.body!).getPropertyValue("--u")).toBe(
+      'url("https://a.test/first/x.png")',
+    );
+    w.close();
+  });
+
+  it("inherits a registered value that a large theme block carries", () => {
+    // Given: enough custom properties for the inherited block to be packed.
+    const tokens = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, index) => `--${prefix}${index}: ${index}`).join(";");
+    const { window: w } = new Constructor(
+      `<style>${property("--l", "0px", "<length>", true)}
+      :root { ${tokens("r", 13)} } #p { ${tokens("p", 20)}; --l: 4em }</style>
+      <div id="p"><i></i></div>`,
+    );
+    // When: a descendant reads the registered property.
+    const computed = w.getComputedStyle(w.document.querySelector("i")!);
+    // Then: it is the parent's computed length.
+    expect(computed.getPropertyValue("--l")).toBe("64px");
+    w.close();
+  });
 });

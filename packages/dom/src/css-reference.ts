@@ -816,12 +816,32 @@ export type FunctionRuleData<List> = {
   deleteRule(index: number): void;
 };
 
+// The rules inside an @function body are the reference's own; scripts see them as this Window's.
+const referenceChildInterfaces = [
+  "CSSRuleList",
+  "MediaList",
+  "CSSSupportsRule",
+  "CSSMediaRule",
+  "CSSContainerRule",
+] as const;
+type ReferenceChildInterface = (typeof referenceChildInterfaces)[number] | "CSSRule";
+
+/** Copies every inherited member onto a prototype, so it can inherit from another interface. */
+function ownInheritedMembers(prototype: object): void {
+  let ancestor: object | null = Object.getPrototypeOf(prototype);
+  for (; ancestor && ancestor !== Object.prototype; ancestor = Object.getPrototypeOf(ancestor))
+    for (const key of Reflect.ownKeys(ancestor))
+      if (!Object.hasOwn(prototype, key))
+        Object.defineProperty(prototype, key, Object.getOwnPropertyDescriptor(ancestor, key)!);
+}
+
 /** Binds the descriptor grammar to the owning stylesheet's URL and invalidation callbacks. */
 export function createDescriptorRuleParser(
   baseURL: () => string,
   changed: () => void,
   declarationPrototype: () => object,
   exposeInterface: <T extends Function>(name: string, real: T) => T,
+  rulePrototype: (name: ReferenceChildInterface) => object,
 ) {
   // Interface reads must not initialize the grammar, so the parser loads with the first rule.
   function parseRule(text: string, global: object) {
@@ -928,6 +948,7 @@ export function createDescriptorRuleParser(
           "CSSGroupingRule",
           "CSSConditionRule",
           "CSSSupportsRule",
+          "MediaList",
           "CSSMediaRule",
           "CSSContainerRule",
           "CSSFunctionRule",
@@ -939,6 +960,14 @@ export function createDescriptorRuleParser(
           );
           idl.install(globals, ["Window"]);
         }
+        const child = (name: string): object => Reflect.get(globals, name).prototype;
+        for (const name of referenceChildInterfaces) ownInheritedMembers(child(name));
+        ownInheritedMembers(child("CSSFunctionDeclarations"));
+        for (const name of referenceChildInterfaces) {
+          Reflect.deleteProperty(child(name), "constructor");
+          Object.setPrototypeOf(child(name), rulePrototype(name));
+        }
+        Object.setPrototypeOf(child("CSSFunctionDeclarations"), rulePrototype("CSSRule"));
         exposeInterface("CSSFunctionDeclarations", Reflect.get(globals, "CSSFunctionDeclarations"));
         exposeInterface("CSSFunctionDescriptors", Reflect.get(globals, "CSSFunctionDescriptors"));
       }
