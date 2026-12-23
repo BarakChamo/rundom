@@ -110,6 +110,7 @@ export type SelectorEntry = {
   specificity: number;
   /** Whether the subject can be the host of the shadow tree the selector is used in. */
   host: boolean;
+  /** An id or class of the subject with its ASCII case folded, so it serves quirks mode as well. */
   subjectKey?: string;
   subjectType?: string;
 };
@@ -575,26 +576,27 @@ function selectorCompiler(
 
   /** Tests a `:has()` branch left to right from its anchor. */
   function relativeTest({ units }: ComplexSelector): SelectorTest {
-    const tests = units.map((unit) => compoundTest(unit));
-    function match(
-      anchor: Raw.Element,
-      scope: Raw.Node | undefined,
-      hosted: boolean | undefined,
-      index: number,
-    ): boolean {
-      const combinator = units[index]?.combinator;
-      const matches = (element: Raw.Element): boolean =>
-        !!tests[index]?.(element, scope) &&
-        (index + 1 === units.length || match(element, scope, false, index + 1));
+    return units.reduceRight<SelectorTest | undefined>((rest, unit) => {
+      const test = compoundTest(unit);
+      const matches: SelectorTest = rest
+        ? (element, scope) => test(element, scope) && rest(element, scope)
+        : test;
+      const { combinator } = unit;
       if (combinator === "+" || combinator === "~")
-        return !hosted && someSibling(anchor, 1, combinator === "+", matches);
-      const parent = hosted ? shadowRoots.get(anchor) : anchor;
-      if (!parent) return false;
-      if (combinator === ">")
-        return parent.childNodes.some((child) => tree.isElementNode(child) && matches(child));
-      return combinator === null && someDescendant(parent, matches);
-    }
-    return (element, scope, hosted) => match(element, scope, hosted, 0);
+        return (anchor, scope, hosted) =>
+          !hosted &&
+          someSibling(anchor, 1, combinator === "+", (element) => matches(element, scope));
+      if (combinator !== null && combinator !== ">") return neverMatchesElement;
+      return (anchor, scope, hosted) => {
+        const parent = hosted ? shadowRoots.get(anchor) : anchor;
+        if (!parent) return false;
+        if (combinator === null)
+          return someDescendant(parent, (element) => matches(element, scope));
+        for (const child of parent.childNodes)
+          if (tree.isElementNode(child) && matches(child, scope)) return true;
+        return false;
+      };
+    }, undefined)!;
   }
 
   return { canMatchHost, complexTest, compoundTest, pseudoTest };
@@ -641,7 +643,7 @@ export function compileReferenceSelectors(
         match: complexTest(selector),
         specificity,
         host: canMatchHost(compound),
-        ...(!environment.quirks && subjectKeys(compound)),
+        ...subjectKeys(compound),
       };
     const origin = complexTest({
       ...selector,
@@ -694,8 +696,8 @@ function subjectKeys(
   const [className] = named("class");
   return {
     ...(id !== undefined
-      ? { subjectKey: `#${id}` }
-      : className !== undefined && { subjectKey: `.${className}` }),
+      ? { subjectKey: `#${asciiFold(id)}` }
+      : className !== undefined && { subjectKey: `.${asciiFold(className)}` }),
     ...(type?.kind === "type" && !type.universal && { subjectType: type.value.toLowerCase() }),
   };
 }
@@ -737,9 +739,9 @@ export function compileDirectSelectors(
       match,
       specificity,
       host: false,
-      // The subject index keys ids and classes by exact case.
-      ...(!environment.quirks &&
-        (id ? { subjectKey: `#${id.name}` } : className && { subjectKey: `.${className.name}` })),
+      ...(id
+        ? { subjectKey: `#${asciiFold(id.name)}` }
+        : className && { subjectKey: `.${asciiFold(className.name)}` }),
       ...(type && { subjectType: type.name.toLowerCase() }),
     });
   }

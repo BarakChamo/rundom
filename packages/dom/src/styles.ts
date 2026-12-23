@@ -95,7 +95,7 @@ import {
   type SelectorEnvironment,
 } from "./selector-matcher.js";
 import { parseCanonicalSelector } from "./selector-parser.js";
-import { compileSimpleSubject, type StatePseudos } from "./selectors.js";
+import { asciiFold, compileSimpleSubject, type StatePseudos } from "./selectors.js";
 import { focusPseudos, treePseudos } from "./query-index.js";
 import { shadowHosts } from "./shadow-trees.js";
 import { elementLocalName, xmlSpecial } from "./xml.js";
@@ -739,7 +739,7 @@ function rollbackRemoves(
 ): boolean {
   if (candidate === rollback) return true;
   const keyword = rollback.value.toLowerCase();
-  if (keyword === "revert") return candidate.context >= 0;
+  if (keyword === "revert") return candidate.context > -1;
   if (keyword === "revert-rule")
     return rollback.block !== undefined && candidate.block === rollback.block;
   if (candidate.context < 0) return false;
@@ -4897,7 +4897,7 @@ function parseRuleSelection({
         {
           match: simple,
           host: false,
-          subjectKey: source,
+          subjectKey: asciiFold(source),
           specificity: specificityScore(source.startsWith("#") ? [1, 0, 0] : [0, 1, 0]),
         },
       ],
@@ -8303,35 +8303,38 @@ export function createStyles(input: {
   ): RuleSelection {
     const source = rule.selection.current;
     const isNested = source.containsNesting === true;
-    // Only id and class selectors match differently in a quirks-mode document.
-    const folded = quirks && /[#.]/.test(source.text);
-    if (!isNested && !folded) return source;
+    if (!isNested && !quirks) return source;
     const previous = selectionBindings.get(rule);
     if (
       previous?.source === source &&
       previous.parent === parent &&
       previous.scoped === scoped &&
-      previous.quirks === folded
+      previous.quirks === quirks
     )
       return previous.bound;
+    // Only id and class selectors match differently in a quirks-mode document.
+    const folded = quirks && /[#.]/.test(source.text);
     const { selectors, namespaces } = source.syntax ?? {};
     const environment = selectorEnvironment(namespaces, folded);
     const bound: RuleSelection = {
       ...source,
-      entries: selectors
-        ? compileReferenceSelectors(
-            isNested ? absoluteSelectors(selectors, scoped) : selectors,
-            environment,
-            parent?.entries,
-          )
-        : (compileDirectSelectors(
-            parseCanonicalSelector(source.text)?.selector.list ?? [],
-            environment,
-          ) ?? []),
+      entries:
+        !isNested && !folded
+          ? source.entries
+          : selectors
+            ? compileReferenceSelectors(
+                isNested ? absoluteSelectors(selectors, scoped) : selectors,
+                environment,
+                parent?.entries,
+              )
+            : (compileDirectSelectors(
+                parseCanonicalSelector(source.text)?.selector.list ?? [],
+                environment,
+              ) ?? []),
       treeDependent: source.treeDependent && parent?.treeDependent !== false,
       focusDependent: source.focusDependent && parent?.focusDependent !== false,
     };
-    selectionBindings.set(rule, { source, parent, scoped, quirks: folded, bound });
+    selectionBindings.set(rule, { source, parent, scoped, quirks, bound });
     return bound;
   }
 
@@ -9552,7 +9555,6 @@ export function createStyles(input: {
     pseudo?: string,
   ): PublicDeclaration {
     let reusableEligible = proof !== undefined;
-    // The subject index keys ids and classes by exact case, so quirks mode matches every rule.
     const quirks = input.quirks(node);
     // Set once a focus-dependent selector is a candidate anywhere along the computed path.
     let focusRevision: number | undefined;
@@ -9782,15 +9784,16 @@ export function createStyles(input: {
         const keys = new Set([`|${(subjectTypeName ??= elementLocalName(element).toLowerCase())}`]);
         for (const attr of element.attrs) {
           if (attr.namespace) continue;
-          if (attr.name === "id") keys.add(`#${attr.value}`);
+          if (attr.name === "id") keys.add(`#${asciiFold(attr.value)}`);
           if (attr.name === "class")
-            for (const name of attr.value.split(/[\t\n\f\r ]+/)) if (name) keys.add(`.${name}`);
+            for (const name of asciiFold(attr.value).split(/[\t\n\f\r ]+/))
+              if (name) keys.add(`.${name}`);
         }
         subjectKeys = keys;
         return keys;
       }
       function candidates(rules: Rule[], sheet: Sheet): Rule[] {
-        if (activePseudo || quirks || !privateSheet(sheet)) return rules;
+        if (activePseudo || !privateSheet(sheet)) return rules;
         const index = cascadeSubjectIndex(rules, cascadeRuleIndexes, identityRule);
         return index ? indexedSubjects(index, elementSubjectKeys()) : rules;
       }
@@ -10178,7 +10181,7 @@ export function createStyles(input: {
         // Only private, individually anchored sheets can be omitted; unindexed
         // groups keep their exact place in document order.
         const index =
-          !activePseudo && !hostContext && !outerPart && !didAdoptStylesheets && !quirks
+          !activePseudo && !hostContext && !outerPart && !didAdoptStylesheets
             ? cascadeSubjectIndex(
                 records,
                 cascadeSheetIndexes,

@@ -440,11 +440,22 @@ export function idTest(value: string, quirks: boolean): Predicate {
   };
 }
 
+// A cascade tests many rules against one element in a row.
+let lastClass = "";
+let lastFoldedClass = "";
+function foldedClass(value: string): string {
+  if (value !== lastClass) {
+    lastClass = value;
+    lastFoldedClass = asciiFold(value);
+  }
+  return lastFoldedClass;
+}
+
 /** Tests an element's class tokens; quirks mode folds their ASCII case. */
 export function classTest(value: string, quirks: boolean): Predicate {
   if (!quirks) return (element) => hasClass(element, value);
   const folded = asciiFold(value);
-  return (element) => hasClassToken(asciiFold(attribute(element, "class") ?? ""), folded);
+  return (element) => hasClassToken(foldedClass(attribute(element, "class") ?? ""), folded);
 }
 
 /** What a directly parsed selector reads besides the tree. */
