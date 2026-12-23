@@ -145,12 +145,10 @@ describe("ElementInternals custom states", () => {
         ":state(foo bar)",
         ":state(name=value)",
       ])
-        expect(() => element.matches(selector), selector).toThrow(
-          /state|selector|identifier|Unexpected/iu,
-        );
+        expect(() => element.matches(selector), selector).toThrow(/selector/iu);
       // Then: invalid forgiving branches are discarded without weakening strict :not().
       expect(element.matches(":is(:state(), state-fixture)")).toBe(true);
-      expect(() => element.matches(":not(:state())")).toThrow(/identifier|state/iu);
+      expect(() => element.matches(":not(:state())")).toThrow(/selector/iu);
       expect(w.CSS.supports("selector(:state(foo))")).toBe(true);
       w.document.head?.insertAdjacentHTML(
         "beforeend",

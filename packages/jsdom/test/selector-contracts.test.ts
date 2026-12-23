@@ -24,7 +24,7 @@ describe("Selector contracts", () => {
       expect(window.getComputedStyle(p).color).toBe("rgb(0, 128, 0)");
       p.className = "";
       expect(p.matches(":is(,.ok,:unknown)")).toBe(false);
-      expect(() => p.matches(":not(.ok,:unknown)")).toThrow("Unknown pseudo-class");
+      expect(() => p.matches(":not(.ok,:unknown)")).toThrow("Invalid selector");
     } finally {
       window.close();
     }
@@ -38,7 +38,7 @@ describe("Selector contracts", () => {
       // When/Then: a valid sibling branch survives while invalid branches never match.
       expect(main.matches(":has(:is(:has(*),.ok))")).toBe(true);
       expect(main.matches(":has(:where(:has(*)))")).toBe(false);
-      expect(() => main.matches(":has(:has(*))")).toThrow("Nested :has()");
+      expect(() => main.matches(":has(:has(*))")).toThrow("Invalid selector");
     } finally {
       window.close();
     }

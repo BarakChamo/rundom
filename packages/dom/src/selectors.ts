@@ -1,14 +1,5 @@
-// Adapts CSS selectors to the raw DOM tree without going through public getters.
-import { createRequire } from "node:module";
+// Compiles directly parsed selectors, and the commonest whole selectors, to predicates over raw nodes.
 import { defaultTreeAdapter as tree, html, type DefaultTreeAdapterTypes as Raw } from "parse5";
-import {
-  normalizeSelector,
-  parseSelectorList,
-  customStateIdentifier,
-  validSelectorCompounds,
-  purePseudoSelector,
-} from "./selector-syntax.js";
-import { validPseudoSelectorList } from "./css-reference.js";
 import {
   parseDirectSelector,
   type DirectComplex,
@@ -17,56 +8,18 @@ import {
 } from "./selector-parser.js";
 import { withSignatureFilter } from "./selector-signature.js";
 import { checkedness, inputType, isInput } from "./input-state.js";
-import { hasCustomState } from "./custom-state.js";
 import { elementLocalName, xmlSpecial } from "./xml.js";
 import { positionOf } from "./child-position.js";
 import type { ChangeDependency } from "./change-epochs.js";
-import type { Options } from "css-select";
-import type { CssNode } from "css-tree";
 
-const require = createRequire(import.meta.url);
-type Adapter = NonNullable<Options<Raw.Node, Raw.Element>["adapter"]>;
-
-const legacyPseudoElements = new Set(["before", "after", "first-line", "first-letter"]);
-const elementlessPseudos = new Set([
-  ...legacyPseudoElements,
-  "selection",
-  "target-text",
-  "grammar-error",
-  "spelling-error",
-  "highlight",
-  "marker",
-  "placeholder",
-  "backdrop",
-  "file-selector-button",
-  "details-content",
-  "part",
-  "slotted",
-  "cue",
-  "cue-region",
-  "view-transition",
-  "view-transition-group",
-  "view-transition-group-children",
-  "view-transition-image-pair",
-  "view-transition-new",
-  "view-transition-old",
-]);
-
-function parent(node: Raw.Node): Raw.ParentNode | null {
-  return "parentNode" in node ? node.parentNode : null;
-}
-
-function children(node: Raw.Node): Raw.ChildNode[] {
-  return "childNodes" in node ? node.childNodes : [];
-}
+type Predicate = (element: Raw.Element) => boolean;
+/** Live element states by pseudo-class name; `:local-link()` also passes its depth. */
+export type StatePseudos = Record<string, (element: Raw.Element, level?: number) => boolean>;
 
 function attribute(node: Raw.Element, name: string): string | undefined {
   for (const attr of node.attrs) if (!attr.namespace && attr.name === name) return attr.value;
   return undefined;
 }
-
-const asciiLowercase = (text: string): string =>
-  text.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
 
 function isClassSeparator(code: number): boolean {
   return code === 32 || code === 9 || code === 10 || code === 12 || code === 13;
@@ -91,666 +44,6 @@ export function hasClassToken(text: string, name: string): boolean {
       return true;
   }
   return false;
-}
-
-const adapter: Adapter = {
-  isTag: tree.isElementNode,
-  getChildren: children,
-  getName: elementLocalName,
-  getParent: parent,
-  getSiblings(node) {
-    const owner = parent(node);
-    return owner ? children(owner) : [node];
-  },
-  getAttributeValue: attribute,
-  hasAttrib: (node, name) => attribute(node, name) !== undefined,
-  getText(node) {
-    const parts: string[] = [];
-    const stack: Raw.Node[] = [node];
-    // Each tree edge is visited once.
-    while (stack.length) {
-      const child = stack.pop();
-      if (!child) break;
-      if (tree.isTextNode(child)) parts.push(child.value);
-      else {
-        const descendants = children(child);
-        for (let index = descendants.length - 1; index >= 0; index--) {
-          const descendant = descendants[index];
-          if (descendant) stack.push(descendant);
-        }
-      }
-    }
-    return parts.join("");
-  },
-  removeSubsets(nodes) {
-    const unique = new Set(nodes);
-    return [...unique].filter((node) => {
-      for (let owner = parent(node); owner; owner = parent(owner)) {
-        if (unique.has(owner)) return false;
-      }
-      return true;
-    });
-  },
-};
-
-function liveStateSelector(selector: string): { source: string; names?: Map<string, string> } {
-  if (
-    !selector.includes("\\") &&
-    !/:(?:checked|enabled|disabled|link|any-link|visited|required|optional|read-write|read-only)\b/i.test(
-      selector,
-    )
-  )
-    return { source: selector };
-  const names = new Map<string, string>();
-  const { parse, walk, generate, ident }: typeof import("css-tree") =
-    require("./css-runtime.cjs").cssTree;
-  const decodedSource = ident.decode(selector);
-  const ast = parse(selector, { context: "selectorList" });
-  walk(ast, {
-    visit: "PseudoClassSelector",
-    enter(node) {
-      const name = ident.decode(node.name).replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-      if (
-        ![
-          "checked",
-          "enabled",
-          "disabled",
-          "link",
-          "any-link",
-          "visited",
-          "required",
-          "optional",
-          "read-write",
-          "read-only",
-        ].includes(name)
-      )
-        return;
-      let alias = names.get(name) ?? `run-dom-${name}`;
-      while (decodedSource.includes(alias)) alias += "-";
-      names.set(name, alias);
-      node.name = alias;
-    },
-  });
-  return { source: names.size ? generate(ast) : selector, names };
-}
-
-// The selector compiled against this adapter is a single attribute selector.
-const attributeValueAdapter: NonNullable<Options<string, string>["adapter"]> = {
-  isTag: (value): value is string => typeof value === "string",
-  getAttributeValue: (value) => value,
-  getChildren: () => [],
-  getName: () => "",
-  getParent: () => null,
-  getSiblings: (value) => [value],
-  getText: () => "",
-  hasAttrib: () => true,
-  removeSubsets: (values) => values,
-};
-
-function namespacedAttributeMatcher(
-  name: string,
-  selector: string,
-  isXML: boolean,
-  namespace?: string,
-) {
-  const { compile }: typeof import("css-select") = require("./css-runtime.cjs").cssSelect;
-  const exact = compile(selector, { adapter: attributeValueAdapter, xmlMode: true });
-  const html = isXML
-    ? exact
-    : compile(selector, { adapter: attributeValueAdapter, xmlMode: false });
-  return (element: Raw.Element) =>
-    element.attrs.some((attribute) => {
-      if (
-        attribute.name !== name ||
-        (namespace !== undefined && (attribute.namespace ?? "") !== namespace)
-      )
-        return false;
-      const match =
-        attribute.namespace || element.namespaceURI !== "http://www.w3.org/1999/xhtml"
-          ? exact
-          : html;
-      return match(attribute.value);
-    });
-}
-
-function bareAttributeMatcher(name: string, selector: string, isXML: boolean) {
-  const exact = namespacedAttributeMatcher(name, selector, true, "");
-  const lower = name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-  const html = isXML ? exact : namespacedAttributeMatcher(lower, selector, false, "");
-  return (element: Raw.Element) =>
-    (element.namespaceURI === "http://www.w3.org/1999/xhtml" ? html : exact)(element);
-}
-
-const qualifiedSelectorName = /^((?:\\.|[^\\|])+)[|](.+)$/;
-
-function hasUndeclaredNamespace(selector: import("css-tree").CssNode): boolean {
-  const { walk }: typeof import("css-tree") = require("./css-runtime.cjs").cssTree;
-  let invalid = false;
-  walk(selector, function (node) {
-    const name =
-      node.type === "TypeSelector"
-        ? node.name
-        : node.type === "AttributeSelector"
-          ? node.name.name
-          : undefined;
-    if (!name || name.startsWith("|") || name.startsWith("*|")) return;
-    // A literal namespace separator follows an even number of escape characters.
-    if (/(?:^|[^\\])(?:\\\\)*\|/.test(name)) {
-      invalid = true;
-      return this.break;
-    }
-  });
-  return invalid;
-}
-
-const typedSiblingPseudos = new Set([
-  "first-of-type",
-  "last-of-type",
-  "only-of-type",
-  "nth-of-type",
-  "nth-last-of-type",
-]);
-
-// The adapter is used only for standalone typed sibling predicates. Type selectors
-// in the rest of the query still compare the local name through the normal adapter.
-const typedSiblingAdapter: Adapter = {
-  ...adapter,
-  getName: (node) => `${node.namespaceURI}\0${elementLocalName(node)}`,
-};
-
-function typedSiblingMatcher(selector: string) {
-  const { compile }: typeof import("css-select") = require("./css-runtime.cjs").cssSelect;
-  return compile(selector, { adapter: typedSiblingAdapter, cacheResults: false });
-}
-
-function relationalMatcher(
-  selectors: string[],
-  input: Parameters<typeof compileSelector>[0],
-): (element: Raw.Element) => boolean {
-  let anchor: Raw.Element | undefined;
-  let alias = "run-dom-relative-anchor";
-  while (input.selector.includes(alias) || Object.hasOwn(input.statePseudos, alias)) alias += "-";
-  const matches = compileSelector({
-    ...input,
-    selector: selectors.map((selector) => `*|*:${alias} ${selector}`).join(","),
-    statePseudos: { ...input.statePseudos, [alias]: (element) => element === anchor },
-  });
-  const siblings = selectors.some((selector) => /^[\t\n\f\r ]*[+~]/.test(selector));
-  return (element) => {
-    const previous = anchor;
-    anchor = element;
-    try {
-      // A relative path can reach descendants or following siblings and their
-      // descendants. The explicit anchor excludes unrelated nodes in this tree.
-      const roots: Raw.Node[] = [...children(element)];
-      const owner = siblings && parent(element);
-      if (owner) roots.push(...children(owner).slice(children(owner).indexOf(element) + 1));
-      const pending = roots.reverse();
-      while (pending.length) {
-        const candidate = pending.pop();
-        if (!candidate) break;
-        if (tree.isElementNode(candidate) && matches(candidate)) return true;
-        const descendants = children(candidate);
-        for (let index = descendants.length - 1; index >= 0; index--) {
-          const descendant = descendants[index];
-          if (descendant) pending.push(descendant);
-        }
-      }
-      return false;
-    } finally {
-      anchor = previous;
-    }
-  };
-}
-
-function adaptSelector(
-  source: string,
-  {
-    isXML,
-    strictSyntax,
-    namespaces,
-    scope,
-    quirks,
-  }: {
-    isXML: boolean;
-    strictSyntax?: boolean;
-    namespaces?: ReadonlyMap<string, string> | undefined;
-    scope?: Raw.Node;
-    quirks?: boolean;
-  },
-  pseudos: Record<string, (element: Raw.Element, level?: number) => boolean>,
-): string {
-  if (
-    /::(?:highlight|selection|grammar-error|spelling-error|target-text)\b/i.test(source) &&
-    !validPseudoSelectorList(source, namespaces)
-  )
-    throw new SyntaxError("Invalid pseudo-element selector");
-  const hasNamespaceSyntax = source.includes("|");
-  const defaultNamespace = namespaces?.get("");
-  const { parse, walk, generate, ident }: typeof import("css-tree") =
-    require("./css-runtime.cjs").cssTree;
-  const ast = strictSyntax ? parse(source, { context: "selectorList" }) : parseSelectorList(source);
-  if (ast.type !== "SelectorList" || ast.children.isEmpty) throw new Error("Empty selector");
-  walk(ast, {
-    enter(
-      node: import("css-tree").CssNode,
-      item: import("css-tree").ListItem<import("css-tree").CssNode>,
-    ) {
-      if (node.type === "Selector" && !validSelectorCompounds(node))
-        throw new Error("Invalid compound selector");
-      if (node.type === "NestingSelector")
-        item.data = { type: "PseudoClassSelector", name: "scope", children: null };
-    },
-  });
-  const decodedSource = ident.decode(source).toLowerCase();
-  let nextAlias = 0;
-  function register(predicate: (element: Raw.Element) => boolean) {
-    let name: string;
-    do {
-      name = `run-dom-namespace-${nextAlias++}`;
-    } while (decodedSource.includes(name) || Object.hasOwn(pseudos, name));
-    pseudos[name] = predicate;
-    return { type: "PseudoClassSelector" as const, name, children: null };
-  }
-  function localName(name: string): string {
-    const decoded = ident.decode(name);
-    return isXML ? decoded : decoded.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-  }
-  let relationalDepth = 0;
-  if (!strictSyntax)
-    walk(ast, {
-      enter(node: import("css-tree").CssNode) {
-        if (node.type === "PseudoClassSelector" && ident.decode(node.name).toLowerCase() === "has")
-          relationalDepth++;
-      },
-      leave(
-        node: import("css-tree").CssNode,
-        item: import("css-tree").ListItem<import("css-tree").CssNode>,
-      ) {
-        if (node.type !== "PseudoClassSelector") return;
-        const name = ident.decode(node.name).toLowerCase();
-        if (name === "has") {
-          relationalDepth--;
-          return;
-        }
-        if (name !== "is" && name !== "where") return;
-        const list = node.children?.first;
-        if (list?.type !== "SelectorList") {
-          if (node.children?.isEmpty) item.data = register(() => false);
-          return;
-        }
-        list.children.forEach((branch, branchItem) => {
-          let invalid = false;
-          walk(branch, (part) => {
-            if (
-              part.type === "PseudoElementSelector" ||
-              (part.type === "PseudoClassSelector" &&
-                (legacyPseudoElements.has(ident.decode(part.name).toLowerCase()) ||
-                  (relationalDepth > 0 && ident.decode(part.name).toLowerCase() === "has")))
-            )
-              invalid = true;
-          });
-          if (!invalid) {
-            const selector = generate(branch);
-            if (selector.includes(":")) {
-              try {
-                compileSelector({
-                  selector,
-                  isXML,
-                  namespaces,
-                  statePseudos: pseudos,
-                  ...(scope ? { scope } : {}),
-                });
-              } catch (error) {
-                if (!(error instanceof globalThis.DOMException) || error.name !== "SyntaxError")
-                  throw error;
-                invalid = true;
-              }
-            }
-          }
-          if (invalid) list.children.remove(branchItem);
-        });
-        if (list.children.isEmpty) item.data = register(() => false);
-      },
-    });
-  walk(ast, {
-    visit: "PseudoClassSelector",
-    enter(node, item) {
-      if (ident.decode(node.name).toLowerCase() !== "state") return;
-      const name = customStateIdentifier(node);
-      item.data = register((element) => hasCustomState(element, name));
-    },
-  });
-  // Quirks mode matches ids and class names ASCII case-insensitively against the null-namespace
-  // attribute, as jsdom does; attribute selectors keep their own case rules.
-  if (quirks)
-    walk(ast, {
-      enter(
-        node: import("css-tree").CssNode,
-        item: import("css-tree").ListItem<import("css-tree").CssNode>,
-      ) {
-        if (node.type !== "IdSelector" && node.type !== "ClassSelector") return;
-        const name = asciiLowercase(ident.decode(node.name));
-        item.data =
-          node.type === "IdSelector"
-            ? register((element) => {
-                const id = attribute(element, "id");
-                return id !== undefined && asciiLowercase(id) === name;
-              })
-            : register((element) => {
-                const text = attribute(element, "class");
-                return text !== undefined && hasClassToken(asciiLowercase(text), name);
-              });
-      },
-    });
-  if (defaultNamespace !== undefined) {
-    const implicitType = register((element) => element.namespaceURI === defaultNamespace);
-    const functions: string[] = [];
-    walk(ast, {
-      enter(node: import("css-tree").CssNode) {
-        if (node.type === "PseudoClassSelector") {
-          functions.push(ident.decode(node.name).toLowerCase());
-          return;
-        }
-        if (node.type !== "Selector") return;
-        const parent = functions.at(-1);
-        // The subject of these selector arguments ignores an implied universal namespace.
-        const exemptSubject = parent === "is" || parent === "where" || parent === "not";
-        const lastCombinator = exemptSubject
-          ? node.children.toArray().findLast((part) => part.type === "Combinator")
-          : undefined;
-        let first = true;
-        let inSubject = exemptSubject && !lastCombinator;
-        node.children.forEach((part, item) => {
-          if (part.type === "Combinator") {
-            first = true;
-            if (part === lastCombinator) inSubject = true;
-            return;
-          }
-          if (first && !inSubject && part.type !== "TypeSelector") {
-            node.children.insertData(implicitType, item);
-          }
-          first = false;
-        });
-      },
-      leave(node: import("css-tree").CssNode) {
-        if (node.type === "PseudoClassSelector") functions.pop();
-      },
-    });
-  }
-  walk(ast, (node, item) => {
-    if (
-      node.type === "PseudoClassSelector" &&
-      /^nth-(?:last-)?(?:child|of-type)$/i.test(node.name)
-    ) {
-      const nth = node.children?.first;
-      if (
-        nth?.type === "Nth" &&
-        nth.selector === null &&
-        nth.nth.type === "AnPlusB" &&
-        Number(nth.nth.a) === 1 &&
-        Number(nth.nth.b ?? 0) <= 1
-      ) {
-        item.data = register(() => true);
-        return;
-      }
-    }
-    if (node.type === "IdSelector" || node.type === "ClassSelector") {
-      const name = ident.decode(node.name);
-      if (node.type === "IdSelector")
-        item.data = register((element) => attribute(element, "id") === name);
-      else if (/[\t\n\f\r ]/.test(name)) item.data = register(() => false);
-      else item.data = register((element) => hasClass(element, name));
-      return;
-    }
-    if (
-      node.type === "PseudoElementSelector" ||
-      (node.type === "PseudoClassSelector" &&
-        legacyPseudoElements.has(ident.decode(node.name).toLowerCase()))
-    ) {
-      const name = ident.decode(node.name).toLowerCase();
-      if (!elementlessPseudos.has(name)) throw new Error(`Unknown pseudo-element ::${name}`);
-      item.data = register(() => false);
-      return;
-    }
-    if (
-      node.type === "AttributeSelector" &&
-      node.matcher === "~=" &&
-      node.value &&
-      ((node.value.type === "String" && !node.value.value) ||
-        (node.value.type === "Identifier" && !node.value.name))
-    ) {
-      item.data = register(() => false);
-      return;
-    }
-    if (node.type === "PseudoClassSelector") {
-      const name = ident.decode(node.name).toLowerCase();
-      if (name === "local-link") {
-        const text = node.children
-          ? generate(node)
-              .slice(generate(node).indexOf("(") + 1, -1)
-              .trim()
-          : undefined;
-        if (text !== undefined && !/^\+?\d+$/.test(text))
-          throw new SyntaxError("Invalid local link depth");
-        const level = text === undefined ? undefined : Number(text);
-        item.data = register((element) => pseudos["local-link"]?.(element, level) === true);
-        return;
-      }
-      if (name === "has") {
-        const list = node.children?.first;
-        if (list?.type !== "SelectorList" || list.children.isEmpty)
-          throw new Error("Invalid :has() relative selector list");
-        walk(list, (part) => {
-          if (
-            part.type === "PseudoClassSelector" &&
-            ident.decode(part.name).toLowerCase() === "has"
-          )
-            throw new Error("Nested :has() is not allowed");
-        });
-        item.data = register(
-          relationalMatcher(
-            list.children.toArray().map((part) => generate(part)),
-            {
-              selector: source,
-              isXML,
-              ...(strictSyntax === undefined ? {} : { strictSyntax }),
-              namespaces,
-              statePseudos: pseudos,
-              ...(scope ? { scope } : {}),
-            },
-          ),
-        );
-        return;
-      }
-      if (name === "host" || name === "host-context") {
-        item.data = register(() => false);
-        return;
-      }
-      if (name === "heading") {
-        if (node.children === null) {
-          item.data = register(pseudos["run-dom-heading"] ?? (() => false));
-        } else {
-          const argument = node.children
-            .toArray()
-            .map((part) => generate(part))
-            .join("")
-            .replace(/\/\*[\s\S]*?\*\//g, " ");
-          if (
-            !/^[\t\n\f\r ]*[+-]?\d+[\t\n\f\r ]*(?:,[\t\n\f\r ]*[+-]?\d+[\t\n\f\r ]*)*$/.test(
-              argument,
-            )
-          )
-            throw new Error("Invalid :heading() integer list");
-          const predicates = argument
-            .split(",")
-            .map((level) => pseudos[`run-dom-heading-${Number(level)}`])
-            .filter((predicate) => predicate !== undefined);
-          item.data = register((element) => predicates.some((predicate) => predicate(element)));
-        }
-        return;
-      }
-      if (name === "dir") {
-        const argumentsList = node.children?.toArray();
-        const argument = argumentsList?.[0];
-        if (argumentsList?.length !== 1 || argument?.type !== "Identifier")
-          throw new Error("Invalid :dir() identifier");
-        const direction = ident.decode(argument.name).toLowerCase();
-        const predicate =
-          direction === "ltr" || direction === "rtl"
-            ? pseudos[`run-dom-direction-${direction}`]
-            : undefined;
-        item.data = register(predicate ?? (() => false));
-        return;
-      }
-    }
-    if (
-      node.type === "PseudoClassSelector" &&
-      typedSiblingPseudos.has(ident.decode(node.name).toLowerCase())
-    ) {
-      item.data = register(typedSiblingMatcher(generate(node)));
-      return;
-    }
-    if (node.type === "PseudoClassSelector" && ident.decode(node.name).toLowerCase() === "lang") {
-      const { compile }: typeof import("css-select") = require("./css-runtime.cjs").cssSelect;
-      item.data = register(
-        compile(generate(node), {
-          adapter: {
-            ...adapter,
-            getAttributeValue(element, name) {
-              if (name !== "xml:lang") return attribute(element, name);
-              return isXML
-                ? element.attrs.find(
-                    (attr) =>
-                      attr.namespace === "http://www.w3.org/XML/1998/namespace" &&
-                      attr.name === "lang",
-                  )?.value
-                : undefined;
-            },
-          },
-          xmlMode: isXML,
-          cacheResults: false,
-        }),
-      );
-      return;
-    }
-    if (node.type === "TypeSelector") {
-      if (node.name.startsWith("*|")) {
-        node.name = node.name.slice(2);
-      } else if (node.name.startsWith("|")) {
-        const name = localName(node.name.slice(1));
-        item.data = register(
-          (element) => !element.namespaceURI && (node.name === "|*" || element.tagName === name),
-        );
-      } else if (namespaces) {
-        const qualified = qualifiedSelectorName.exec(node.name);
-        const prefix = qualified?.[1];
-        const local = qualified?.[2] ?? node.name;
-        const uri = prefix === undefined ? defaultNamespace : namespaces.get(ident.decode(prefix));
-        if (uri !== undefined) {
-          const name =
-            uri === "http://www.w3.org/1999/xhtml" ? localName(local) : ident.decode(local);
-          item.data = register(
-            (element) =>
-              element.namespaceURI === uri && (local === "*" || elementLocalName(element) === name),
-          );
-        }
-      }
-      if (item.data === node && !node.name.includes("|")) {
-        const name = ident.decode(node.name);
-        if (name === "*" && node.name !== "*") {
-          item.data = register((element) => elementLocalName(element) === name);
-        } else if (!isXML && /[A-Z\u0080-\uffff]/.test(name)) {
-          const lower = name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-          item.data = register(
-            (element) =>
-              elementLocalName(element) ===
-              (element.namespaceURI === "http://www.w3.org/1999/xhtml" ? lower : name),
-          );
-        }
-      }
-    } else if (node.type === "AttributeSelector") {
-      if (node.name.name.startsWith("|")) {
-        node.name.name = node.name.name.slice(1);
-      } else if (node.name.name.startsWith("*|")) {
-        node.name.name = node.name.name.slice(2);
-        const name = localName(node.name.name);
-        const matches =
-          node.matcher === null
-            ? (element: Raw.Element) => element.attrs.some((attribute) => attribute.name === name)
-            : namespacedAttributeMatcher(name, generate(node), isXML);
-        item.data = register(matches);
-      } else if (namespaces) {
-        const qualified = qualifiedSelectorName.exec(node.name.name);
-        const prefix = qualified?.[1];
-        const local = qualified?.[2];
-        const uri = prefix === undefined ? undefined : namespaces.get(ident.decode(prefix));
-        if (uri !== undefined && local !== undefined) {
-          node.name.name = local;
-          const name = ident.decode(local);
-          const matches =
-            node.matcher === null
-              ? (element: Raw.Element) =>
-                  element.attrs.some(
-                    (attribute) => attribute.name === name && attribute.namespace === uri,
-                  )
-              : namespacedAttributeMatcher(name, generate(node), isXML, uri);
-          item.data = register(matches);
-        }
-      }
-      if (item.data === node && !node.name.name.includes("|")) {
-        const name = ident.decode(node.name.name);
-        const mixed = !isXML && /[A-Z\u0080-\uffff]/.test(name);
-        if (
-          mixed ||
-          node.matcher === "~=" ||
-          node.flags ||
-          (!isXML && htmlInsensitiveValues.has(name))
-        ) {
-          const expected =
-            node.value?.type === "Identifier"
-              ? ident.decode(node.value.name)
-              : (node.value?.value ?? "");
-          const test = compileAttributeTest(name, node.matcher, expected, node.flags, isXML);
-          if (test) item.data = register(test);
-          else if (mixed) item.data = register(bareAttributeMatcher(name, generate(node), isXML));
-        }
-      }
-    }
-  });
-  function serializeSelector(): string {
-    walk(ast, {
-      visit: "PseudoClassSelector",
-      leave(node) {
-        const nth = node.children?.first;
-        if (nth?.type !== "Nth" || !nth.selector || !node.children) return;
-        // css-select's nth-of boundary requires whitespace that css-tree may omit before a colon.
-        const argument = `${generate(nth.nth)} of ${generate(nth.selector)}`;
-        node.children.clear();
-        node.children.appendData({ type: "Raw", value: argument });
-      },
-    });
-    return generate(ast);
-  }
-  if (!hasNamespaceSyntax || strictSyntax) return serializeSelector();
-  // Process nested forgiving lists first so invalidity reaches only the nearest valid boundary.
-  walk(ast, {
-    visit: "PseudoClassSelector",
-    leave(node, item) {
-      const name = ident.decode(node.name).toLowerCase();
-      if (name !== "is" && name !== "where") return;
-      const list = node.children?.first;
-      if (list?.type !== "SelectorList") return;
-      list.children.forEach((branch, branchItem) => {
-        if (!hasUndeclaredNamespace(branch)) return;
-        list.children.remove(branchItem);
-      });
-      if (list.children.isEmpty) {
-        item.data = register(() => false);
-      }
-    },
-  });
-  return serializeSelector();
 }
 
 type SimpleBranch = { tag: string } | { role: string };
@@ -805,14 +98,15 @@ export function simpleTypeMatcher(tag: string, isXML: boolean) {
 }
 
 // HTML's legacy attribute-value folding applies only to HTML elements in HTML documents.
-const htmlInsensitiveValues = new Set(
+export const htmlInsensitiveValues = new Set(
   (
     "accept accept-charset align alink axis bgcolor charset checked clear codetype color compact declare defer dir " +
     "direction disabled enctype face frame hreflang http-equiv lang language link media method multiple nohref " +
     "noresize noshade nowrap readonly rel rev rules scope scrolling selected shape target text type valign valuetype vlink"
   ).split(" "),
 );
-function asciiFold(value: string): string {
+/** Lowercases ASCII letters only, as HTML and quirks-mode comparisons do. */
+export function asciiFold(value: string): string {
   // Most attribute values are already lowercase; scanning avoids a replace per comparison.
   for (let index = 0; index < value.length; index++) {
     const code = value.charCodeAt(index);
@@ -820,7 +114,8 @@ function asciiFold(value: string): string {
   }
   return value;
 }
-function attributeValueTest(
+/** Tests a decoded attribute value against a selector's operator and value. */
+export function attributeValueTest(
   operator: string,
   expected: string,
 ): ((value: string) => boolean) | undefined {
@@ -941,86 +236,19 @@ export function compileSimpleSubject(
       : (element) => attribute(element, "id") === subject.name;
 }
 
-/** Compiles supported selector compounds joined by child or descendant combinators. */
-export function compileTreeSelector(
-  parts: readonly CssNode[],
-  isXML: boolean,
-  pseudos?: Record<string, (element: Raw.Element) => boolean>,
-) {
-  if (!parts.length || parts.length > 32) return;
-  type Predicate = (element: Raw.Element) => boolean;
+/** Joins compounds, listed in source order, by their child and descendant combinators. */
+function matchTreePath(
+  compounds: readonly (readonly Predicate[])[],
+  combinators: readonly string[],
+): Predicate {
   // A run of child relations fixes each parent's position. Between runs a
   // descendant relation can try ancestors until the entire next run matches.
-  type Compound = Predicate[];
-  type ChildChain = Compound[];
-  const groups: ChildChain[] = [];
-  let group: ChildChain = [];
-  let compound: Compound = [];
-  for (const part of parts) {
-    if (part.type === "Combinator") {
-      if (!compound.length || (part.name !== " " && part.name !== ">")) return;
-      group.push(compound);
-      if (part.name === " ") {
-        groups.push(group);
-        group = [];
-      }
-      compound = [];
-      continue;
-    }
-    if (part.type === "PseudoClassSelector" && pseudos) {
-      const name = part.name.toLowerCase();
-      if (!part.children && Object.hasOwn(pseudos, name) && !name.startsWith("run-dom-")) {
-        compound.push(pseudos[name]!);
-        continue;
-      }
-      if (!part.children && (name === "hover" || name === "active")) {
-        // css-select delegates both pointer states to its adapter.
-        const handler = name === "hover" ? adapter.isHovered : adapter.isActive;
-        compound.push(handler ?? (() => false));
-        continue;
-      }
-      if ((name === "not" || name === "is" || name === "where") && part.children?.size === 1) {
-        const list = part.children.first;
-        if (list?.type !== "SelectorList" || list.children.size !== 1) return;
-        const item = list.children.first;
-        if (
-          item?.type !== "Selector" ||
-          item.children.size !== 1 ||
-          item.children.first?.type === "PseudoClassSelector"
-        )
-          return;
-        const inner = compileTreeSelector(item.children.toArray(), isXML);
-        if (!inner) return;
-        compound.push(name === "not" ? (node) => !inner(node) : inner);
-        continue;
-      }
-      return;
-    }
-    if (part.type === "AttributeSelector") {
-      const expected =
-        part.value?.type === "Identifier" ? part.value.name : (part.value?.value ?? "");
-      if (part.value?.type === "Identifier" && expected.includes("\\")) return;
-      const test = compileAttributeTest(part.name.name, part.matcher, expected, part.flags, isXML);
-      if (!test) return;
-      compound.push(test);
-      continue;
-    }
-    if (part.type !== "ClassSelector" && part.type !== "IdSelector" && part.type !== "TypeSelector")
-      return;
-    if (part.type === "TypeSelector" && part.name === "*") {
-      compound.push(() => true);
-      continue;
-    }
-    const name = part.name;
-    if (!/^[a-zA-Z_][\w-]*$/.test(name)) return;
-    if (part.type === "TypeSelector") compound.push(simpleTypeMatcher(name, isXML));
-    else if (part.type === "ClassSelector") compound.push((node) => hasClass(node, name));
-    else compound.push((node) => attribute(node, "id") === name);
+  type ChildChain = (readonly Predicate[])[];
+  const runs: ChildChain[] = [[]];
+  for (let index = compounds.length - 1; index >= 0; index--) {
+    runs.at(-1)?.push(compounds[index] ?? []);
+    if (combinators[index - 1] === " ") runs.push([]);
   }
-  if (!compound.length) return;
-  group.push(compound);
-  groups.push(group);
-  const runs = groups.reverse().map((parts) => parts.reverse());
   function matchRun(node: Raw.Element, run: ChildChain): Raw.Element | undefined {
     let current = node;
     let first = true;
@@ -1035,10 +263,9 @@ export function compileTreeSelector(
     }
     return current;
   }
-  const [subject, ...ancestors] = runs;
-  if (!subject) return;
-  if (!ancestors.length) return (node: Raw.Element) => matchRun(node, subject) !== undefined;
-  return (node: Raw.Element): boolean => {
+  const [subject = [], ...ancestors] = runs;
+  if (!ancestors.length) return (node) => matchRun(node, subject) !== undefined;
+  return (node) => {
     let top = matchRun(node, subject);
     if (!top) return false;
     for (const run of ancestors) {
@@ -1056,18 +283,6 @@ export function compileTreeSelector(
   };
 }
 
-const liveStatePseudos = new Set([
-  "checked",
-  "enabled",
-  "disabled",
-  "link",
-  "any-link",
-  "visited",
-  "required",
-  "optional",
-  "read-write",
-  "read-only",
-]);
 const structuralPseudos = new Set([
   "first-child",
   "last-child",
@@ -1082,7 +297,8 @@ const structuralPseudos = new Set([
   "nth-last-of-type",
 ]);
 
-function matchesEmpty(node: Raw.Element): boolean {
+/** Matches `:empty`: no element children and no text. */
+export function matchesEmpty(node: Raw.Element): boolean {
   // jsdom and deployed browsers count nonempty Text/CDATA, including whitespace.
   return node.childNodes.every(
     (child) =>
@@ -1163,20 +379,10 @@ function ordinalsOf(
   return known;
 }
 
-/** Compiles a direct parse with the same predicates the general adapter would register. */
-function compileDirect(
-  selector: DirectSelector,
-  isXML: boolean,
-  statePseudos: Record<string, (element: Raw.Element, level?: number) => boolean>,
+/** Positional tests over live sibling lists; `structure` finds the counter that dates cached ordinals. */
+export function siblingTests(
   structure: ((node: Raw.Node) => ChangeDependency | undefined) | undefined,
-): ((element: Raw.Element) => boolean) | undefined {
-  type Predicate = (element: Raw.Element) => boolean;
-  let supported = true;
-  function own(name: string): Predicate | undefined {
-    const predicate = Object.hasOwn(statePseudos, name) ? statePseudos[name] : undefined;
-    // css-select rejects an argument-free call of a predicate declaring a second parameter.
-    return typeof predicate === "function" && predicate.length <= 1 ? predicate : undefined;
-  }
+) {
   // Counts matching element siblings before (or after, when `last`) node, stopping at `limit`.
   // Walking outward from the node lets first/last/only and bounded An+B (A <= 0) stop early.
   function before(node: Raw.Element, last: boolean, typed: boolean, limit: number): number {
@@ -1221,14 +427,53 @@ function compileDirect(
       return a === 0 ? offset === 0 : offset / a >= 0 && offset % a === 0;
     };
   }
+  return { before, nth };
+}
+
+/** Tests an element's id; quirks mode folds its ASCII case. */
+export function idTest(value: string, quirks: boolean): Predicate {
+  if (!quirks) return (element) => attribute(element, "id") === value;
+  const folded = asciiFold(value);
+  return (element) => {
+    const id = attribute(element, "id");
+    return id !== undefined && asciiFold(id) === folded;
+  };
+}
+
+/** Tests an element's class tokens; quirks mode folds their ASCII case. */
+export function classTest(value: string, quirks: boolean): Predicate {
+  if (!quirks) return (element) => hasClass(element, value);
+  const folded = asciiFold(value);
+  return (element) => hasClassToken(asciiFold(attribute(element, "class") ?? ""), folded);
+}
+
+/** What a directly parsed selector reads besides the tree. */
+export type DirectEnvironment = {
+  isXML: boolean;
+  statePseudos: StatePseudos;
+  quirks?: boolean | undefined;
+  /**
+   * The structure counter of the Window owning a parent node. With it, `:nth-*(An+B)` with A > 0
+   * caches sibling ordinals per parent; without it every such match walks the sibling list.
+   */
+  structure?: ((node: Raw.Node) => ChangeDependency | undefined) | undefined;
+};
+
+/** Compiles one directly parsed complex selector, or returns undefined for an unknown pseudo-class. */
+export function compileDirectBranch(
+  selector: DirectComplex,
+  { isXML, statePseudos, quirks = false, structure }: DirectEnvironment,
+): Predicate | undefined {
+  let supported = true;
+  const { before, nth } = siblingTests(structure);
   function simple(part: DirectSimple): Predicate {
     switch (part.kind) {
       case "type":
         return part.name === "*" ? () => true : simpleTypeMatcher(part.name, isXML);
       case "id":
-        return (node) => attribute(node, "id") === part.name;
+        return idTest(part.name, quirks);
       case "class":
-        return (node) => hasClass(node, part.name);
+        return classTest(part.name, quirks);
       case "attr": {
         const test = compileAttributeTest(part.name, part.operator, part.value, part.flag, isXML);
         if (!test) supported = false;
@@ -1240,12 +485,10 @@ function compileDirect(
         return part.name === "not" ? (node) => !any(node) : any;
       }
       case "nth":
-        if (Object.hasOwn(statePseudos, part.name)) break;
         return nth(part.a, part.b, part.name.includes("last"), part.name.endsWith("of-type"));
       case "pseudo": {
         const { name } = part;
         if (structuralPseudos.has(name)) {
-          if (Object.hasOwn(statePseudos, name)) break;
           if (name === "empty") return matchesEmpty;
           const typed = name.endsWith("of-type");
           if (name.startsWith("first")) return nth(0, 1, false, typed);
@@ -1253,20 +496,24 @@ function compileDirect(
           return (node) =>
             before(node, false, typed, 1) === 0 && before(node, true, typed, 1) === 0;
         }
-        const predicate = own(name) ?? (name === "checked" ? defaultChecked : undefined);
-        if (predicate && (liveStatePseudos.has(name) || !Object.hasOwn(cssSelectAliases, name)))
-          return predicate;
+        // No pointer is ever over or pressing an element.
+        if (name === "hover" || name === "active") return () => false;
+        const predicate = Object.hasOwn(statePseudos, name) ? statePseudos[name] : undefined;
+        if (predicate) return (node) => predicate(node);
+        if (name === "checked") return defaultChecked;
       }
     }
     supported = false;
     return () => false;
   }
   function complex(selector: DirectComplex): Predicate {
-    const tests = selector.compounds.map((parts) => {
-      const predicates = parts.map(simple);
-      return (node: Raw.Element) => predicates.every((matches) => matches(node));
-    });
     const { combinators } = selector;
+    const compounds = selector.compounds.map((parts) => parts.map(simple));
+    if (!combinators.some((name) => name === "+" || name === "~"))
+      return matchTreePath(compounds, combinators);
+    const tests = compounds.map(
+      (predicates) => (node: Raw.Element) => predicates.every((matches) => matches(node)),
+    );
     // Right-to-left backtracking visits finite ancestor and sibling chains.
     function match(node: Raw.Element, at: number): boolean {
       if (!tests[at]?.(node)) return false;
@@ -1292,98 +539,50 @@ function compileDirect(
     const last = tests.length - 1;
     return (node) => match(node, last);
   }
-  const branches = selector.list.map(complex);
-  if (!supported) return undefined;
-  if (branches.length === 1 && branches[0]) return branches[0];
-  return (node) => branches.some((matches) => matches(node));
+  const matches = complex(selector);
+  return supported ? matches : undefined;
 }
 
-// css-select resolves these names as selector aliases before user predicates.
-const cssSelectAliases: Record<string, true> = Object.fromEntries(
-  (
-    "any-link link disabled enabled checked required optional read-only read-write selected option " +
-    "checkbox file password radio reset image submit parent header button input text"
-  )
-    .split(" ")
-    .map((name) => [name, true]),
-);
+/**
+ * Compiles a whole selector without the reference engine: the commonest single shapes and lists,
+ * then the direct grammar. Returns undefined for any other syntax.
+ */
+export function compileFastSelector(
+  input: DirectEnvironment & {
+    selector: string;
+    namespaces?: ReadonlyMap<string, string> | undefined;
+  },
+): Predicate | undefined {
+  const { selector, isXML } = input;
+  // A default namespace still constrains these selectors in author stylesheets.
+  if (input.namespaces?.size) return undefined;
+  const direct = parseDirectSelector(selector);
+  const compiled =
+    (!(input.quirks && /[#.]/.test(selector)) && compileSingleShape(selector, isXML)) ||
+    (direct && compileDirect(direct, input));
+  return compiled ? withSignatureFilter(direct, compiled) : undefined;
+}
 
-/** Compiles a DOM selector with an optional :scope node. */
-export function compileSelector(input: {
-  selector: string;
-  isXML: boolean;
-  scope?: Raw.Node;
-  strictSyntax?: boolean;
-  namespaces?: ReadonlyMap<string, string> | undefined;
-  DOMException?: typeof globalThis.DOMException;
-  statePseudos: Record<string, (element: Raw.Element, level?: number) => boolean>;
-  /**
-   * The structure counter of the Window owning a parent node. With it, `:nth-*(An+B)` with A > 0
-   * caches sibling ordinals per parent; without it every such match walks the sibling list.
-   */
-  structure?: (node: Raw.Node) => ChangeDependency | undefined;
-  /**
-   * The matched tree's document is in quirks mode (jsdom: `compatMode` is "BackCompat"), so `#id`
-   * and `.class` match ASCII case-insensitively. Defaults to false.
-   */
-  quirks?: boolean;
-}): (element: Raw.Element) => boolean {
-  // ASCII compound-free class and ID selectors need no grammar or state adapter.
-  // A default namespace still constrains these selectors in author stylesheets. In quirks mode
-  // a selector that may name an id or class takes the general path, which folds their case.
-  if (!input.namespaces?.size && !(input.quirks && /[#.]/.test(input.selector))) {
-    const list = simpleSelectorList(input.selector);
-    const fast =
-      (list && compileSimpleList(list, input.isXML)) ||
-      compileAttributeLiteral(input.selector, input.isXML) ||
-      compileSimpleCompound(input.selector, input.isXML) ||
-      compileSimpleSubject(input.selector);
-    const direct = parseDirectSelector(input.selector);
-    const compiled =
-      fast || (direct && compileDirect(direct, input.isXML, input.statePseudos, input.structure));
-    if (compiled) return withSignatureFilter(direct, compiled);
+function compileSingleShape(selector: string, isXML: boolean): Predicate | undefined {
+  const list = simpleSelectorList(selector);
+  return (
+    (list && compileSimpleList(list, isXML)) ||
+    compileAttributeLiteral(selector, isXML) ||
+    compileSimpleCompound(selector, isXML) ||
+    compileSimpleSubject(selector)
+  );
+}
+
+function compileDirect(
+  { list }: DirectSelector,
+  environment: DirectEnvironment,
+): Predicate | undefined {
+  const branches: Predicate[] = [];
+  for (const branch of list) {
+    const matches = compileDirectBranch(branch, environment);
+    if (!matches) return undefined;
+    branches.push(matches);
   }
-  const { _compileUnsafe: compile }: typeof import("css-select") =
-    require("./css-runtime.cjs").cssSelect;
-  const { selector, isXML, scope } = input;
-  try {
-    const pseudoOnly = purePseudoSelector(input.selector);
-    if (pseudoOnly === null) throw new Error("Invalid pseudo-element selector");
-    if (pseudoOnly) return () => false;
-    const { source, names } = liveStateSelector(normalizeSelector(selector));
-    const pseudo = names?.get("checked");
-    const statePseudos = { ...input.statePseudos };
-    for (const name of [
-      "enabled",
-      "disabled",
-      "link",
-      "any-link",
-      "visited",
-      "required",
-      "optional",
-      "read-write",
-      "read-only",
-    ]) {
-      const alias = names?.get(name);
-      const predicate = statePseudos[name];
-      if (alias && predicate) statePseudos[alias] = predicate;
-    }
-    if (pseudo) statePseudos[pseudo] = input.statePseudos.checked ?? defaultChecked;
-    // The public adapter contract accepts Raw.Element only. css-select documents
-    // this entrypoint for skipping its duplicate root tag check; traversal remains checked.
-    return compile(adaptSelector(source, input, statePseudos), {
-      adapter,
-      xmlMode: isXML,
-      cacheResults: false,
-      relativeSelector: false,
-      pseudos: {
-        empty: matchesEmpty,
-        ...statePseudos,
-      },
-      ...(scope ? { context: scope } : {}),
-    });
-  } catch (cause) {
-    if (!(cause instanceof Error)) throw cause;
-    throw new (input.DOMException ?? DOMException)(cause.message, "SyntaxError");
-  }
+  if (branches.length === 1) return branches[0];
+  return (node) => branches.some((matches) => matches(node));
 }

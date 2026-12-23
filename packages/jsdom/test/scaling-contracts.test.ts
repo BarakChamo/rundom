@@ -375,4 +375,35 @@ describe("DOM operation scaling", () => {
     },
     closeList,
   );
+
+  expectLinear(
+    "reads a style beside a :has() rule after each sibling is appended",
+    elementsOf(
+      (size) =>
+        `<!doctype html><style>#subject:has(~ div .x) { color: red }</style><i id=subject></i>${"<span></span>".repeat(size)}`,
+      "#subject",
+    ),
+    ({ window, elements: [subject] }) => {
+      if (!subject) throw new Error("Expected the :has() subject");
+      const { document } = window;
+      for (let index = 0; index < 8; index++) {
+        document.body.append(document.createElement("span"));
+        void window.getComputedStyle(subject).color;
+      }
+    },
+    closeList,
+  );
+
+  expectLinear(
+    "reads styles that revert their layer from every sibling",
+    elementsOf(
+      (size) =>
+        `<!doctype html><style>@layer { li { color: green } } @layer { li { all: revert-layer } }</style><ul>${"<li></li>".repeat(size)}</ul>`,
+      "li",
+    ),
+    ({ window, elements }) => {
+      for (const element of elements) void window.getComputedStyle(element).color;
+    },
+    closeList,
+  );
 });

@@ -75,14 +75,9 @@ import {
   type XHRTransport,
   type SynchronousXHRTransport,
 } from "./xhr.js";
-import { validPseudoSelectorList } from "./css-reference.js";
-import { parseDirectSelector } from "./selector-parser.js";
-import {
-  compileSelector,
-  hasClass,
-  simpleSubjectAttribute,
-  simpleTypeMatcher,
-} from "./selectors.js";
+import { hasClass, simpleSubjectAttribute, simpleTypeMatcher } from "./selectors.js";
+import { compileSelector } from "./selector-matcher.js";
+import { shadowHosts, shadowRoots } from "./shadow-trees.js";
 import { forgetSelectorSignature } from "./selector-signature.js";
 import { parseLiteralDocument } from "./inactive-parser.js";
 import { firstStrongDirection } from "./text-direction.js";
@@ -1557,8 +1552,6 @@ for (const property of ariaStringProperties) {
     },
   };
 }
-const shadowHosts = new WeakMap<Raw.Node, Raw.Element>();
-const shadowRoots = new WeakMap<Raw.Element, Raw.DocumentFragment>();
 type ShadowSettings = {
   mode: "open" | "closed";
   delegatesFocus: boolean;
@@ -4209,12 +4202,6 @@ function buildWindow(
         ...(kind === "quirks" ? { quirks: true } : {}),
       });
     // Untrusted selectors cannot grow retained strings without a fixed bound.
-    if (
-      /(?:^|[^\\]):(?:host|state|not|constructor|has)\b|::(?:slotted|part)\b/i.test(query) &&
-      !parseDirectSelector(selector) &&
-      !validPseudoSelectorList(query)
-    )
-      throw new DOMException("Invalid selector", "SyntaxError");
     if (selector.length <= 4096 && (!dependsOnScope || scope)) {
       if (cache.size >= 256) cache.clear();
       cache.set(selector, compiled);
