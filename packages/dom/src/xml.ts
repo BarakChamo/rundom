@@ -9,6 +9,13 @@ const require = createRequire(import.meta.url);
 type Special = { kind: "cdata" } | { kind: "instruction"; target: string };
 const specialNodes = new WeakMap<Raw.CommentNode, Special>();
 
+let createdXMLData = false;
+
+/** Whether any CDATA section or processing instruction exists, which few pages create. */
+export function hasXMLData(): boolean {
+  return createdXMLData;
+}
+
 /** Returns XML-specific metadata for raw nodes with character data. */
 export function xmlSpecial(node: Raw.Node): Special | undefined {
   return tree.isCommentNode(node) ? specialNodes.get(node) : undefined;
@@ -17,6 +24,7 @@ export function xmlSpecial(node: Raw.Node): Special | undefined {
 /** Creates character data using the raw comment representation shared with XML parsing. */
 export function createXMLData(data: string, special: Special): Raw.CommentNode {
   const node = tree.createCommentNode(data);
+  createdXMLData = true;
   specialNodes.set(node, special);
   return node;
 }

@@ -450,6 +450,60 @@ const focusCases: readonly Case[] = [
   ],
 ];
 
+const navigationCases: readonly Case[] = [
+  [
+    "keeps the element a fragment chose until the next fragment navigation",
+    `const show = () => log(document.querySelector(":target")?.outerHTML);
+     location.hash = "#%E6%97%A5"; show(); location.hash = "#a"; show();
+     const target = document.querySelector(":target"); target.id = "b"; show(); target.remove(); document.body.append(target); show();
+     history.replaceState(null, "", "#c"); show(); location.hash = "#c"; show(); location.href = "#c"; show();
+     location.hash = ""; show();`,
+    `<body><i id="日"></i><a name="a"></a><u id="c"></u></body>`,
+  ],
+  [
+    "selects the target of the initial URL and of a traversal",
+    `location.hash = "#a"; location.hash = "#c"; const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+     await settled(); history.back(); await settled(); log(location.hash, document.querySelector(":target")?.id);`,
+    `<body><i id="a"></i><u id="c"></u></body>`,
+  ],
+  [
+    "runs one Window's History method on another's object and refuses other receivers",
+    `const frame = document.createElement("iframe"); document.body.append(frame); const foreign = frame.contentWindow.history;
+     history.pushState({ step: 1 }, "", "#one"); history.pushState({ step: 2 }, "", "#two");
+     const moved = new Promise((resolve) => addEventListener("popstate", resolve)); foreign.go.call(history, -1);
+     await moved; log(location.hash, history.state, foreign.length);
+     try { history.back.call({}); } catch (error) { log(error.name); }`,
+  ],
+  [
+    "turns user validity on when a form is submitted and off when it is reset",
+    `const [form] = document.forms; const show = () => log(...[...form.elements].map((control) =>
+       [":user-valid", ":user-invalid"].map((selector) => control.matches(selector))));
+     form.onsubmit = (event) => event.preventDefault(); show(); form.requestSubmit(); show();
+     form.elements[0].value = "x"; show(); form.reset(); show(); form.remove(); form.requestSubmit(); show();`,
+    `<form><input required><select><option>1</select><button>go</button></form>`,
+  ],
+  [
+    "leaves user validity off in a removed frame",
+    `const frame = document.createElement("iframe"); document.body.append(frame); const page = frame.contentDocument;
+     page.body.innerHTML = "<form><input required></form>"; const input = page.querySelector("input"); let fired = 0;
+     input.oninvalid = () => fired++; frame.remove(); input.form.requestSubmit(); log(fired, input.matches(":user-invalid"));`,
+  ],
+  [
+    "loads a style element again when its text changes",
+    `const style = document.createElement("style"); let loads = 0; style.onload = () => loads++;
+     const loaded = () => new Promise((resolve) => style.addEventListener("load", resolve, { once: true }));
+     let next = loaded(); style.textContent = "p { color: red }"; document.head.append(style); await next;
+     next = loaded(); style.textContent = "p { color: green }"; await next;
+     next = loaded(); style.firstChild.data += "i {}"; await next; log(loads, style.sheet.cssRules.length);`,
+  ],
+  [
+    "writes CDATA sections into HTML as text and omits instructions",
+    `const xml = document.implementation.createDocument(null, "r");
+     document.body.append(xml.createCDATASection("a<b&"), xml.createProcessingInstruction("t", "d"), new Comment("c"));
+     log(document.body.innerHTML); try { document.contains(); } catch (error) { log(error.name); }`,
+  ],
+];
+
 const groups = {
   "Web IDL behaviour": webIDL,
   "Event handlers and error reports": eventHandlers,
@@ -458,6 +512,7 @@ const groups = {
   "Cloned documents and parsing": documentCases,
   "Script preparation": scriptCases,
   Focus: focusCases,
+  "Targets, history and user validity": navigationCases,
 };
 for (const [group, cases] of Object.entries(groups))
   describe(group, () => {

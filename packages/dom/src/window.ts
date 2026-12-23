@@ -159,6 +159,7 @@ import { createWindowTimers } from "./timers.js";
 import {
   createXMLData,
   elementLocalName,
+  hasXMLData,
   rawElementPrefix,
   setRawElementPrefix,
   isXMLName,
@@ -893,6 +894,8 @@ export function createDocumentFragment(
 type ChildRealm = {
   window: { document: object; close(): void };
   closeWindow(): void;
+  /** Loads a frame's document into its initial Window; false when the document needs its own. */
+  loadDocument(input: WindowInput): boolean;
   stopWindow(): void;
   /** Runs a frame's `javascript:` address, whose string result becomes the document's text. */
   runFrameScript(url: URL): void;
@@ -1022,6 +1025,11 @@ class InitialFrameRealm implements ChildRealm {
     if (this.#load) delete this.#load.run;
     if (this.#realm) this.#realm.closeWindow();
     else this.#subscription.close();
+  }
+
+  loadDocument(input: WindowInput): boolean {
+    // A Window that no script has seen is cheaper to create with its document.
+    return this.#realm?.loadDocument(input) ?? false;
   }
 
   stopWindow(): void {
@@ -1880,6 +1888,22 @@ const customElementSerialization = {
     },
   },
 };
+const htmlWithXMLData = {
+  treeAdapter: {
+    ...customElementSerialization.treeAdapter,
+    // HTML has no CDATA sections, so they are written as the text they hold.
+    isTextNode: (node: Raw.Node): node is Raw.TextNode =>
+      tree.isTextNode(node) || xmlSpecial(node)?.kind === "cdata",
+    // parse5 has no instructions either; jsdom omits them.
+    isCommentNode: (node: Raw.Node): node is Raw.CommentNode =>
+      tree.isCommentNode(node) && !xmlSpecial(node),
+    getTextNodeContent: (node: Raw.TextNode | Raw.CommentNode) =>
+      "data" in node ? node.data : node.value,
+  },
+};
+function htmlSerialization() {
+  return hasXMLData() ? htmlWithXMLData : customIsValues && customElementSerialization;
+}
 const referrerPolicyKeywords = new Set([
   "no-referrer",
   "no-referrer-when-downgrade",
@@ -3031,10 +3055,7 @@ function buildWindow(
       );
     },
     visited: () => false,
-    target: (node: Raw.Element) => {
-      const fragment = ownerRecord(node) === source ? url.hash.slice(1) : "";
-      return Boolean(fragment) && fragmentTarget(fragment) === node;
-    },
+    target: (node: Raw.Element) => node === targetElement,
     "placeholder-shown": (node: Raw.Element) => {
       if (node.namespaceURI !== html.NS.HTML || attribute(node, "placeholder") === null)
         return false;
@@ -3080,6 +3101,8 @@ function buildWindow(
     default: matchesDefault,
     valid: (node: Raw.Element) => matchesValidity(node, true),
     invalid: (node: Raw.Element) => matchesValidity(node, false),
+    "user-valid": (node: Raw.Element) => userValidated.has(node) && matchesValidity(node, true),
+    "user-invalid": (node: Raw.Element) => userValidated.has(node) && matchesValidity(node, false),
     focus: (node: Raw.Element) => matchesFocus(node, false),
     "focus-within": (node: Raw.Element) => matchesFocus(node, true),
     "focus-visible": matchesFocusVisible,
@@ -3413,7 +3436,7 @@ function buildWindow(
           const isXML = xmlDocuments.has(node);
           const markup = isXML
             ? serializeXML(node.childNodes)
-            : serialize(node, customIsValues && customElementSerialization);
+            : serialize(node, htmlSerialization());
           return { markup, isXML };
         },
         parseDocument({ markup, ...settings }) {
@@ -4037,6 +4060,16 @@ function buildWindow(
       documentNameIndices = undefined;
       if (quietNamedDocuments) for (const restore of quietNamedDocuments.splice(0)) restore();
     }
+  }
+
+  /** Records a change of state that selectors read outside the tree. */
+  function elementStateChanged(): void {
+    advanceRevision({
+      namesChanged: false,
+      idsChanged: false,
+      stylesheetMembershipChanged: false,
+      changed: "recorded",
+    });
   }
 
   const documentNamedLocalNames = new Set(["embed", "form", "iframe", "img", "object"]);
@@ -5064,6 +5097,7 @@ function buildWindow(
     updateQueryIndices(target, removed, false);
     target.childNodes = children;
     const sourceChanged = mayBeStyleSource(target) && invalidateStyleSource(target);
+    if (sourceChanged) queueStyleUpdate(target);
     rangeIndex()?.inserted(target, 0, children.length);
     const destination =
       (exposedTemplateHosts || hasCustomElements || hasAdoptedStylesheets()) && ownerRecord(target);
@@ -5230,6 +5264,7 @@ function buildWindow(
     forgetCollections(target);
     invalidateDocumentBaseIn(node);
     if (mayBeStyleSource(target) && invalidateStyleSource(target)) {
+      queueStyleUpdate(target);
       stylesheetDiscoveryRevision++;
       styleBinding?.invalidateSheetMembership();
     }
@@ -5631,6 +5666,7 @@ function buildWindow(
     }
     updateQueryIndices(target, added, true);
     const sourceChanged = mayBeStyleSource(target) && invalidateStyleSource(target);
+    if (sourceChanged) queueStyleUpdate(target);
     // Only the source document's ordinary tree is indexed. A subtree entering another tree has its
     // IDs added once it reaches the source document.
     for (const child of added) noteDocumentIdsMoved(child, target);
@@ -5860,6 +5896,7 @@ function buildWindow(
     }
     contains(other: Node | null = null): boolean {
       const node = raw(this);
+      if (arguments.length === 0) throw new TypeError("A Node to look for is required");
       if (other == null) return false;
       const peer = nodeRecord(other)?.node;
       if (!peer) throw new TypeError("Expected a Node to compare");
@@ -6566,11 +6603,33 @@ function buildWindow(
       parent.namespaceURI === html.NS.HTML &&
       elementLocalName(parent) === "style"
     ) {
-      invalidateStyleSource(parent);
+      if (invalidateStyleSource(parent)) queueStyleUpdate(parent);
       advanceRevision({ idsChanged: false, changed: "text" });
     }
     rangeIndex()?.dataReplaced(node, offset, removed, value.length);
     queueMutation({ type: "characterData", target: node, oldValue });
+  }
+
+  let changedStyles: Set<Raw.Element> | undefined;
+
+  /**
+   * Sheets are read when the cascade needs them. A changed one is read early only for its `load`.
+   * shortcut: a listener on an ancestor's capture phase is not seen, until one is reported.
+   */
+  function queueStyleUpdate(node: Raw.ParentNode): void {
+    if (!tree.isElementNode(node) || changedStyles?.has(node)) return;
+    if (!changedStyles) {
+      const batch = (changedStyles = new Set());
+      queueTask(() => {
+        changedStyles = undefined;
+        for (const style of batch) {
+          if (!connected(style)) continue;
+          if (attribute(style, "onload") !== null || events.hasListeners(wrapElement(style)))
+            styles().applyInline(style);
+        }
+      });
+    }
+    changedStyles.add(node);
   }
 
   function normalizeText(node: Raw.TextNode, owner: Raw.ParentNode): void {
@@ -7886,7 +7945,7 @@ function buildWindow(
             requireWellFormed: true,
             DOMException,
           })
-        : serialize(record, customIsValues && customElementSerialization);
+        : serialize(record, htmlSerialization());
     }
     set innerHTML(value: string | null) {
       const record = element(this);
@@ -7964,7 +8023,7 @@ function buildWindow(
       const record = element(this);
       return xmlDocumentFor(record)
         ? serializeXML([record], { requireWellFormed: true, DOMException })
-        : serializeOuter(record, customIsValues && customElementSerialization);
+        : serializeOuter(record, htmlSerialization());
     }
     set outerHTML(value: string | null) {
       replaceMarkup(element(this), value === null ? "" : domString(value));
@@ -10859,6 +10918,9 @@ function buildWindow(
     return ownedFormControls(form, validationElements, true);
   }
 
+  /** Controls whose user validity is on: a form submission turns it on and a reset off. */
+  const userValidated = new WeakSet<Raw.Element>();
+
   function matchesValidity(node: Raw.Element, valid: boolean): boolean {
     if (node.namespaceURI !== html.NS.HTML) return false;
     if (node.tagName === "form") {
@@ -11510,6 +11572,7 @@ function buildWindow(
       const event = events.trusted(new Event("reset", { bubbles: true, cancelable: true }));
       if (!Node.prototype.dispatchEvent.call(handle, event)) return;
       for (const control of ownedFormControls(form, resettableControlNames, true)) {
+        userValidated.delete(control);
         const definition = hasCustomElements ? customStates.get(control) : undefined;
         if (definition?.formAssociated) {
           const callback = definition.formReset;
@@ -11518,6 +11581,7 @@ function buildWindow(
           }
         } else resetNativeControl(control);
       }
+      elementStateChanged();
     } finally {
       resettingForms.delete(form);
     }
@@ -11673,13 +11737,18 @@ function buildWindow(
       const form = element(this);
       const button = checkedSubmitter(form, submitter);
       if (
+        closed ||
         !isDocumentRecord(treeRoot(form, true)) ||
+        (wrap(ownerRecord(form)) as Document).defaultView === null ||
         submittingForms.has(form) ||
         constructingFormData.has(form)
       )
         return;
       submittingForms.add(form);
       try {
+        for (const control of ownedFormControls(form, resettableControlNames))
+          userValidated.add(control);
+        elementStateChanged();
         if (
           attribute(form, "novalidate") === null &&
           (!button || attribute(button, "formnovalidate") === null) &&
@@ -16272,7 +16341,7 @@ function buildWindow(
       }
     }
     if (!includeSerializable && !roots.size)
-      return serialize(node, customIsValues && customElementSerialization);
+      return serialize(node, htmlSerialization());
 
     return serialize(node, {
       treeAdapter: {
@@ -16356,7 +16425,7 @@ function buildWindow(
       const record = raw(this) as Raw.DocumentFragment;
       return xmlDocumentFor(record)
         ? serializeXML(record.childNodes, { requireWellFormed: true, DOMException })
-        : serialize(record, customIsValues && customElementSerialization);
+        : serialize(record, htmlSerialization());
     }
     set innerHTML(value: string | null) {
       const record = raw(this) as Raw.DocumentFragment;
@@ -19435,9 +19504,27 @@ function buildWindow(
       );
   }
 
+  // The element the last fragment navigation chose. It stays the target when its id later changes.
+  let targetElement: Raw.Element | null = null;
+
+  function updateTargetElement(): void {
+    const fragment = url.hash.slice(1);
+    let target = fragment ? fragmentTarget(fragment) : null;
+    if (!target && fragment.includes("%")) {
+      const bytes = fragment.replace(/%([a-f\d]{2})/gi, (_, hex: string) =>
+        String.fromCharCode(Number.parseInt(hex, 16)),
+      );
+      if (bytes !== fragment)
+        target = fragmentTarget(Buffer.from(bytes, "latin1").toString("utf8"));
+    }
+    if (target === targetElement) return;
+    targetElement = target;
+    elementStateChanged();
+  }
+
   function fragmentTarget(fragment: string): Raw.Element | null {
     const exact = firstElementWithID(source, fragment);
-    if (exact) return exact;
+    if (exact || sourceIsXML) return exact;
     for (const node of descendants(source)) {
       if (
         tree.isElementNode(node) &&
@@ -19457,18 +19544,9 @@ function buildWindow(
     );
   }
 
-  function revealFragment(fragment: string): void {
-    if (!fragment) return;
+  function revealTarget(): void {
     const ancestors: { node: Raw.Element; type: "hidden" | "details" }[] = [];
-    let target = fragmentTarget(fragment);
-    if (!target && fragment.includes("%")) {
-      const bytes = fragment.replace(/%([a-f\d]{2})/gi, (_, hex: string) =>
-        String.fromCharCode(Number.parseInt(hex, 16)),
-      );
-      if (bytes !== fragment)
-        target = fragmentTarget(Buffer.from(bytes, "latin1").toString("utf8"));
-    }
-    for (let node = target; node;) {
+    for (let node = targetElement; node;) {
       const parent = assignedSlot(node) ?? treeParent(node, false);
       if (
         !parent ||
@@ -19524,7 +19602,11 @@ function buildWindow(
   }
 
   function navigateLocation(next: URL, replace = false): void {
-    if (closed || next.href === url.href) return;
+    if (closed) return;
+    if (next.href === url.href) {
+      if (next.hash) updateTargetElement();
+      return;
+    }
     if (next.protocol === "javascript:") {
       queueTask(() => {
         if (typeof evaluateJavaScriptURL(next) === "string")
@@ -19544,7 +19626,8 @@ function buildWindow(
       session.cancelTraversal();
     } else session.history.pushState(null, "", next.href);
     timers.setTimeout(() => dispatchHistoryEvents(null, previous, next));
-    revealFragment(next.hash.slice(1));
+    updateTargetElement();
+    revealTarget();
   }
 
   const locationKey = Symbol();
@@ -19571,6 +19654,7 @@ function buildWindow(
       throw new TypeError(`Could not parse the URL after setting the procol to "${input}"`);
     next[component] = component === "hash" && input === "" ? "#" : input;
     if (component === "protocol" && next.protocol !== "http:" && next.protocol !== "https:") return;
+    if (component === "hash" && next.href === receiver.href) return;
     navigateLocation(next);
   }
 
@@ -19728,7 +19812,10 @@ function buildWindow(
         activate: (next) => {
           url = next;
         },
-        dispatchTraversal: dispatchHistoryEvents,
+        dispatchTraversal(state, previous, next) {
+          updateTargetElement();
+          dispatchHistoryEvents(state, previous, next);
+        },
         reload: () => getLocation().reload(),
         Exception: DOMException,
         isClosed: () => closed,
@@ -19814,7 +19901,7 @@ function buildWindow(
 
       #messageData(data: unknown): unknown {
         if (!types.isArrayBuffer(data)) return data;
-        if (this.#binaryType === "blob") return new NodeBlob([data]);
+        if (this.#binaryType === "blob") return new window.Blob([data]);
         return data instanceof realmArrayBuffer ? data : copyBytesToWindow(new Uint8Array(data));
       }
 
@@ -22493,9 +22580,8 @@ function buildWindow(
           complete();
           return;
         }
-        started.realm.closeWindow();
         const { inheritedOrigin: _origin, inheritedBase: _base, ...loaded } = childOptions;
-        started.realm = createChildWindow({
+        const input: WindowInput = {
           ...loaded,
           ...metadata,
           // The document's own scripts already reach this Window through the frame.
@@ -22503,7 +22589,11 @@ function buildWindow(
           frameFailed,
           markup: code,
           url: loadedURL,
-        });
+        };
+        if (!started.realm.loadDocument(input)) {
+          started.realm.closeWindow();
+          started.realm = createChildWindow(input);
+        }
         if (metadata?.contentType === "image/svg+xml") {
           const svgOrigin = URL.parse(loadedURL)?.origin;
           if (svgOrigin) started.svgOrigin = svgOrigin;
@@ -22835,6 +22925,7 @@ function buildWindow(
     }
     didFinishInitialInput = true;
     advanceRevision({ namesChanged: !keepsEmptyNames });
+    if (url.hash) updateTargetElement();
     initializeParsedRadios();
     if (options.hasMarkupDetails) {
       if (!parsedDetailsTasksScheduled) {
@@ -23444,6 +23535,23 @@ function buildWindow(
     window,
     context,
     closeWindow,
+    loadDocument({ markup, includeNodeLocations, ...settings }: WindowInput): boolean {
+      const target = new URL(settings.url ?? blankURL);
+      if (closed || loadGeneration || settings.isXML || target.origin !== windowOrigin)
+        return false;
+      replaceChildren(source, []);
+      delete options.inheritedOrigin;
+      delete options.inheritedBase;
+      Object.assign(options, settings, inspectMarkup(markup));
+      url = target;
+      historyBinding?.reconfigure(target);
+      cachedDocumentBase = undefined;
+      parseMarkup(markup, {
+        scriptingEnabled: options.runScripts === "dangerously",
+        sourceCodeLocationInfo: includeNodeLocations,
+      });
+      return true;
+    },
     stopWindow,
     runFrameScript(target: URL): void {
       const result = evaluateJavaScriptURL(target);
@@ -23456,7 +23564,7 @@ function buildWindow(
     serialize: () =>
       options.isXML
         ? serializeXML(source.childNodes)
-        : serialize(source, customIsValues && customElementSerialization),
+        : serialize(source, htmlSerialization()),
     reconfigure(settings: { url?: string | undefined; windowTop?: unknown }): void {
       if ("windowTop" in settings) top = settings.windowTop;
       if ("url" in settings) {
